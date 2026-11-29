@@ -67,11 +67,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795548304,
-        "narHash": "sha256-3hBYUFqeYqV6DpG6fanuVL6WklshMCMQqie3yv+yyI8=",
+        "lastModified": 1795980311,
+        "narHash": "sha256-QDVVtPzTmVZnk+b7Nt6Vw4I94m13kDHmk0RS9fCdAKE=",
         "owner": "wadackel",
         "repo": "mise-nix",
-        "rev": "1f5a445a9cf5c4a71c8b1d619e8a162befcd20d6",
+        "rev": "9697c3af81628ccd135838a6dd0f7ee98d4c99d9",
         "type": "github"
       },
       "original": {
