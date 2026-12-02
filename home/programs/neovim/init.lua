@@ -174,12 +174,6 @@ keymap({ "n" }, "]a", ":next<CR>")
 keymap({ "n" }, "[A", ":<C-u>first<CR>")
 keymap({ "n" }, "]A", ":<C-u>last<CR>")
 
--- ; と :
-keymap({ "n", "v" }, ";", ":", { silent = false })
-keymap({ "n", "v" }, ":", ";", { silent = false })
-keymap({ "n", "v" }, "@;", "@:", { silent = false })
-keymap({ "n", "v" }, "@:", "@;", { silent = false })
-
 -- Toggle系オプション
 keymap({ "n" }, "\\w", ":<C-u>setl wrap! wrap?<CR>")
 
