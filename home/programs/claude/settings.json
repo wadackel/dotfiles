@@ -1,6 +1,6 @@
 {
-  "skillListingBudgetFraction": 0.05,
   "cleanupPeriodDays": 90,
+  "skillListingBudgetFraction": 0.05,
   "env": {
     "BASH_DEFAULT_TIMEOUT_MS": "600000",
     "BASH_MAX_TIMEOUT_MS": "1200000",
@@ -739,9 +739,9 @@
   "tui": "fullscreen",
   "skipDangerousModePermissionPrompt": true,
   "preferredNotifChannel": "terminal_bell",
-  "idleCompaction": false,
   "teammateMode": "in-process",
   "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true,
-  "voiceEnabled": true
+  "voiceEnabled": true,
+  "idleCompaction": false
 }
