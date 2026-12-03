@@ -35,7 +35,7 @@
 
 - `/do <request>` is the user's entrypoint for implementation work, small requests included: it takes the request to a verified change, shipped as far as the repository's shipping default goes, and asks only what the user alone decides. It is user-invoked.
 - `/goal /autopilot <goal>` is the user's entrypoint for a long unattended run: each unit runs `/do` through a PR in its own subagent, a Fable advisor answers the questions `/do` would ask and checks each finished unit against the goal, and the main session merges without waiting unless a change cannot be undone. Load `/autopilot` only when the user names it, because it answers for the user and merges without them.
-- `/systematic-debugging` for bugs: observe the symptom directly, treat the fix as a hypothesis to falsify, and present both the minimal workaround and the root-cause fix when both exist.
+- `/diagnose` for bugs: observe the symptom directly, treat the fix as a hypothesis to falsify, and present both the minimal workaround and the root-cause fix when both exist.
 - `/qa` for QA-style verification, `/agent-browser` for browser or UI checks (screenshots, console, responsive), `/gdocs-to-md` for Google Docs URLs, `/repo-dive` for GitHub repository code, `/obsidian-cli` for vault notes.
 - `/spec` is the user's entrypoint for working out what a feature is and how it behaves before implementation: it researches, offers directions, walks through the behavior with the user, and writes what to build, not how, as an Issue or spec for the implementing agent.
 - `/ui-design` is the user's entrypoint for exploring how a UI should work and look: from the problem to a detailed direction, with mockups on private artifact pages the user tries and gives feedback on.
