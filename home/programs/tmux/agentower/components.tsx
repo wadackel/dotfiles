@@ -1110,6 +1110,8 @@ export function chipTokens(
 
 export interface HintState {
   filterEnabled: boolean;
+  // Seconds until the auto-cycle's next move, or null while it is off.
+  autoRemaining: number | null;
   screen: ListScreen;
   empty: boolean;
 }
@@ -1121,7 +1123,7 @@ export interface HintState {
 // marker survives the narrowest e2e width. An empty list keeps only the keys
 // that still act.
 export function hintTokens(
-  { filterEnabled, screen, empty }: HintState,
+  { filterEnabled, autoRemaining, screen, empty }: HintState,
 ): UsageToken[] {
   const move: [string, string][] = empty
     ? []
@@ -1143,16 +1145,16 @@ export function hintTokens(
       ["m", "label"],
       ["q", "quit"],
       ...preview,
+      ["a", autoRemaining === null ? "auto" : "stop"],
     ];
-  const pill = screen === "free"
-    ? " free windows "
-    : filterEnabled
-    ? " wait/idle "
-    : null;
-  const out: UsageToken[] = pill === null ? [] : [
+  const pills = screen === "free" ? [" free windows "] : [
+    ...(autoRemaining === null ? [] : [` auto ${autoRemaining}s `]),
+    ...(filterEnabled ? [" wait/idle "] : []),
+  ];
+  const out: UsageToken[] = pills.flatMap((pill) => [
     ...chipTokens(pill, DOGRUN.fg, DOGRUN.muted),
     { text: HINT_GAP, color: DOGRUN.muted },
-  ];
+  ]);
   keys.forEach(([key, label], i) => {
     if (i > 0) out.push({ text: HINT_GAP, color: DOGRUN.muted });
     out.push(...chipTokens(key, DOGRUN.accent, DOGRUN.bgChip));

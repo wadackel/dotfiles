@@ -10,6 +10,7 @@ import {
   clampPreview,
   clampStep,
   clientPaneOf,
+  enterTarget,
   inListArea,
   isKeyBurst,
   isLivePaneCommand,
@@ -19,6 +20,7 @@ import {
   MOUSE_RIGHT,
   MOUSE_WHEEL_DOWN,
   MOUSE_WHEEL_UP,
+  nextCycleIndex,
   nextUserLabel,
   nextWaitingIndex,
   type PaneRow,
@@ -1651,18 +1653,78 @@ test("matchesWaitFilter: a startup Codex row is idle and unlabeled", () => {
   );
 });
 
+// --- nextCycleIndex / enterTarget ---
+
+function labeledRows(...labels: PaneRow["userLabel"][]): PaneRow[] {
+  return labels.map((userLabel, i) => ({
+    ...parseRow(`%${i}${"\x1f".repeat(24)}`)!,
+    userLabel,
+  }));
+}
+
+test("nextCycleIndex: steps to the next row and wraps past the end", () => {
+  const rows = labeledRows("", "", "");
+  assertEquals(nextCycleIndex(rows, 0), 1);
+  assertEquals(nextCycleIndex(rows, 2), 0);
+});
+
+test("nextCycleIndex: skips labeled rows", () => {
+  const rows = labeledRows("", "parked", "review", "");
+  assertEquals(nextCycleIndex(rows, 0), 3);
+  assertEquals(nextCycleIndex(rows, 3), 0);
+});
+
+test("nextCycleIndex: stays put when no other row qualifies", () => {
+  assertEquals(nextCycleIndex(labeledRows("", "parked", "pending"), 0), 0);
+  assertEquals(nextCycleIndex(labeledRows("review", "parked"), 1), 1);
+  assertEquals(nextCycleIndex(labeledRows(""), 0), 0);
+  assertEquals(nextCycleIndex([], 0), 0);
+});
+
+test("enterTarget: the selected row, or the row an auto move just left", () => {
+  const rows = labeledRows("", "", "");
+  const move = { at: 10_000, from: "%0" };
+  assertEquals(enterTarget(rows, 1, null, 10_100)?.paneId, "%1");
+  assertEquals(enterTarget(rows, 1, move, 10_499)?.paneId, "%0");
+  assertEquals(enterTarget(rows, 1, move, 10_500)?.paneId, "%1");
+  // The row the move left has closed since: the selected row stands.
+  assertEquals(
+    enterTarget(rows, 1, { at: 10_000, from: "%9" }, 10_100)?.paneId,
+    "%1",
+  );
+  assertEquals(enterTarget([], 0, null, 0), null);
+});
+
 // --- hintTokens ---
 
 const hintText = (
   filterEnabled: boolean,
   screen: "agents" | "free" = "agents",
   empty = false,
-) => hintTokens({ filterEnabled, screen, empty }).map((t) => t.text).join("");
+  autoRemaining: number | null = null,
+) =>
+  hintTokens({ filterEnabled, autoRemaining, screen, empty }).map((t) => t.text)
+    .join("");
 const agentHints = {
   filterEnabled: false,
+  autoRemaining: null,
   screen: "agents",
   empty: false,
 } as const;
+
+test("hintTokens: a toggles the auto-cycle, whose pill counts down", () => {
+  const off = hintText(false);
+  assertStringIncludes(off, " auto");
+  assertEquals(off.includes(" stop"), false);
+  assertEquals(off.includes(" auto 3s "), false);
+  // Last, so a narrow list clips it before quit.
+  assertEquals(off.indexOf("quit") < off.indexOf(" auto"), true);
+  const on = hintText(false, "agents", false, 3);
+  assertEquals(on.startsWith(" auto 3s ", 1), true);
+  assertStringIncludes(on, " stop");
+  const both = hintText(true, "agents", false, 3);
+  assertEquals(both.indexOf(" auto 3s ") < both.indexOf(" wait/idle "), true);
+});
 
 test("hintTokens: jump leads so a right-side clip never removes it", () => {
   const text = hintText(false);
@@ -1708,7 +1770,17 @@ test("hintTokens: an empty list keeps only the keys that still act", () => {
   const labels = (text: string) =>
     // Two trailing spaces: the key's label is followed by the gap, the
     // " free windows " pill is not.
-    ["jump", "move", "next wait", "clear", " free  ", "agents", "label", "quit"]
+    [
+      "jump",
+      "move",
+      "next wait",
+      "clear",
+      " free  ",
+      "agents",
+      "label",
+      "quit",
+      " auto",
+    ]
       .filter((label) => text.includes(label));
   assertEquals(labels(hintText(false, "agents", true)), [" free  ", "quit"]);
   assertEquals(labels(hintText(true, "agents", true)), [
@@ -1728,7 +1800,11 @@ test("hintTokens: p trails quit wherever there is a preview to toggle", () => {
       true,
       screen,
     );
-    assertEquals(text.endsWith(" preview"), true, screen);
+    assertEquals(
+      text.endsWith(screen === "agents" ? " auto" : " preview"),
+      true,
+      screen,
+    );
   }
   assertEquals(hintText(false, "agents", true).includes("preview"), false);
 });

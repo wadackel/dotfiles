@@ -5125,3 +5125,157 @@ test("S118: sidebar repaints a dirtied screen on Ctrl+L and after a resize", asy
     await teardown();
   }
 });
+
+// The auto-cycle's countdown pill, as on the hint bar.
+const autoPill = (out: string) => /\bauto [1-5]s\b/.test(out);
+// One five-second step and the time to see it drawn.
+const AUTO_STEP_WAIT_MS = 7000;
+
+test("S119: a cycles past labeled rows, and a manual move stops it", async () => {
+  await setupServer();
+  try {
+    await createClaudePane({ status: "running", prompt: "row-1-S119" });
+    await createClaudePane({
+      status: "waiting",
+      prompt: "row-2-S119",
+      userLabel: "parked",
+    });
+    await createClaudePane({ status: "idle", prompt: "row-3-S119" });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("row-1-S119"));
+    assertEquals(autoPill(await captureOutput(agentower)), false);
+
+    await sendKey(agentower, "a");
+    await waitFor(agentower, autoPill);
+    await waitFor(agentower, selectedIncludes("row-3-S119"), AUTO_STEP_WAIT_MS);
+    await waitFor(agentower, selectedIncludes("row-1-S119"), AUTO_STEP_WAIT_MS);
+
+    await sendKey(agentower, "k");
+    await waitFor(
+      agentower,
+      (o) => selectedIncludes("row-3-S119")(o) && !autoPill(o),
+    );
+    await new Promise((r) => setTimeout(r, 6000));
+    assertEquals(
+      selectedIncludes("row-3-S119")(await captureOutput(agentower)),
+      true,
+    );
+
+    await sendKey(agentower, "a");
+    await waitFor(agentower, selectedIncludes("row-1-S119"), AUTO_STEP_WAIT_MS);
+    // A click on another card is a manual move too.
+    await sendClick(agentower, 0, CARD_1);
+    await waitFor(
+      agentower,
+      (o) => selectedIncludes("row-2-S119")(o) && !autoPill(o),
+    );
+
+    // `f` stops it, and `a` does nothing on the free windows screen.
+    await sendKey(agentower, "a");
+    await waitFor(agentower, autoPill);
+    await sendKey(agentower, "f");
+    await waitFor(agentower, (o) => o.includes("free windows") && !autoPill(o));
+    await sendKey(agentower, "a");
+    await new Promise((r) => setTimeout(r, 1500));
+    assertEquals(autoPill(await captureOutput(agentower)), false);
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S120: Enter right after an auto move jumps to the row it left", async () => {
+  await setupServer();
+  try {
+    const paneX = await createClaudePane({
+      status: "running",
+      prompt: "row-x-S120",
+    });
+    const paneY = await createClaudePane({
+      status: "running",
+      prompt: "row-y-S120",
+    });
+    const active = async (pane: string) =>
+      (await tmux([
+        "display-message",
+        "-t",
+        pane,
+        "-p",
+        "#{pane_active}#{window_active}",
+      ]))
+        .trim();
+
+    let agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("row-x-S120"));
+    await sendKey(agentower, "a");
+    await waitFor(agentower, selectedIncludes("row-y-S120"), AUTO_STEP_WAIT_MS);
+    await sendKey(agentower, "Enter");
+    await waitForExit();
+    assertEquals(await active(paneX), "11");
+
+    agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("row-x-S120"));
+    await sendKey(agentower, "a");
+    await waitFor(agentower, selectedIncludes("row-y-S120"), AUTO_STEP_WAIT_MS);
+    await new Promise((r) => setTimeout(r, 1000));
+    await sendKey(agentower, "Enter");
+    await waitForExit();
+    assertEquals(await active(paneY), "11");
+  } finally {
+    await teardown();
+  }
+});
+
+test("S121: sidebar a opens the preview; following the client or p stops it", async () => {
+  await setupServer(SIDEBAR);
+  try {
+    const paneA = await createClaudePane({
+      status: "running",
+      prompt: "row-a-S121",
+    });
+    await createClaudePane({ status: "running", prompt: "row-b-S121" });
+    await createAwaySession();
+    const { clientName } = await attachClient("away");
+    const clientTty = (await tmux([
+      "display-message",
+      "-c",
+      clientName,
+      "-p",
+      "#{client_tty}",
+    ])).trim();
+    const agentower = await spawnAgentower({
+      args: ["--sidebar"],
+      env: { AGENTOWER_CLIENT_TTY: clientTty },
+    });
+    await waitFor(agentower, sidebarSelectedIncludes("row-a-S121"));
+    assertEquals(previewOpen(await captureOutput(agentower)), false);
+
+    await sendKey(agentower, "a");
+    await waitFor(agentower, (o) => previewOpen(o) && autoPill(o));
+    await waitFor(
+      agentower,
+      sidebarSelectedIncludes("row-b-S121"),
+      AUTO_STEP_WAIT_MS,
+    );
+
+    await showOnClient(clientName, paneA);
+    await waitFor(
+      agentower,
+      (o) => sidebarSelectedIncludes("row-a-S121")(o) && !autoPill(o),
+    );
+    // Stopping leaves the preview open.
+    assertEquals(previewOpen(await captureOutput(agentower)), true);
+
+    await sendKey(agentower, "a");
+    await waitFor(agentower, autoPill);
+    await sendKey(agentower, "p");
+    await waitFor(agentower, (o) => !previewOpen(o) && !autoPill(o));
+
+    await sendKey(agentower, "q");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});

@@ -53,6 +53,13 @@ export {
 // manual interaction.
 const TICK_INTERVAL_MS = 1000;
 
+// `a` moves the selection on every this many seconds, long enough to read the
+// last few lines of a preview.
+const AUTO_CYCLE_SECONDS = 5;
+// An Enter this soon after an auto-cycle move was decided on the row before
+// it: seeing a row and pressing a key takes a few hundred milliseconds.
+const AUTO_ENTER_GRACE_MS = 500;
+
 // ---- Pure helpers (extracted to sibling modules for unit testability) ----
 
 import { sanitizeAnsi, truncateAnsiLine } from "./ansi.ts";
@@ -445,6 +452,39 @@ export function nextWaitingIndex(rows: PaneRow[], from: number): number {
     if (rows[i].status === "waiting") return i;
   }
   return from;
+}
+
+// Index the auto-cycle (`a`) moves to: the next unlabeled row after `from`,
+// wrapping; `from` itself when no other row qualifies. Labels are skipped
+// rather than unchanged screens because a label is the user's own "not now",
+// so a row that never comes round has a reason they can see.
+export function nextCycleIndex(rows: PaneRow[], from: number): number {
+  for (let d = 1; d < rows.length; d++) {
+    const i = (from + d) % rows.length;
+    if (rows[i].userLabel === "") return i;
+  }
+  return from;
+}
+
+// The last auto-cycle move: when, and the pane it moved away from.
+export interface AutoMove {
+  at: number;
+  from: string;
+}
+
+// The row Enter jumps to. Within AUTO_ENTER_GRACE_MS of an auto-cycle move it
+// is the row the move left, as long as that is still listed.
+export function enterTarget(
+  rows: PaneRow[],
+  index: number,
+  move: AutoMove | null,
+  now: number,
+): PaneRow | null {
+  if (move && now - move.at < AUTO_ENTER_GRACE_MS) {
+    const left = rows.find((r) => r.paneId === move.from);
+    if (left) return left;
+  }
+  return rows[index] ?? null;
 }
 
 // What `w` keeps: waiting or idle agents nobody has labeled. `kept` holds the
@@ -1023,6 +1063,20 @@ function App({
   // next tick while the client stays where it was.
   const followedPane = useRef<string | null>(null);
   const [filterEnabled, setFilterEnabled] = useState(false);
+  // Seconds until the next auto-cycle move, or null while `a` is off. Kept in
+  // this process only, so every popup opens with the cycle stopped.
+  const [autoRemaining, setAutoRemaining] = useState<number | null>(null);
+  const autoCycle = autoRemaining !== null;
+  const autoMove = useRef<AutoMove | null>(null);
+  // Set at once rather than read from state: an interval callback that runs
+  // between a stop and the commit that clears the interval must not move the
+  // selection or turn the countdown back on.
+  const autoOn = useRef(false);
+  const stopAutoCycle = () => {
+    autoOn.current = false;
+    autoMove.current = null;
+    setAutoRemaining(null);
+  };
   // What `p` chose for the preview; null until then, leaving it to the
   // height. The popup starts from its last `p` (PREVIEW_OPTION); the
   // dashboard and the sidebar keep theirs for this process only.
@@ -1202,6 +1256,7 @@ function App({
     derivedRows.some((r: PaneRow) => r.paneId === clientPane);
   useEffect(() => {
     if (!clientPaneListed || clientPane === followedPane.current) return;
+    stopAutoCycle();
     followedPane.current = clientPane;
     setSelectedPaneId(clientPane);
   }, [clientPane, clientPaneListed]);
@@ -1218,6 +1273,30 @@ function App({
       return derivedRows[next(cur, derivedRows)]?.paneId ?? prev;
     });
   };
+
+  // Re-assigned every render so the interval below, which never re-subscribes,
+  // advances from the rows and the selection on screen.
+  const advanceAutoCycle = useRef(() => {});
+  advanceAutoCycle.current = () => {
+    const next = nextCycleIndex(derivedRows, index);
+    if (next === index) return;
+    autoMove.current = { at: Date.now(), from: derivedRows[index].paneId };
+    setSelectedPaneId(derivedRows[next].paneId);
+  };
+  useEffect(() => {
+    if (!autoCycle) return;
+    let remaining = AUTO_CYCLE_SECONDS;
+    const timerId = setInterval(() => {
+      if (!autoOn.current) return;
+      remaining -= 1;
+      if (remaining <= 0) {
+        advanceAutoCycle.current();
+        remaining = AUTO_CYCLE_SECONDS;
+      }
+      setAutoRemaining(remaining);
+    }, 1000);
+    return () => clearInterval(timerId);
+  }, [autoCycle]);
 
   const writeUserLabel = (
     paneId: string,
@@ -1290,6 +1369,7 @@ function App({
       mouse.button === MOUSE_WHEEL_UP || mouse.button === MOUSE_WHEEL_DOWN
     ) {
       if (!inListArea(geometry, mouse)) return;
+      stopAutoCycle();
       updateSelection(clampStep(mouse.button === MOUSE_WHEEL_UP ? -1 : 1));
       return;
     }
@@ -1301,6 +1381,7 @@ function App({
         onSelect(target);
         if (mode === "popup") exit();
       } else {
+        stopAutoCycle();
         setSelectedPaneId(target.paneId);
       }
     } else if (mouse.button === MOUSE_RIGHT) {
@@ -1331,23 +1412,27 @@ function App({
     }
     if (key.escape) return;
     if (key.return) {
-      onSelect(derivedRows[index] ?? null);
+      onSelect(enterTarget(derivedRows, index, autoMove.current, Date.now()));
       if (mode === "popup") exit();
       return;
     }
     if (key.upArrow || input === "k") {
+      stopAutoCycle();
       updateSelection(wrapStep(-1));
     }
     if (key.downArrow || input === "j") {
+      stopAutoCycle();
       updateSelection(wrapStep(1));
     }
     if (input === "f") {
+      stopAutoCycle();
       toggleScreen();
       return;
     }
     if (input === "p") {
       if (derivedRows.length > 0) {
         const shown = !geometryNow().previewShown;
+        if (!shown) stopAutoCycle();
         setPreviewOverride(shown);
         onPreviewChange?.(shown);
       }
@@ -1356,7 +1441,20 @@ function App({
     // The keys below act on an agent's state, which a free window lacks.
     if (screenRef.current === "free") return;
     if (input === "n") {
+      stopAutoCycle();
       updateSelection((cur, rows) => nextWaitingIndex(rows, cur));
+      return;
+    }
+    if (input === "a") {
+      if (autoCycle) {
+        stopAutoCycle();
+        return;
+      }
+      // Not through onPreviewChange: the preview choice the popup keeps is
+      // the one made with `p`, and `a` is forgotten with the popup.
+      if (!geometryNow().previewShown) setPreviewOverride(true);
+      autoOn.current = true;
+      setAutoRemaining(AUTO_CYCLE_SECONDS);
       return;
     }
     if (input === "w") {
@@ -1531,6 +1629,7 @@ function App({
   const hintBar = (
     <HintBar
       filterEnabled={filterEnabled}
+      autoRemaining={screen === "agents" ? autoRemaining : null}
       screen={screen}
       empty={empty !== null}
       width={listWidth}
