@@ -17,6 +17,7 @@ import {
   STATUS_META,
   USER_LABEL_META,
 } from "./pane_row.ts";
+import { type PrInfo, prUrgency, type RowPr } from "./pr_status.ts";
 import {
   basename,
   elapsedSource,
@@ -109,13 +110,14 @@ const ROW2_ICONS = {
   progress: "󰄱", // nf-md-checkbox-multiple-marked-outline
 } as const;
 
-// Row-2 right block, fixed so the elapsed time and the context gauge line up
-// down the list whether or not a pane has values: gap(2) + elapsed(3) + gap(2)
-// + gauge(GAUGE_CELLS) + percent(5, " 100%").
+// Row-2 right block: gap(2), the PR column and its gap(2) when the pane has a
+// PR, then the context gauge(GAUGE_CELLS) and percent(5, " 100%"), so the
+// gauges line up down the list whatever the PR column holds. The free-window
+// rows keep an elapsed column of ELAPSED_CELLS.
 const ELAPSED_CELLS = 3;
 const GAUGE_CELLS = 8;
 const PCT_CELLS = 5;
-const ROW2_RIGHT_CELLS = 2 + ELAPSED_CELLS + 2 + GAUGE_CELLS + PCT_CELLS;
+const ROW2_GAUGE_CELLS = 2 + GAUGE_CELLS + PCT_CELLS;
 
 // Box Drawing heavy/light horizontals: one cell in charCells and in tmux, and
 // present in the primary font, so the gauge never falls back to a wide glyph.
@@ -171,6 +173,59 @@ function contextPctColor(pct: number | null): string {
   return pct < 50 ? DOGRUN.ok : pct < 75 ? DOGRUN.warn : DOGRUN.err;
 }
 
+// --- Pull request mark ---
+
+// nf-oct-git_pull_request / git_pull_request_draft / git_merge: one cell each
+// in CaskaydiaCove Nerd Font Mono, which has no ✓ or ✗.
+const PR_ICONS = {
+  open: "\u{F407}",
+  draft: "\u{F4DD}",
+  merged: "\u{F419}",
+} as const;
+// vim-dogrun has no purple.
+const PR_MERGED_COLOR = "#b871b8";
+
+// One icon for the PR, coloured by its most urgent state; merged and draft are
+// told apart by shape. What the trouble is shows as the wait reason.
+export function prMark(pr: PrInfo): { icon: string; color: string } {
+  if (pr.state === "MERGED") {
+    return { icon: PR_ICONS.merged, color: PR_MERGED_COLOR };
+  }
+  const urgency = prUrgency(pr);
+  const color = urgency === 3
+    ? STATUS_META.error.color
+    : urgency === 2
+    ? DOGRUN.sandy
+    : pr.draft
+    ? DOGRUN.muted
+    : DOGRUN.ok;
+  return { icon: pr.draft ? PR_ICONS.draft : PR_ICONS.open, color };
+}
+
+// The list rows' PR column: the icon, then "#139" and "+2" for the other open
+// PRs. Each is its own Text: a PUA glyph sharing a Text with what follows it
+// trips the Ink clipping bug described at PaneRowLine.
+function prColumn(pr: RowPr): { tokens: UsageToken[]; cells: number } {
+  const mark = prMark(pr.primary);
+  const tokens: UsageToken[] = [
+    { text: mark.icon, color: mark.color },
+    { text: ` #${pr.primary.number}`, color: DOGRUN.fgDim },
+  ];
+  if (pr.others > 0) {
+    tokens.push({ text: ` +${pr.others}`, color: DOGRUN.muted });
+  }
+  return {
+    tokens,
+    cells: tokens.reduce((n, t) => n + stringCells(t.text), 0),
+  };
+}
+
+const PrColumn: React.FC<{ tokens: UsageToken[] }> = ({ tokens }) => (
+  <>
+    {tokens.map((t, i) => <Text key={i} color={t.color}>{t.text}</Text>)}
+  </>
+);
+
 // --- Row-1 display selector ---
 
 // Pick the row-1 icon / text / color for a pane. When the pane carries a
@@ -197,7 +252,6 @@ export function displayMeta(
 
 interface PaneRowLineProps {
   row: PaneRow;
-  now: number;
   selected: boolean;
   taskProgress: TaskProgress | null;
   listWidth: number;
@@ -206,7 +260,6 @@ interface PaneRowLineProps {
 export const PaneRowLine: React.FC<PaneRowLineProps> = (
   {
     row,
-    now,
     selected,
     taskProgress,
     listWidth,
@@ -216,7 +269,11 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
   const marker = selected ? "▌ " : "  ";
   const textPad = display.text.padEnd(STATUS_OR_LABEL_TEXT_WIDTH);
   const { repo, worktree, branch: branchName } = locationParts(row);
-  const budget = Math.max(0, listWidth - 2 - ROW2_RIGHT_CELLS);
+  const pr = row.pr ? prColumn(row.pr) : null;
+  const budget = Math.max(
+    0,
+    listWidth - 2 - ROW2_GAUGE_CELLS - (pr ? pr.cells + 2 : 0),
+  );
   const locationBudget = Math.max(
     0,
     budget - SEG_PREFIX_CELLS - ROW2_SEP.length - 18,
@@ -359,10 +416,6 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
   const chipFill = selected ? DOGRUN.bgChipOnBand : DOGRUN.bgChip;
   const chipText = selected ? DOGRUN.fgChipOnBand : DOGRUN.fgChip;
 
-  const since = elapsedSource(row);
-  const elapsed = since === null || since > now
-    ? ""
-    : formatElapsed(since, now);
   // row.contextUsedPct is sourced from the @pane_context_used_pct tmux option
   // (written by statusline.sh, read via pane_row.ts's TMUX_FORMAT).
   const pct = row.contextUsedPct;
@@ -419,9 +472,15 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
             </React.Fragment>
           ))}
         <Box flexGrow={1} />
-        <Text color={DOGRUN.fgDim}>
-          {"  " + elapsed.padStart(ELAPSED_CELLS) + "  "}
-        </Text>
+        <Text>{"  "}</Text>
+        {pr
+          ? (
+            <>
+              <PrColumn tokens={pr.tokens} />
+              <Text>{"  "}</Text>
+            </>
+          )
+          : null}
         {pct === null ? <Text>{" ".repeat(GAUGE_CELLS + PCT_CELLS)}</Text> : (
           <>
             <Text color={pctColor}>{GAUGE_FILLED.repeat(lit)}</Text>
@@ -446,18 +505,17 @@ const SIDEBAR_ROW_INDENT = 4;
 
 interface SidebarRowLineProps {
   row: PaneRow;
-  now: number;
   selected: boolean;
   listWidth: number;
 }
 
 // The WezTerm sidebar's card: where (`repo(worktree) · branch`), then what
-// (the task line) with the elapsed time on the right, between the same blank
+// (the task line) with the PR column on the right, between the same blank
 // rows as PaneRowLine's. The agent, state and context usage live on the
 // preview's bottom edge instead. Both content rows leave the last cell free so
 // text never touches the pane's edge.
 export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
-  { row, now, selected, listWidth }: SidebarRowLineProps,
+  { row, selected, listWidth }: SidebarRowLineProps,
 ) => {
   const display = displayMeta(row);
   const marker = selected ? "▌ " : "  ";
@@ -468,14 +526,11 @@ export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
     branch,
     Math.max(0, listWidth - SIDEBAR_ROW_INDENT - 1),
   );
-  const since = elapsedSource(row);
-  const elapsed = since === null || since > now
-    ? ""
-    : formatElapsed(since, now);
-  const right = " " + elapsed.padStart(ELAPSED_CELLS) + " ";
+  const pr = row.pr ? prColumn(row.pr) : null;
+  const rightCells = pr ? pr.cells + 2 : 1;
   const summary = truncateToCells(
     summaryOf(row),
-    Math.max(0, listWidth - SIDEBAR_ROW_INDENT - right.length - 1),
+    Math.max(0, listWidth - SIDEBAR_ROW_INDENT - rightCells - 1),
   );
   return (
     <Box
@@ -503,7 +558,15 @@ export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
         <Text>{"  "}</Text>
         <Text color={DOGRUN.fg} bold={selected}>{summary}</Text>
         <Box flexGrow={1} />
-        <Text color={DOGRUN.fgDim}>{right}</Text>
+        <Text>{" "}</Text>
+        {pr
+          ? (
+            <>
+              <PrColumn tokens={pr.tokens} />
+              <Text>{" "}</Text>
+            </>
+          )
+          : null}
       </Box>
       <Text color={DOGRUN.accent}>{marker}</Text>
     </Box>
@@ -879,26 +942,73 @@ export function usageStackedCardRows(usages: AgentUsage[]): number {
   return 2 + present.reduce((n, u) => n + 1 + u.windows.length, 0);
 }
 
-// The sidebar keeps the agent off the list rows and shows it, with the state
-// and the context usage, on the preview's bottom edge. A waiting or failed
-// pane names its reason instead of the bare state.
-export function previewFooterTokens(row: PaneRow): UsageToken[] {
+// The preview's bottom edge: the agent, the state (a waiting or failed pane
+// names its reason instead), the PR, background work, the context usage and
+// the elapsed time. The list rows leave all but the PR to it. When `budget`
+// is short, the elapsed time goes first, then the context usage, then the
+// background work; the rest is cut by the card.
+export function previewFooterTokens(
+  row: PaneRow,
+  opts: { now?: number; stale?: boolean; budget?: number } = {},
+): UsageToken[] {
   const sep: UsageToken = { text: " · ", color: DOGRUN.muted };
-  const out: UsageToken[] = [{ text: row.agent, color: DOGRUN.fgChip }];
+  // Groups dropped in descending `drop`; 0 is never dropped.
+  const groups: { drop: number; tokens: UsageToken[] }[] = [
+    { drop: 0, tokens: [{ text: row.agent, color: DOGRUN.fgChip }] },
+  ];
   const meta = STATUS_META[row.status];
   const attention = row.status === "waiting" || row.status === "error";
   const state = attention && row.waitReason ? row.waitReason : meta.short;
-  if (state) out.push(sep, { text: state, color: meta.color });
-  if (row.status === "running" && row.background) {
-    out.push(sep, { text: `bg: ${row.background}`, color: DOGRUN.sandy });
+  if (state) {
+    groups.push({ drop: 0, tokens: [{ text: state, color: meta.color }] });
   }
-  if (row.contextUsedPct !== null) {
-    out.push(sep, {
-      text: `${row.contextUsedPct}%`,
-      color: contextPctColor(row.contextUsedPct),
+  if (row.pr) {
+    const { primary, others } = row.pr;
+    const mark = prMark(primary);
+    const ci = primary.total > 0 ? ` ${primary.passed}/${primary.total}` : "";
+    const tokens: UsageToken[] = [
+      { text: mark.icon, color: mark.color },
+      { text: ` #${primary.number}${ci}`, color: DOGRUN.fgDim },
+    ];
+    if (others > 0) tokens.push({ text: ` +${others}`, color: DOGRUN.muted });
+    if (opts.stale) tokens.push({ text: " stale", color: DOGRUN.muted });
+    groups.push({ drop: 0, tokens });
+  }
+  if (row.status === "running" && row.background) {
+    groups.push({
+      drop: 1,
+      tokens: [{ text: `bg: ${row.background}`, color: DOGRUN.sandy }],
     });
   }
-  return out;
+  if (row.contextUsedPct !== null) {
+    groups.push({
+      drop: 2,
+      tokens: [{
+        text: `${row.contextUsedPct}%`,
+        color: contextPctColor(row.contextUsedPct),
+      }],
+    });
+  }
+  const since = elapsedSource(row);
+  if (opts.now !== undefined && since !== null && since <= opts.now) {
+    groups.push({
+      drop: 3,
+      tokens: [{ text: formatElapsed(since, opts.now), color: DOGRUN.fgDim }],
+    });
+  }
+  const flat = (gs: typeof groups): UsageToken[] =>
+    gs.flatMap((g, i) => i > 0 ? [sep, ...g.tokens] : g.tokens);
+  const cells = (ts: UsageToken[]) =>
+    ts.reduce((n, t) => n + stringCells(t.text), 0);
+  let kept = groups;
+  const budget = opts.budget;
+  while (budget !== undefined && cells(flat(kept)) > budget) {
+    const top = Math.max(...kept.map((g) => g.drop));
+    if (top === 0) break;
+    const at = kept.findIndex((g) => g.drop === top);
+    kept = kept.filter((_g, i) => i !== at);
+  }
+  return flat(kept);
 }
 
 // Ink clips against the root box height, so a wrapped row would silently

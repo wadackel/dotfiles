@@ -7,6 +7,7 @@ import {
   parseTitleIdentity,
   topLevelCodexPid,
 } from "../shared/agent-presence.ts";
+import type { RowPr } from "./pr_status.ts";
 
 export type PaneStatus = "running" | "waiting" | "idle" | "error" | "";
 
@@ -75,6 +76,12 @@ export interface PaneRow {
   // agentower-doctor shares.
   repoName?: string;
   worktreeName?: string;
+  // `owner/name` of the github.com remote, and the branch origin/HEAD names;
+  // filled by the same lookup.
+  repoSlug?: string;
+  defaultBranch?: string;
+  // Filled by agentower.tsx from the PR cache (pr_status.ts).
+  pr?: RowPr | null;
 }
 
 // Status → display metadata. Mirrors bash tmux-window-picker.sh:59-78 (icon + short text).

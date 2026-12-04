@@ -241,7 +241,7 @@ test("S68: startup Codex is idle, filterable and selectable before hook registra
     );
     assertStringIncludes(selectedLine(running), " run ");
     assertEquals(
-      running.split("\n").filter((l) => l.includes(" codex ")).length,
+      listLines(running).filter((l) => l.includes(" codex ")).length,
       1,
     );
     await sendKey(agentower, "m");
@@ -309,7 +309,7 @@ test("S69: startup discovery drops old session data and removes exited Codex", a
       ]
     ) assertFalse(rows.includes(marker), marker);
     assertEquals(
-      out.split("\n").filter((l) => l.includes(" codex ")).length,
+      listLines(out).filter((l) => l.includes(" codex ")).length,
       1,
     );
     await tmux(["kill-pane", "-t", pane]);
@@ -321,6 +321,14 @@ test("S69: startup discovery drops old session data and removes exited Codex", a
     await teardown();
   }
 });
+
+// The preview's bottom edge names the selected pane's agent and state, on the
+// same terminal row as the hint bar in a side-by-side popup; a check about
+// the list rows leaves that row out.
+const PREVIEW_EDGE = " ─╯";
+function listLines(out: string): string[] {
+  return out.split("\n").filter((l) => !l.includes(PREVIEW_EDGE));
+}
 
 // Row 1 of the selected pane, which carries the prompt the scenarios identify
 // panes by. The "▌" marker runs down all four rows of the selected card, and
@@ -567,13 +575,16 @@ test("S7: last-edit-file renders basename only", async () => {
 });
 
 // S8: readTaskProgress enumerates ~/.claude/tasks/<sessionId>/*.json.
-// HOME points at a checked-in fixture, which the run must leave unchanged.
+// HOME is a copy of the checked-in fixture: Agentower writes its PR cache
+// under ~/.cache, which must not land in the tracked directory.
 test("S8: task progress 2/3 from tasks dir", async () => {
   const originalHome = process.env.HOME;
   const fixtureHome = join(import.meta.dirname, "fixtures/task-progress-home");
+  const tempHome = await mkdtemp("/tmp/agentower-e2e-home-");
+  await copyDirRecursive(`${fixtureHome}/.claude`, `${tempHome}/.claude`);
   const cacheDir = process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH ??
     (originalHome ? `${originalHome}/Library/Caches/bun/@t@` : undefined);
-  const env: Record<string, string> = { HOME: fixtureHome };
+  const env: Record<string, string> = { HOME: tempHome };
   if (cacheDir !== undefined) env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = cacheDir;
   await setupServer();
   try {
@@ -590,13 +601,14 @@ test("S8: task progress 2/3 from tasks dir", async () => {
     await waitForExit();
   } finally {
     await teardown();
+    await rm(tempHome, { recursive: true, force: true });
   }
 });
 
-// S9: an idle pane's elapsed column counts from its last activity. Using a
-// fixed timestamp 42s in the past keeps the assertion deterministic without
-// depending on precise scheduling.
-test("S9: idle pane shows time since last activity in the elapsed column", async () => {
+// S9: an idle pane's elapsed time, last on the preview's bottom edge, counts
+// from its last activity. Using a fixed timestamp 42s in the past keeps the
+// assertion deterministic without depending on precise scheduling.
+test("S9: idle pane shows time since last activity on the preview edge", async () => {
   await setupServer();
   try {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -609,11 +621,11 @@ test("S9: idle pane shows time since last activity in the elapsed column", async
     const agentower = await spawnAgentower();
     const out = await captureOutput(agentower);
     // Allow ±1s jitter from render timing (42s → 42 or 43).
-    const matched = / 4[23]s {2}/.test(out);
+    const matched = / 4[23]s ─╯/.test(out);
     assertEquals(
       matched,
       true,
-      `elapsed column did not render the idle duration:\n${out}`,
+      `preview edge did not render the idle duration:\n${out}`,
     );
     await sendKey(agentower, "Escape");
     await waitForExit();
@@ -1262,7 +1274,7 @@ test("S22c: a row labeled under the filter stays until the next w", async () => 
     assertStringIncludes(twice, other);
     // List rows only: the hint bar's "preview" contains "review".
     assertFalse(
-      twice.split("\n").some((l) =>
+      listLines(twice).some((l) =>
         l.includes("claude") && l.includes("review")
       ),
       `the second m labeled the neighbouring row:\n${twice}`,
@@ -1556,7 +1568,7 @@ test("S-N1: userLabel='feedback' renders label text in row-1", async () => {
     assertStringIncludes(out, "feedback");
     // Status text from the underlying PaneStatus is suppressed.
     assertFalse(
-      out.includes(" run "),
+      listLines(out).some((l) => l.includes(" run ")),
       `status text 'run' leaked into labeled row:\n${out}`,
     );
 
@@ -3558,7 +3570,9 @@ test("S81: a narrow popup puts the preview and the usage card under the list", a
     const lines = out.split("\n");
     const [preview, usage] = cardEdges(lines);
     const hint = lines.findIndex((l) => l.includes(" quit"));
-    const listRows = lines.flatMap((l, i) => l.includes(" idle ") ? [i] : []);
+    const listRows = lines.flatMap((l, i) =>
+      l.includes(" idle ") && !l.includes(PREVIEW_EDGE) ? [i] : []
+    );
 
     assertEquals(listRows.length, 2, out);
     assertEquals(listRows.every((i) => i < preview.top), true, out);
@@ -5276,6 +5290,189 @@ test("S121: sidebar a opens the preview; following the client or p stops it", as
     await sendKey(agentower, "q");
     await waitForExit();
   } finally {
+    await teardown();
+  }
+});
+
+// ---- Pull requests ----
+
+const PR_ICON = "\u{F407}";
+
+async function prCacheDir(): Promise<string> {
+  return join(await sandboxHomePath(), ".cache", "agentower");
+}
+
+// attemptedAtSec in the future keeps every Agentower of the scenario from
+// starting a fetch that would replace the fixture.
+async function writePrCache(
+  fetchedAtSec: number,
+  sessions: Record<string, number[]>,
+  prs: { number: number; ci: string; passed: number; total: number }[],
+): Promise<void> {
+  const dir = await prCacheDir();
+  await mkdir(dir, { recursive: true });
+  const cache = {
+    version: 1,
+    fetchedAtSec,
+    attemptedAtSec: Math.floor(Date.now() / 1000) + 3600,
+    branches: {},
+    sessions: Object.fromEntries(
+      Object.entries(sessions).map(([s, ns]) => [s, ns.map((n) => `o/r#${n}`)]),
+    ),
+    prs: Object.fromEntries(prs.map((p) => [`o/r#${p.number}`, {
+      repo: "o/r",
+      number: p.number,
+      state: "OPEN",
+      draft: false,
+      mergedAtSec: null,
+      author: "me",
+      crossRepo: false,
+      ci: p.ci,
+      passed: p.passed,
+      total: p.total,
+      changesRequested: false,
+      conflict: false,
+    }])),
+  };
+  await writeFile(join(dir, "pr-status.json"), JSON.stringify(cache));
+}
+
+async function clearPrCache(): Promise<void> {
+  await rm(await prCacheDir(), { recursive: true, force: true });
+}
+
+const PR_PANES = [
+  { number: 139, ci: "failure", passed: 3, total: 5 },
+  { number: 140, ci: "success", passed: 5, total: 5 },
+  { number: 200, ci: "pending", passed: 1, total: 4 },
+];
+
+// S122: an idle pane whose PR failed CI waits on it, with the PR column where
+// the elapsed time was and the PR's CI count on the preview's bottom edge.
+test("S122: popup rows show the PR column, an idle pane with failed CI waits", async () => {
+  await setupServer({ cols: 200, rows: 40 });
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    await writePrCache(nowSec, {
+      "claude/s122-a": [139, 140],
+      "claude/s122-b": [200],
+    }, PR_PANES);
+    const home = await sandboxHomePath();
+    const idle = await createClaudePane({
+      cwd: home,
+      status: "idle",
+      prompt: "row-S122a",
+      sessionId: "s122-a",
+      lastTool: "Bash",
+      lastActivityAtSec: nowSec - 12 * 60,
+    });
+    await setContextPct(idle, 41);
+    await createClaudePane({
+      cwd: home,
+      status: "running",
+      prompt: "row-S122b",
+      sessionId: "s122-b",
+      currentTool: "Bash",
+    });
+    const agentower = await spawnAgentower({ selfPane: idle });
+    const out = await waitFor(
+      agentower,
+      (o) => o.includes("row-S122b") && o.includes("ci failed · " + PR_ICON),
+    );
+    const lines = out.split("\n");
+    const rowOf = (task: string) =>
+      lines[lines.findIndex((l) => l.includes(task)) + 1] ?? "";
+    assertStringIncludes(lines.find((l) => l.includes("row-S122a"))!, "◐ wait");
+    assertStringIncludes(rowOf("row-S122a"), "! ci failed");
+    assertStringIncludes(rowOf("row-S122a"), `${PR_ICON} #139 +1  `);
+    assertFalse(/ 12m /.test(rowOf("row-S122a")), rowOf("row-S122a"));
+    assertStringIncludes(rowOf("row-S122b"), `${PR_ICON} #200  `);
+    assertFalse(rowOf("row-S122b").includes("!"), rowOf("row-S122b"));
+    assertStringIncludes(
+      out,
+      `claude · ci failed · ${PR_ICON} #139 3/5 +1 · 41% · 12m ─╯`,
+    );
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await clearPrCache();
+    await teardown();
+  }
+});
+
+// S123: the sidebar keeps the task on row 2 and puts the PR on its right; the
+// wait reason and an old fetch's `stale` go to the preview's bottom edge.
+test("S123: sidebar rows show the PR, the footer names the reason and stale", async () => {
+  await setupServer(SIDEBAR);
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    await writePrCache(nowSec - 600, { "claude/s123": [139] }, PR_PANES);
+    const pane = await createClaudePane({
+      cwd: await sandboxHomePath(),
+      status: "waiting",
+      waitReason: "idle prompt",
+      prompt: "row-S123",
+      sessionId: "s123",
+    });
+    await setContextPct(pane, 34);
+    const agentower = await spawnAgentower({ args: ["--sidebar"] });
+    const listed = await waitFor(
+      agentower,
+      (o) => o.includes("row-S123") && o.includes(`${PR_ICON} #139`),
+    );
+    const task = listed.split("\n").find((l) => l.includes("row-S123"))!;
+    assertEquals(task.trimEnd().endsWith(`${PR_ICON} #139`), true, task);
+    assertEquals(stringCells(task.trimEnd()) <= SIDEBAR.cols - 1, true, task);
+
+    await sendKey(agentower, "p");
+    const opened = await waitFor(
+      agentower,
+      (o) => previewOpen(o) && o.includes("stale"),
+    );
+    const footer = opened.split("\n").find((l) => l.includes("stale"))!;
+    assertStringIncludes(
+      footer,
+      `claude · ci failed · ${PR_ICON} #139 3/5 stale`,
+    );
+    assertEquals(stringCells(footer.trimEnd()), SIDEBAR.cols);
+    await sendKey(agentower, "q");
+    await waitForExit();
+  } finally {
+    await clearPrCache();
+    await teardown();
+  }
+});
+
+// S124: with no cache, opening Agentower starts the fetch in a process of its
+// own, which leaves a cache behind; with nothing to ask GitHub (no repository,
+// no transcript) it records an empty, successful fetch.
+test("S124: opening Agentower without a PR cache starts a background fetch", async () => {
+  await setupServer({ cols: 120, rows: 30 });
+  try {
+    await clearPrCache();
+    await createClaudePane({
+      cwd: await sandboxHomePath(),
+      status: "idle",
+      prompt: "row-S124",
+      sessionId: "s124",
+    });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, (o) => o.includes("row-S124"));
+    const path = join(await prCacheDir(), "pr-status.json");
+    const deadline = Date.now() + 10_000;
+    let text = "";
+    while (Date.now() < deadline) {
+      text = await readFile(path, "utf8").catch(() => "");
+      if (text) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const cache = JSON.parse(text || "null");
+    assertEquals(typeof cache?.fetchedAtSec, "number", text);
+    assertEquals(cache.prs, {});
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await clearPrCache();
     await teardown();
   }
 });

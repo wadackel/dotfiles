@@ -77,6 +77,8 @@ export interface GitLocation {
   // .git/worktrees/<name>, which is the file `git symbolic-ref HEAD` reads, so
   // branchFromHead over it is equivalent to running git and costs no process.
   gitDir: string;
+  // Shared by every worktree of the repository: config and remote refs.
+  commonDir: string;
 }
 
 // Parse `git rev-parse --path-format=absolute --show-toplevel --git-dir
@@ -92,7 +94,12 @@ export function parseGitLocation(stdout: string): GitLocation | null {
   const repo = common.startsWith(".")
     ? basename(commonDir.replace(/\/+$/, "").replace(/\/[^/]*$/, ""))
     : common.replace(/\.git$/, "");
-  return { repo, worktree: gitDir === commonDir ? "" : basename(top), gitDir };
+  return {
+    repo,
+    worktree: gitDir === commonDir ? "" : basename(top),
+    gitDir,
+    commonDir,
+  };
 }
 
 // The branch a HEAD file names, or "" when it points at a commit rather than a

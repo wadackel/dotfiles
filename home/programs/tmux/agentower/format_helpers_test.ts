@@ -170,7 +170,12 @@ test("summaryOf: preserves full CJK prompt (caller truncates by width)", () => {
 test("parseGitLocation: main checkout has no worktree", () => {
   assertEquals(
     parseGitLocation("/src/dotfiles\n/src/dotfiles/.git\n/src/dotfiles/.git\n"),
-    { repo: "dotfiles", worktree: "", gitDir: "/src/dotfiles/.git" },
+    {
+      repo: "dotfiles",
+      worktree: "",
+      gitDir: "/src/dotfiles/.git",
+      commonDir: "/src/dotfiles/.git",
+    },
   );
 });
 
@@ -184,6 +189,7 @@ test("parseGitLocation: linked worktree names the repo after the common dir", ()
       repo: "dotfiles",
       worktree: "obsidian",
       gitDir: "/src/dotfiles/.git/worktrees/obsidian",
+      commonDir: "/src/dotfiles/.git",
     },
   );
 });
@@ -193,7 +199,12 @@ test("parseGitLocation: bare repo.git with a linked worktree drops .git", () => 
     parseGitLocation(
       "/src/wt\n/src/repo.git/worktrees/wt\n/src/repo.git\n",
     ),
-    { repo: "repo", worktree: "wt", gitDir: "/src/repo.git/worktrees/wt" },
+    {
+      repo: "repo",
+      worktree: "wt",
+      gitDir: "/src/repo.git/worktrees/wt",
+      commonDir: "/src/repo.git",
+    },
   );
 });
 
@@ -206,6 +217,7 @@ test("parseGitLocation: .bare layout names the repo after its parent", () => {
       repo: "repo",
       worktree: "main",
       gitDir: "/src/repo/.bare/worktrees/main",
+      commonDir: "/src/repo/.bare",
     },
   );
 });
@@ -220,6 +232,7 @@ test("parseGitLocation: submodule is named after its module dir", () => {
       repo: "chibios",
       worktree: "",
       gitDir: "/src/qmk/.git/modules/lib/chibios",
+      commonDir: "/src/qmk/.git/modules/lib/chibios",
     },
   );
 });

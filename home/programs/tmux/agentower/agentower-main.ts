@@ -6,6 +6,8 @@
 // would run before setRawMode, and a key typed during startup would be lost.
 // `--snapshot` and `--restore` leave before raw mode: launchd's minutely
 // snapshot must not load ink, and the restore loads its picker on its own.
+// `--fetch-prs` is the PR fetch an open Agentower starts in the background
+// (pr_status.ts); it has no tty to switch.
 
 import { trace } from "./trace.ts";
 
@@ -15,6 +17,10 @@ const argv = process.argv.slice(2);
 if (argv.includes("--snapshot") || argv.includes("--restore")) {
   const { runRestoreCli } = await import("./restore.ts");
   process.exit(await runRestoreCli(argv));
+}
+if (argv.includes("--fetch-prs")) {
+  const { runPrFetch } = await import("./agentower.tsx");
+  process.exit(await runPrFetch());
 }
 
 // Measured under Bun 1.4.2: with this early switch, keys sent to the tty

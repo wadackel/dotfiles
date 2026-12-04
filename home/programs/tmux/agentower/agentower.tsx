@@ -2,7 +2,16 @@
 // ink + React on Bun. SSOT: @pane_* tmux pane options written by claude-pane-status.ts.
 
 import { spawn } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { useEffect, useRef, useState } from "react";
 import { readSessionSummary } from "../../agents/memo/summary-cache.ts";
 import { Box, type Key, render, Text, useApp, useInput, useStdout } from "ink";
@@ -97,6 +106,23 @@ import {
 import { type AgentUsage, readAgentUsage } from "../shared/agent-usage.ts";
 import { trace } from "./trace.ts";
 import { parseProcesses } from "../shared/agent-presence.ts";
+import {
+  buildPrQuery,
+  defaultBranchFromOriginHead,
+  emptyPrCache,
+  type FetchTargets,
+  githubSlugFromConfig,
+  type LinkState,
+  parseLinkState,
+  parsePrCache,
+  type PrCache,
+  prCacheFromResponse,
+  prCacheStale,
+  prFetchDue,
+  resolveRowPr,
+  scanLinks,
+  withPrAttention,
+} from "./pr_status.ts";
 
 // The ink + React module graph is ~100ms of this file's cost, and it is
 // already evaluated by the time this line runs.
@@ -608,7 +634,7 @@ async function gitLocation(dir: string): Promise<GitLocation> {
     // spawn fails with ENOENT when cwd does not exist.
   }
   const resolved = location ??
-    { repo: basename(dir), worktree: "", gitDir: "" };
+    { repo: basename(dir), worktree: "", gitDir: "", commonDir: "" };
   gitLocationCache.set(dir, resolved);
   return resolved;
 }
@@ -719,6 +745,9 @@ async function fetchPanes(
     row.worktreeName = location.worktree;
     row.worktreeBranch = row.worktreeBranch ||
       await readHeadBranch(location.gitDir);
+    const remote = await githubRemote(location.commonDir);
+    row.repoSlug = remote.slug;
+    row.defaultBranch = remote.defaultBranch;
     return location.gitDir !== "";
   };
   await Promise.all([
@@ -728,6 +757,268 @@ async function fetchPanes(
     }),
   ]);
   return { rows, free };
+}
+
+// The remote a checkout pushes to is read from files rather than through git,
+// once per repository for the life of the process, because it sits on the
+// tick and git would read the repository's own config to answer.
+const githubRemoteCache = new Map<
+  string,
+  { slug: string; defaultBranch: string }
+>();
+
+async function githubRemote(
+  commonDir: string,
+): Promise<{ slug: string; defaultBranch: string }> {
+  if (!commonDir) return { slug: "", defaultBranch: "" };
+  const cached = githubRemoteCache.get(commonDir);
+  if (cached) return cached;
+  const read = (path: string) => readFile(path, "utf8").catch(() => "");
+  const [config, originHead] = await Promise.all([
+    read(`${commonDir}/config`),
+    read(`${commonDir}/refs/remotes/origin/HEAD`),
+  ]);
+  const remote = {
+    slug: githubSlugFromConfig(config),
+    defaultBranch: defaultBranchFromOriginHead(originHead),
+  };
+  githubRemoteCache.set(commonDir, remote);
+  return remote;
+}
+
+// ---- Pull requests (pr_status.ts) ----
+
+function prCacheDir(): string | null {
+  const home = process.env.HOME;
+  return home ? `${home}/.cache/agentower` : null;
+}
+
+export async function readPrCache(): Promise<PrCache | null> {
+  const dir = prCacheDir();
+  if (!dir) return null;
+  try {
+    return parsePrCache(await readFile(`${dir}/pr-status.json`, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// Every row gets its PR, and an idle one with a PR in trouble waits.
+export function withPrs(rows: PaneRow[], cache: PrCache | null): PaneRow[] {
+  if (!cache) return rows;
+  return rows.map((row) =>
+    row.startup
+      ? row
+      : withPrAttention({ ...row, pr: resolveRowPr(row, cache) })
+  );
+}
+
+// Detached, so a popup closed before `gh` answers still leaves the answer in
+// the cache for the next one. A compiled binary runs itself; the source entry
+// is run through the same Bun with the shebang's flags.
+function spawnPrFetch(): void {
+  const script = process.argv[1] ?? "";
+  const args = script.startsWith("/$bunfs/") ? ["--fetch-prs"] : [
+    "--no-env-file",
+    "--no-install",
+    "--config=/dev/null",
+    script,
+    "--fetch-prs",
+  ];
+  try {
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // the next due tick tries again
+  }
+}
+
+async function writeAtomic(path: string, text: string): Promise<void> {
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, text);
+  await rename(tmp, path);
+}
+
+// One fetch at a time across every Agentower process. A lock older than a
+// minute belongs to a fetch that died and is taken over.
+async function takeLock(path: string): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await (await open(path, "wx")).close();
+      return true;
+    } catch {
+      try {
+        const age = Date.now() - (await stat(path)).mtimeMs;
+        if (age < 60_000) return false;
+        await rm(path, { force: true });
+      } catch {
+        // removed by its owner in the meantime: try again
+      }
+    }
+  }
+  return false;
+}
+
+async function findTranscript(
+  home: string,
+  sessionId: string,
+): Promise<string> {
+  const root = `${home}/.claude/projects`;
+  let dirs: string[] = [];
+  try {
+    dirs = await readdir(root);
+  } catch {
+    return "";
+  }
+  for (const dir of dirs) {
+    const path = `${root}/${dir}/${sessionId}.jsonl`;
+    try {
+      if ((await stat(path)).isFile()) return path;
+    } catch {
+      // not in this project
+    }
+  }
+  return "";
+}
+
+// Reads each live Claude session's transcript from where the last fetch left
+// off, and forgets sessions no pane shows any more.
+async function updateSessionLinks(
+  home: string,
+  rows: PaneRow[],
+  state: LinkState,
+): Promise<Record<string, string[]>> {
+  const next: LinkState["sessions"] = {};
+  for (const row of rows) {
+    if (row.agent !== "claude" || !SESSION_ID_RE.test(row.sessionId)) continue;
+    const sid = row.sessionId;
+    const prev = state.sessions[sid];
+    const path = prev?.path || await findTranscript(home, sid);
+    if (!path) continue;
+    let size: number;
+    try {
+      size = (await stat(path)).size;
+    } catch {
+      continue;
+    }
+    const resume = prev && prev.path === path && prev.offset <= size;
+    let pos = resume ? prev.offset : 0;
+    const links = resume ? [...prev.links] : [];
+    if (pos < size) {
+      const fh = await open(path, "r");
+      try {
+        let chunkSize = 8 * 1024 * 1024;
+        while (pos < size) {
+          const len = Math.min(chunkSize, size - pos);
+          const buf = Buffer.alloc(len);
+          const { bytesRead } = await fh.read(buf, 0, len, pos);
+          const scanned = scanLinks(buf.subarray(0, bytesRead));
+          if (scanned.consumed === 0) {
+            if (pos + len >= size) break;
+            chunkSize *= 2;
+            continue;
+          }
+          for (const l of scanned.links) if (!links.includes(l)) links.push(l);
+          pos += scanned.consumed;
+        }
+      } finally {
+        await fh.close();
+      }
+    }
+    next[sid] = { path, offset: pos, links };
+  }
+  state.sessions = next;
+  return Object.fromEntries(
+    Object.entries(next).map(([sid, e]) => [`claude/${sid}`, e.links]),
+  );
+}
+
+function fetchTargets(
+  rows: PaneRow[],
+  sessionLinks: Record<string, string[]>,
+): FetchTargets {
+  const branches = new Map<string, { repo: string; branch: string }>();
+  for (const row of rows) {
+    const branch = row.worktreeBranch;
+    if (!row.repoSlug || !branch || branch === row.defaultBranch) continue;
+    branches.set(`${row.repoSlug}:${branch}`, { repo: row.repoSlug, branch });
+  }
+  const numbers = new Map<string, { repo: string; number: number }>();
+  for (const key of Object.values(sessionLinks).flat()) {
+    const m = /^(.+)#(\d+)$/.exec(key);
+    if (m) numbers.set(key, { repo: m[1], number: Number(m[2]) });
+  }
+  return { branches: [...branches.values()], numbers: [...numbers.values()] };
+}
+
+// `agentower --fetch-prs`: one GitHub query for every pane's PRs, written to
+// the cache the open Agentower processes read. A failed query keeps the last
+// good result and only moves attemptedAtSec.
+export async function runPrFetch(): Promise<number> {
+  const home = process.env.HOME;
+  const dir = prCacheDir();
+  if (!home || !dir) return 1;
+  await mkdir(dir, { recursive: true });
+  const lock = `${dir}/pr-fetch.lock`;
+  if (!await takeLock(lock)) return 0;
+  try {
+    const cachePath = `${dir}/pr-status.json`;
+    const linksPath = `${dir}/pr-links.json`;
+    const { rows } = await fetchPanes(false);
+    const state = parseLinkState(
+      await readFile(linksPath, "utf8").catch(() => ""),
+    );
+    const sessionLinks = await updateSessionLinks(home, rows, state);
+    await writeAtomic(linksPath, JSON.stringify(state));
+    const targets = fetchTargets(rows, sessionLinks);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (targets.branches.length === 0 && targets.numbers.length === 0) {
+      const empty = emptyPrCache();
+      empty.fetchedAtSec = nowSec;
+      empty.attemptedAtSec = nowSec;
+      await writeAtomic(cachePath, JSON.stringify(empty));
+      return 0;
+    }
+    const { query, args } = buildPrQuery(targets);
+    let next: PrCache | null = null;
+    try {
+      // gh exits non-zero when one PR of many cannot be read, with the rest
+      // of the answer still on stdout.
+      const res = await capture("gh", [
+        "api",
+        "graphql",
+        "-f",
+        `query=${query}`,
+        ...args,
+      ], { timeout: 20_000 });
+      next = prCacheFromResponse(
+        JSON.parse(res.stdout),
+        targets,
+        sessionLinks,
+        nowSec,
+      );
+    } catch {
+      // gh missing, timed out, or answered with no JSON
+    }
+    if (!next) {
+      const prev = parsePrCache(
+        await readFile(cachePath, "utf8").catch(() => ""),
+      ) ?? emptyPrCache();
+      await writeAtomic(
+        cachePath,
+        JSON.stringify({ ...prev, attemptedAtSec: nowSec }),
+      );
+      return 1;
+    }
+    await writeAtomic(cachePath, JSON.stringify(next));
+    return 0;
+  } finally {
+    await rm(lock, { force: true });
+  }
 }
 
 // Anything but a clean exit is "unknown": a blank mark reads as "nothing left
@@ -954,6 +1245,7 @@ function App({
   onPreviewChange,
   clientFollow,
   initialClientPane,
+  initialPrCache,
 }: {
   initialRows: PaneRow[];
   initialSelectedPaneId: string;
@@ -967,6 +1259,7 @@ function App({
   // null leaves the selection to the keys.
   clientFollow: ClientFollow | null;
   initialClientPane: string | null;
+  initialPrCache: PrCache | null;
 }) {
   const { exit } = useApp();
   const { stdout, write } = useStdout();
@@ -1099,6 +1392,21 @@ function App({
   // triggers a re-render every TICK_INTERVAL_MS, so elapsed time advances
   // naturally without a dedicated tick state.
   const now = Math.floor(Date.now() / 1000);
+  // The last cache read that parsed; a torn or missing read keeps it.
+  const [prCache, setPrCache] = useState(initialPrCache);
+  const prCacheRef = useRef(initialPrCache);
+  const prSpawnedAt = useRef(0);
+  const startPrFetchIfDue = (cache: PrCache | null) => {
+    const nowMs = Date.now();
+    if (nowMs - prSpawnedAt.current < 60_000) return;
+    if (!prFetchDue(cache, Math.floor(nowMs / 1000))) return;
+    prSpawnedAt.current = nowMs;
+    spawnPrFetch();
+  };
+  // After the first frame, so the popup never waits on the spawn.
+  useEffect(() => {
+    startPrFetchIfDue(prCacheRef.current);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1139,16 +1447,20 @@ function App({
         );
         // A rejected usage read leaves the previous footer standing instead of
         // blanking it, which would resize the preview column for one tick.
-        const [nextUsages, nextClientPane] = await Promise.all([
+        const [nextUsages, nextClientPane, nextPrCache] = await Promise.all([
           readAllAgentUsage().catch(() => null),
           readClientPane(clientFollow).catch(() => null),
+          readPrCache(),
         ]);
+        if (nextPrCache) prCacheRef.current = nextPrCache;
+        startPrFetchIfDue(prCacheRef.current);
         // All of them together, after every read: each await between two sets
         // ends a commit, and a commit is a full frame (~8ms, render-us). Setting
         // the rows first would show them ~0.6ms sooner — the reads above —
         // at the price of that extra frame every second.
         if (!cancelled) {
-          setRows(merged);
+          setRows(withPrs(merged, prCacheRef.current));
+          setPrCache(prCacheRef.current);
           if (nextFree) setFree(nextFree);
           setTaskProgressMap(new Map(entries));
           if (nextUsages) setUsages(nextUsages);
@@ -1602,7 +1914,6 @@ function App({
                   <SidebarRowLine
                     key={row.paneId}
                     row={withSummary}
-                    now={now}
                     selected={selected}
                     listWidth={listWidth}
                   />
@@ -1611,7 +1922,6 @@ function App({
                   <PaneRowLine
                     key={row.paneId}
                     row={withSummary}
-                    now={now}
                     selected={selected}
                     taskProgress={taskProgressMap.get(row.paneId) ?? null}
                     listWidth={listWidth}
@@ -1652,8 +1962,12 @@ function App({
           row={previewCard}
           width={previewWidth}
           height={previewHeight}
-          footer={sidebar && screen === "agents"
-            ? previewFooterTokens(previewCard)
+          footer={screen === "agents"
+            ? previewFooterTokens(previewCard, {
+              now,
+              stale: prCache !== null && prCacheStale(prCache, now),
+              budget: previewWidth - CARD_CHROME_COLS - 2,
+            })
             : undefined}
         />
       )}
@@ -1706,14 +2020,22 @@ export async function main(): Promise<void> {
     : mode === "sidebar" && clientTty
     ? { tty: clientTty }
     : null;
-  const [{ rows }, usages, prefixKey, initialPreviewOverride, clientPane] =
-    await Promise.all([
-      fetchPanes(false),
-      readAllAgentUsage(),
-      mode === "popup" ? readPrefixKey() : null,
-      mode === "popup" ? readPreviewOption() : null,
-      readClientPane(clientFollow),
-    ]);
+  const [
+    { rows: paneRows },
+    usages,
+    prefixKey,
+    initialPreviewOverride,
+    clientPane,
+    prCache,
+  ] = await Promise.all([
+    fetchPanes(false),
+    readAllAgentUsage(),
+    mode === "popup" ? readPrefixKey() : null,
+    mode === "popup" ? readPreviewOption() : null,
+    readClientPane(clientFollow),
+    readPrCache(),
+  ]);
+  const rows = withPrs(paneRows, prCache);
   trace("io-done");
 
   // tmux.conf bind-key e writes AGENTOWER_FROM_PANE to the session environment via
@@ -1786,6 +2108,7 @@ export async function main(): Promise<void> {
       onPreviewChange={onPreviewChange}
       clientFollow={clientFollow}
       initialClientPane={clientPane}
+      initialPrCache={prCache}
     />,
     {
       // Opt-in per-line diffing. Ink's default renderer rewrites every line of

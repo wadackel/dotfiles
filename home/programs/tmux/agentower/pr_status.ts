@@ -1,0 +1,416 @@
+// The pull requests each pane works on: what `agentower --fetch-prs` asks
+// GitHub for, the cache it leaves under ~/.cache/agentower, and how a row picks
+// its PR out of that cache. The fetch runs in a detached process of its own,
+// because a popup that closes within the 1-2.5 s a `gh api graphql` call takes
+// would otherwise throw the answer away; every Agentower process only reads
+// the cache, once per tick.
+
+// --- Repository facts read from the git dir ---
+
+// `owner/name` of a github.com remote URL in any of the forms git accepts for
+// it; null for every other host, GitHub Enterprise included.
+export function parseGithubRemote(url: string): string | null {
+  const m =
+    /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/(?:[^@/]+@)?github\.com\/)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
+      .exec(url.trim());
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+
+// The github.com repository a checkout pushes to, from the text of its common
+// dir's `config`: `origin` when that is on github.com, otherwise the first
+// github.com remote. Read as a file rather than through `git config` because
+// it sits on the tick, and git would read the repository's config anyway.
+export function githubSlugFromConfig(configText: string): string {
+  let section = "";
+  const urls: { remote: string; slug: string }[] = [];
+  for (const raw of configText.split("\n")) {
+    const line = raw.trim();
+    const header = /^\[\s*remote\s+"([^"]+)"\s*\]$/.exec(line);
+    if (header) {
+      section = header[1];
+      continue;
+    }
+    if (line.startsWith("[")) {
+      section = "";
+      continue;
+    }
+    if (!section) continue;
+    const kv = /^url\s*=\s*(.+)$/.exec(line);
+    if (!kv) continue;
+    const slug = parseGithubRemote(kv[1]);
+    if (slug) urls.push({ remote: section, slug });
+  }
+  return (urls.find((u) => u.remote === "origin") ?? urls[0])?.slug ?? "";
+}
+
+// `refs/remotes/origin/HEAD` names the default branch once a clone or
+// `git remote set-head` wrote it; "" when it does not.
+export function defaultBranchFromOriginHead(text: string): string {
+  const m = /^ref:\s+refs\/remotes\/origin\/(.+)$/.exec(text.trim());
+  return m ? m[1] : "";
+}
+
+// --- Cache ---
+
+export type PrCi = "failure" | "pending" | "success" | "none";
+
+export interface PrInfo {
+  repo: string;
+  number: number;
+  state: "OPEN" | "MERGED" | "CLOSED";
+  draft: boolean;
+  mergedAtSec: number | null;
+  author: string;
+  crossRepo: boolean;
+  ci: PrCi;
+  // Checks that passed (skipped and neutral included, as the PR page counts
+  // them) out of all checks on the head commit.
+  passed: number;
+  total: number;
+  changesRequested: boolean;
+  conflict: boolean;
+}
+
+export interface PrCache {
+  version: 1;
+  // When the last fetch succeeded, and when one last ran at all.
+  fetchedAtSec: number | null;
+  attemptedAtSec: number | null;
+  prs: Record<string, PrInfo>;
+  // `owner/name:branch` → PRs whose head is that branch of that repository.
+  branches: Record<string, string[]>;
+  // `<agent>/<sessionId>` → the user's own PRs the session's transcript links.
+  sessions: Record<string, string[]>;
+}
+
+export const PR_FETCH_INTERVAL_SEC = 60;
+// Three missed fetches. A popup opened after an hour shows the old result as
+// stale for the second or two its own fetch takes, which is what it is.
+export const PR_STALE_SEC = 180;
+
+export function emptyPrCache(): PrCache {
+  return {
+    version: 1,
+    fetchedAtSec: null,
+    attemptedAtSec: null,
+    prs: {},
+    branches: {},
+    sessions: {},
+  };
+}
+
+export function parsePrCache(text: string): PrCache | null {
+  try {
+    const v = JSON.parse(text);
+    if (
+      v?.version !== 1 || typeof v.prs !== "object" ||
+      typeof v.branches !== "object" || typeof v.sessions !== "object"
+    ) return null;
+    return v as PrCache;
+  } catch {
+    return null;
+  }
+}
+
+export function prKey(repo: string, number: number): string {
+  return `${repo}#${number}`;
+}
+
+export function prCacheStale(cache: PrCache, nowSec: number): boolean {
+  return cache.fetchedAtSec === null ||
+    nowSec - cache.fetchedAtSec > PR_STALE_SEC;
+}
+
+// Whether a reader should start a fetch: nothing ran in the last interval,
+// whether it succeeded or not, so a failing `gh` is retried once a minute
+// rather than once a tick.
+export function prFetchDue(cache: PrCache | null, nowSec: number): boolean {
+  if (!cache) return true;
+  const last = Math.max(cache.fetchedAtSec ?? 0, cache.attemptedAtSec ?? 0);
+  return nowSec - last >= PR_FETCH_INTERVAL_SEC;
+}
+
+// --- What a row shows ---
+
+export type PrProblem = "ci failed" | "changes requested" | "conflict" | "";
+
+export function prProblem(pr: PrInfo): PrProblem {
+  if (pr.ci === "failure") return "ci failed";
+  if (pr.changesRequested) return "changes requested";
+  if (pr.conflict) return "conflict";
+  return "";
+}
+
+// 3 needs the user, 2 is still moving, 1 is fine.
+export function prUrgency(pr: PrInfo): number {
+  if (prProblem(pr)) return 3;
+  return pr.ci === "pending" ? 2 : 1;
+}
+
+export interface RowPr {
+  primary: PrInfo;
+  // Other open PRs of the same pane.
+  others: number;
+}
+
+export interface RowPrSource {
+  agent: string;
+  sessionId: string;
+  repoSlug?: string;
+  worktreeBranch: string;
+  startedAtSec: number | null;
+}
+
+// The branch's open PRs when there are any, the transcript's otherwise; the
+// most urgent of them first. With none open, a PR merged since the prompt that
+// is running now (a session that merged its own PR) until the next prompt.
+export function resolveRowPr(
+  row: RowPrSource,
+  cache: PrCache | null,
+): RowPr | null {
+  if (!cache) return null;
+  const pick = (keys: string[] | undefined): PrInfo[] =>
+    (keys ?? []).flatMap((k) => cache.prs[k] ? [cache.prs[k]] : []);
+  const fromBranch = row.repoSlug && row.worktreeBranch
+    ? pick(cache.branches[`${row.repoSlug}:${row.worktreeBranch}`])
+    : [];
+  const fromSession = row.sessionId
+    ? pick(cache.sessions[`${row.agent}/${row.sessionId}`])
+    : [];
+  const open = (s: PrInfo[]) => s.filter((p) => p.state === "OPEN");
+  const branchOpen = open(fromBranch);
+  const opened = branchOpen.length > 0 ? branchOpen : open(fromSession);
+  if (opened.length > 0) {
+    const sorted = [...opened].sort((a, b) =>
+      prUrgency(b) - prUrgency(a) || b.number - a.number
+    );
+    return { primary: sorted[0], others: sorted.length - 1 };
+  }
+  const since = row.startedAtSec;
+  if (since === null) return null;
+  const merged = [...fromBranch, ...fromSession].filter((p) =>
+    p.state === "MERGED" && p.mergedAtSec !== null && p.mergedAtSec >= since
+  ).sort((a, b) => (b.mergedAtSec ?? 0) - (a.mergedAtSec ?? 0));
+  return merged.length > 0 ? { primary: merged[0], others: 0 } : null;
+}
+
+// An agent that has finished its turn while its PR has a problem waits for the
+// user like any other waiting pane. A pane already waiting on something else
+// (a permission, a question) keeps that reason, and a running one is left
+// alone: autopilot and /ship fix their own CI.
+export function withPrAttention<
+  T extends { status: string; waitReason: string; pr?: RowPr | null },
+>(row: T): T {
+  const pr = row.pr?.primary;
+  if (!pr || pr.state !== "OPEN") return row;
+  const problem = prProblem(pr);
+  if (!problem) return row;
+  const finished = row.status === "idle" ||
+    (row.status === "waiting" && row.waitReason === "idle prompt");
+  return finished ? { ...row, status: "waiting", waitReason: problem } : row;
+}
+
+// --- The query ---
+
+export interface FetchTargets {
+  branches: { repo: string; branch: string }[];
+  numbers: { repo: string; number: number }[];
+}
+
+const PR_FIELDS = `number state isDraft mergedAt isCrossRepository mergeable
+reviewDecision author { login }
+commits(last: 1) { nodes { commit { statusCheckRollup { state contexts {
+checkRunCount checkRunCountsByState { state count }
+statusContextCount statusContextCountsByState { state count } } } } } }`;
+
+// One `gh api graphql` call for every target, aliased per repository. Every
+// value goes in as a variable, never into the query text, so a branch name or
+// a repository read from a transcript cannot change the query.
+export function buildPrQuery(
+  targets: FetchTargets,
+): { query: string; args: string[] } {
+  const repos = [
+    ...new Set([
+      ...targets.branches.map((t) => t.repo),
+      ...targets.numbers.map((t) => t.repo),
+    ]),
+  ];
+  const decls: string[] = [];
+  const args: string[] = [];
+  const blocks = repos.map((repo, i) => {
+    const [owner, name] = repo.split("/");
+    decls.push(`$o${i}: String!`, `$n${i}: String!`);
+    args.push("-f", `o${i}=${owner}`, "-f", `n${i}=${name}`);
+    const fields: string[] = [];
+    targets.branches.filter((t) => t.repo === repo).forEach((t, j) => {
+      decls.push(`$b${i}_${j}: String!`);
+      args.push("-f", `b${i}_${j}=${t.branch}`);
+      fields.push(
+        `b${j}: pullRequests(headRefName: $b${i}_${j}, first: 5, states: [OPEN, MERGED], orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ...F } }`,
+      );
+    });
+    targets.numbers.filter((t) => t.repo === repo).forEach((t, k) => {
+      decls.push(`$p${i}_${k}: Int!`);
+      args.push("-F", `p${i}_${k}=${t.number}`);
+      fields.push(`p${k}: pullRequest(number: $p${i}_${k}) { ...F }`);
+    });
+    return `r${i}: repository(owner: $o${i}, name: $n${i}) { ${
+      fields.join(" ")
+    } }`;
+  });
+  const query = `query(${decls.join(", ")}) { viewer { login } ${
+    blocks.join(" ")
+  } }\nfragment F on PullRequest { ${PR_FIELDS} }`;
+  return { query, args };
+}
+
+type Counts = { state: string; count: number }[] | undefined;
+const countOf = (counts: Counts, states: string[]): number =>
+  (counts ?? []).reduce(
+    (n, c) => states.includes(c.state) ? n + c.count : n,
+    0,
+  );
+
+function parsePrNode(repo: string, node: any): PrInfo | null {
+  if (!node || typeof node.number !== "number") return null;
+  const rollup = node.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+  const ctx = rollup?.contexts;
+  const total = (ctx?.checkRunCount ?? 0) + (ctx?.statusContextCount ?? 0);
+  const passed =
+    countOf(ctx?.checkRunCountsByState, ["SUCCESS", "NEUTRAL", "SKIPPED"]) +
+    countOf(ctx?.statusContextCountsByState, ["SUCCESS"]);
+  const state = rollup?.state as string | undefined;
+  const ci: PrCi = !state
+    ? "none"
+    : state === "FAILURE" || state === "ERROR"
+    ? "failure"
+    : state === "PENDING" || state === "EXPECTED"
+    ? "pending"
+    : "success";
+  const merged = node.mergedAt ? Date.parse(node.mergedAt) : NaN;
+  return {
+    repo,
+    number: node.number,
+    state: node.state === "MERGED" || node.state === "CLOSED"
+      ? node.state
+      : "OPEN",
+    draft: node.isDraft === true,
+    mergedAtSec: Number.isFinite(merged) ? Math.floor(merged / 1000) : null,
+    author: node.author?.login ?? "",
+    crossRepo: node.isCrossRepository === true,
+    ci,
+    passed,
+    total,
+    changesRequested: node.reviewDecision === "CHANGES_REQUESTED",
+    conflict: node.mergeable === "CONFLICTING",
+  };
+}
+
+// Fills the cache from the answer to buildPrQuery. A PR the transcript links
+// is kept only when the viewer wrote it, since a session also links PRs it
+// merely looked at; a branch's PR from a fork is dropped, since a fork's
+// `main` shares the name of every repository's default branch. A closed PR is
+// dropped everywhere. Returns null when the answer carries no data at all.
+export function prCacheFromResponse(
+  response: any,
+  targets: FetchTargets,
+  sessionLinks: Record<string, string[]>,
+  nowSec: number,
+): PrCache | null {
+  const data = response?.data;
+  if (!data || typeof data !== "object") return null;
+  const viewer: string = data.viewer?.login ?? "";
+  const cache = emptyPrCache();
+  cache.fetchedAtSec = nowSec;
+  cache.attemptedAtSec = nowSec;
+  const repos = [
+    ...new Set([
+      ...targets.branches.map((t) => t.repo),
+      ...targets.numbers.map((t) => t.repo),
+    ]),
+  ];
+  repos.forEach((repo, i) => {
+    const r = data[`r${i}`];
+    if (!r) return;
+    targets.branches.filter((t) => t.repo === repo).forEach((t, j) => {
+      const keys: string[] = [];
+      for (const node of r[`b${j}`]?.nodes ?? []) {
+        const pr = parsePrNode(repo, node);
+        if (!pr || pr.crossRepo || pr.state === "CLOSED") continue;
+        cache.prs[prKey(repo, pr.number)] = pr;
+        keys.push(prKey(repo, pr.number));
+      }
+      cache.branches[`${repo}:${t.branch}`] = keys;
+    });
+    targets.numbers.filter((t) => t.repo === repo).forEach((_t, k) => {
+      const pr = parsePrNode(repo, r[`p${k}`]);
+      if (!pr || pr.state === "CLOSED" || !viewer || pr.author !== viewer) {
+        return;
+      }
+      cache.prs[prKey(repo, pr.number)] = pr;
+    });
+  });
+  for (const [session, links] of Object.entries(sessionLinks)) {
+    const keys = links.filter((k) => {
+      const pr = cache.prs[k];
+      return pr !== undefined && pr.author === viewer;
+    });
+    if (keys.length > 0) cache.sessions[session] = keys;
+  }
+  return cache;
+}
+
+// --- Transcript links ---
+
+// `owner/name#number` of a Claude transcript line that records a PR link.
+// Only lines that name `pr-link` are parsed, since a transcript can reach
+// 100 MB and nearly all of it is messages.
+export function prLinkFromLine(line: string): string | null {
+  if (!line.includes('"pr-link"')) return null;
+  try {
+    const v = JSON.parse(line);
+    if (v?.type !== "pr-link") return null;
+    const repo = v.prRepository;
+    const number = v.prNumber;
+    if (
+      typeof repo !== "string" ||
+      !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)
+    ) return null;
+    if (!Number.isInteger(number) || number <= 0) return null;
+    return prKey(repo, number);
+  } catch {
+    return null;
+  }
+}
+
+export interface LinkState {
+  version: 1;
+  // Per Claude session: its transcript, how far it was read (bytes, always at
+  // a line boundary), and the PRs found so far.
+  sessions: Record<string, { path: string; offset: number; links: string[] }>;
+}
+
+export function parseLinkState(text: string): LinkState {
+  try {
+    const v = JSON.parse(text);
+    if (v?.version === 1 && typeof v.sessions === "object") return v;
+  } catch {
+    // a missing or torn file starts over
+  }
+  return { version: 1, sessions: {} };
+}
+
+// The links in a chunk read from `offset`, and where the next read starts:
+// after the last newline, so a line still being written is read whole later.
+export function scanLinks(
+  chunk: Buffer,
+): { links: string[]; consumed: number } {
+  const end = chunk.lastIndexOf(0x0a);
+  if (end < 0) return { links: [], consumed: 0 };
+  const links: string[] = [];
+  for (const line of chunk.subarray(0, end).toString("utf8").split("\n")) {
+    const link = prLinkFromLine(line);
+    if (link && !links.includes(link)) links.push(link);
+  }
+  return { links, consumed: end + 1 };
+}

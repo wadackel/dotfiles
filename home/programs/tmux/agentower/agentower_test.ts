@@ -43,6 +43,7 @@ import {
   emptyMessage,
   hintTokens,
   previewFooterTokens,
+  prMark,
   type Row2Seg,
   truncateTopSegBody,
   usageLayout,
@@ -62,7 +63,9 @@ import {
   parsePaneSnapshot,
   selectFreeWindows,
   selectPaneRows,
+  STATUS_META,
 } from "./pane_row.ts";
+import type { PrInfo, RowPr } from "./pr_status.ts";
 import { parseProcesses } from "../shared/agent-presence.ts";
 
 const STARTUP_ID = "11111111-1111-4111-8111-111111111111";
@@ -1474,6 +1477,86 @@ test("previewFooterTokens: the short status without a reason, no % without a val
     rowText(previewFooterTokens(mkFooterRow({ status: "waiting" }))),
     "claude · wait",
   );
+});
+
+function mkRowPr(overrides: Partial<PrInfo> = {}, others = 0): RowPr {
+  return {
+    primary: {
+      repo: "o/r",
+      number: 139,
+      state: "OPEN",
+      draft: false,
+      mergedAtSec: null,
+      author: "me",
+      crossRepo: false,
+      ci: "failure",
+      passed: 3,
+      total: 5,
+      changesRequested: false,
+      conflict: false,
+      ...overrides,
+    },
+    others,
+  };
+}
+
+test("previewFooterTokens: the PR after the state, the elapsed time last", () => {
+  const row = mkFooterRow({
+    status: "waiting",
+    waitReason: "ci failed",
+    contextUsedPct: 41,
+    lastActivityAtSec: 1000 - 12 * 60,
+    pr: mkRowPr({}, 2),
+  });
+  const tokens = previewFooterTokens(row, { now: 1000 });
+  assertEquals(
+    rowText(tokens),
+    "claude · ci failed · \u{F407} #139 3/5 +2 · 41% · 12m",
+  );
+  assertEquals(
+    tokens.find((t) => t.text === "\u{F407}")?.color,
+    STATUS_META.error.color,
+  );
+  assertEquals(tokens.find((t) => t.text === " #139 3/5")?.color, DOGRUN.fgDim);
+  assertEquals(
+    rowText(previewFooterTokens(row, { now: 1000, stale: true })),
+    "claude · ci failed · \u{F407} #139 3/5 +2 stale · 41% · 12m",
+  );
+});
+
+test("previewFooterTokens: a short edge drops the elapsed time, then the %, then bg, never the PR", () => {
+  const row = mkFooterRow({
+    background: "agent 2",
+    contextUsedPct: 63,
+    startedAtSec: 1000 - 3600,
+    pr: mkRowPr({ ci: "pending", total: 0 }),
+  });
+  const full = "claude · run · \u{F407} #139 · bg: agent 2 · 63% · 1h";
+  const at = (budget: number) =>
+    rowText(previewFooterTokens(row, { now: 1000, budget }));
+  assertEquals(at(stringCells(full)), full);
+  assertEquals(
+    at(stringCells(full) - 1),
+    "claude · run · \u{F407} #139 · bg: agent 2 · 63%",
+  );
+  const withBg = "claude · run · \u{F407} #139 · bg: agent 2";
+  assertEquals(at(stringCells(withBg) + 3), withBg);
+  assertEquals(at(10), "claude · run · \u{F407} #139");
+});
+
+test("prMark: the colour of the most urgent state, merged and draft by shape", () => {
+  assertEquals(prMark(mkRowPr().primary).color, STATUS_META.error.color);
+  assertEquals(prMark(mkRowPr({ ci: "pending" }).primary).color, DOGRUN.sandy);
+  assertEquals(prMark(mkRowPr({ ci: "success" }).primary).color, DOGRUN.ok);
+  assertEquals(
+    prMark(mkRowPr({ ci: "success", draft: true }).primary),
+    { icon: "\u{F4DD}", color: DOGRUN.muted },
+  );
+  assertEquals(
+    prMark(mkRowPr({ ci: "failure", draft: true }).primary).color,
+    STATUS_META.error.color,
+  );
+  assertEquals(prMark(mkRowPr({ state: "MERGED" }).primary).icon, "\u{F419}");
 });
 
 test("usageRows: a countdown rides the 5h window alone", () => {
