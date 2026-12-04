@@ -319,6 +319,26 @@ export async function assertMemoFailurePaths(agent: MemoAgent): Promise<void> {
   } finally {
     await f.cleanup();
   }
+  const summarized = await createMemoFixture(agent);
+  try {
+    const entry = [
+      `- 09:00 - \`(memo-project/${
+        summarized.id.sessionId.slice(0, 8)
+      })\` 前回の LLM 要約`,
+      "    - 前回の補足",
+    ].join("\n");
+    await writeFile(summarized.daily, `## Notes\n${entry}\n\n## 📕 Reading\n`);
+    assertEquals((await summarized.invoke({ FAKE_EXIT: "1" })).code, 0);
+    await waitUntil(
+      async () => (await summarized.calls()).length > 0,
+      "failed provider started",
+    );
+    const daily = await readFile(summarized.daily, "utf8");
+    assertStringIncludes(daily, entry);
+    assertFalse(daily.includes(user1));
+  } finally {
+    await summarized.cleanup();
+  }
   const noTask = await createMemoFixture(agent);
   try {
     const ticket = await beginSummaryPublication(noTask.id);

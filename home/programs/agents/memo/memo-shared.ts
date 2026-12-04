@@ -264,6 +264,20 @@ export function upsertDailyNote(
   writeFileSync(dailyPath, lines.join("\n"));
 }
 
+// 既にある行は前回の LLM 要約なので、LLM を呼ぶ前に仮の行で置き換えると、
+// 呼び出しが失敗したとき（利用上限やタイムアウト）要約が仮の行に戻ったまま残る。
+export function insertPlaceholderEntry(
+  dailyPath: string,
+  sessionShort: string,
+  line: string,
+): boolean {
+  if (readFileSync(dailyPath, "utf8").includes(`/${sessionShort})`)) {
+    return false;
+  }
+  upsertDailyNote(dailyPath, sessionShort, [line]);
+  return true;
+}
+
 // --- Debounce ---
 
 export function debounceStatePath(
@@ -408,7 +422,9 @@ export async function callClaude(
     const { code, stdout, stderr } = await done;
     if (code !== 0) {
       if (onStderr) {
-        const msg = stderr.trim().slice(0, 500);
+        // Failures during a usage limit came with an empty stderr, so stderr
+        // alone logged nothing about why.
+        const msg = (stderr.trim() || stdout.trim()).slice(0, 500);
         await onStderr(msg);
       }
       return null;

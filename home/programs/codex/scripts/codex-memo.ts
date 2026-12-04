@@ -7,6 +7,7 @@ import {
   debounceStatePath,
   escapeObsidianSyntax,
   formatEntryLines,
+  insertPlaceholderEntry,
   isThrowawaySession,
   nowTimestamp,
   repoNameFor,
@@ -396,13 +397,13 @@ async function mainHook(): Promise<void> {
     return;
   }
 
-  const heuristicLines = [
+  const heuristicLine =
     `- ${ctx.timestamp} - \`(${ctx.repoName}/${ctx.sessionShort})\` ${
       escapeObsidianSyntax(heuristic)
-    }`,
-  ];
-  upsertDailyNote(ctx.dailyPath, ctx.sessionShort, heuristicLines);
-  await log(`HEURISTIC: ${heuristicLines[0]}`);
+    }`;
+  if (insertPlaceholderEntry(ctx.dailyPath, ctx.sessionShort, heuristicLine)) {
+    await log(`HEURISTIC: ${heuristicLine}`);
+  }
 
   if (!runLLM) {
     await log(
@@ -448,7 +449,7 @@ async function mainWorker(workerInput: HookData): Promise<void> {
       { onStderr: (msg) => log(`WORKER LLM ERROR: ${msg}`) },
     );
     if (!llmResult) {
-      await log("WORKER LLM: no result, keeping heuristic entry");
+      await log("WORKER LLM: no result, keeping the existing entry");
       return;
     }
 

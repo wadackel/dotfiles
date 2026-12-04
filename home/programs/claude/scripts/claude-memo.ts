@@ -10,6 +10,7 @@ import {
   debounceStatePath,
   escapeObsidianSyntax,
   formatEntryLines,
+  insertPlaceholderEntry,
   isThrowawaySession,
   nowTimestamp,
   repoNameFor,
@@ -112,23 +113,24 @@ function isNoise(text: string): boolean {
   return NOISE_PATTERNS.some((p) => p.test(t));
 }
 
+// The desktop app puts a <system-reminder> (the worktree notice) ahead of the
+// person's words in the same message, so dropping only messages that start
+// with one would still take the notice for the first prompt.
+const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+
+function userEntryTexts(e: TranscriptEntry): string[] {
+  if (e.type !== "user" || e.isMeta === true) return [];
+  const content = e.message?.content;
+  const raw = typeof content === "string"
+    ? [content]
+    : Array.isArray(content)
+    ? content.filter((b) => b.type === "text" && b.text).map((b) => b.text!)
+    : [];
+  return raw.map((t) => t.replace(SYSTEM_REMINDER, "").trim()).filter(Boolean);
+}
+
 export function extractUserTexts(entries: TranscriptEntry[]): string[] {
-  const texts: string[] = [];
-  for (const e of entries) {
-    if (e.type !== "user") continue;
-    if (e.isMeta === true) continue;
-    const content = e.message?.content;
-    if (typeof content === "string") {
-      texts.push(content);
-    } else if (Array.isArray(content)) {
-      for (const block of content) {
-        if (block.type === "text" && block.text) {
-          texts.push(block.text);
-        }
-      }
-    }
-  }
-  return texts;
+  return entries.flatMap(userEntryTexts);
 }
 
 function extractAssistantTexts(entries: TranscriptEntry[]): string[] {
@@ -224,13 +226,7 @@ export function extractTurns(entries: TranscriptEntry[]): Turn[] {
   for (const e of entries) {
     const content = e.message?.content;
     if (e.type === "user" && e.isMeta !== true) {
-      const texts = typeof content === "string"
-        ? [content]
-        : Array.isArray(content)
-        ? (content as ContentBlock[]).filter((b) => b.type === "text" && b.text)
-          .map((b) => b.text!)
-        : [];
-      for (const text of texts) {
+      for (const text of userEntryTexts(e)) {
         if (!isNoise(text)) turns.push({ role: "user", text });
       }
     } else if (e.type === "assistant" && Array.isArray(content)) {
@@ -368,13 +364,12 @@ async function main(): Promise<void> {
       return;
     }
 
-    const heuristicLines = [
-      `- ${timestamp} - \`(${repoName}/${sessionShort})\` ${
-        escapeObsidianSyntax(heuristic)
-      }`,
-    ];
-    upsertDailyNote(dailyPath, sessionShort, heuristicLines);
-    await log(`HEURISTIC: ${heuristicLines[0]}`);
+    const heuristicLine = `- ${timestamp} - \`(${repoName}/${sessionShort})\` ${
+      escapeObsidianSyntax(heuristic)
+    }`;
+    if (insertPlaceholderEntry(dailyPath, sessionShort, heuristicLine)) {
+      await log(`HEURISTIC: ${heuristicLine}`);
+    }
 
     // Phase 2: LLM summary — runs only when there are new user messages
     if (!runLLM) {
@@ -420,7 +415,7 @@ async function main(): Promise<void> {
       },
     );
     if (!llmResult) {
-      await log("LLM: no result, keeping heuristic entry");
+      await log("LLM: no result, keeping the existing entry");
       return;
     }
 

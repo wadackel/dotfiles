@@ -211,6 +211,32 @@ test("extractUserTexts: skips isMeta:true entries", () => {
   assertEquals(extractUserTexts(entries), ["real user prompt"]);
 });
 
+test("extractUserTexts: drops the desktop app's <system-reminder> ahead of the prompt", () => {
+  const reminder =
+    "<system-reminder>\nYou are operating in a git worktree.\nWorktree path: /w\n</system-reminder>\n\n";
+  const entries = [
+    {
+      type: "user",
+      message: {
+        content: [
+          { type: "text", text: reminder },
+          { type: "text", text: "サインインした" },
+        ],
+      },
+    },
+    { type: "user", message: { content: `${reminder}続きをお願いします` } },
+  ];
+  assertEquals(extractUserTexts(entries), [
+    "サインインした",
+    "続きをお願いします",
+  ]);
+  assertEquals(heuristicSummary(entries), "サインインした");
+  assertEquals(extractTurns(entries).map((t) => t.text), [
+    "サインインした",
+    "続きをお願いします",
+  ]);
+});
+
 test("heuristicSummary: returns empty when only isMeta caveat and no assistant text", () => {
   const entries = [
     userEntry("<local-command-caveat>Caveat: ...</local-command-caveat>", true),

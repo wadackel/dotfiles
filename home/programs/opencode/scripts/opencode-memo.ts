@@ -18,6 +18,7 @@ import {
   debounceStatePath,
   escapeObsidianSyntax,
   formatEntryLines,
+  insertPlaceholderEntry,
   isThrowawaySession,
   nowTimestamp,
   repoNameFor,
@@ -358,13 +359,12 @@ async function main(): Promise<void> {
       return;
     }
 
-    const heuristicLines = [
-      `- ${timestamp} - \`(${repoName}/${sessionShort})\` ${
-        escapeObsidianSyntax(heuristic)
-      }`,
-    ];
-    upsertDailyNote(dailyPath, sessionShort, heuristicLines);
-    await log(`HEURISTIC: ${heuristicLines[0]}`);
+    const heuristicLine = `- ${timestamp} - \`(${repoName}/${sessionShort})\` ${
+      escapeObsidianSyntax(heuristic)
+    }`;
+    if (insertPlaceholderEntry(dailyPath, sessionShort, heuristicLine)) {
+      await log(`HEURISTIC: ${heuristicLine}`);
+    }
 
     if (!runLLM) {
       await log(`DEBOUNCE: skip LLM (userCount=${userCount}, no new messages)`);
@@ -386,7 +386,7 @@ async function main(): Promise<void> {
       { onStderr: (msg) => log(`LLM ERROR: ${msg}`) },
     );
     if (!llmResult) {
-      await log("LLM: no result, keeping heuristic entry");
+      await log("LLM: no result, keeping the existing entry");
       return;
     }
 
