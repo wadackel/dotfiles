@@ -30,7 +30,7 @@ import {
 import { dirname, join } from "node:path";
 import { run } from "../../agents/lib/proc.ts";
 import { sanitizeAnsi } from "./ansi.ts";
-import type { UserLabel } from "./pane_row.ts";
+import { STATUS_META, USER_LABEL_META, type UserLabel } from "./pane_row.ts";
 
 // ---- Constants ----
 
@@ -159,6 +159,34 @@ async function tmuxRunAllowFail(args: string[]): Promise<void> {
 
 // Expose a raw tmux runner so scenarios can query side-effects directly
 // (e.g. display-message -F "#{pane_active}") without re-plumbing the socket.
+// Row 1 opens with the marker column, the status or label icon and its word,
+// taken from the metadata the renderer draws from. Matching a word anywhere on
+// the screen also hits the hint bar ("preview" holds "review") and the preview
+// edge, and matching what a row shows breaks whenever the row changes.
+const CARD_WORDS = [
+  ...Object.values(STATUS_META),
+  ...Object.values(USER_LABEL_META),
+].map((m) => m.short).filter(Boolean);
+const ROW1_RE = new RegExp(`^(?:▌ | {2})\\S (?:${CARD_WORDS.join("|")}) `, "u");
+
+export interface Card {
+  // Screen line of row 1.
+  index: number;
+  row1: string;
+  row2: string;
+}
+
+// The cards of a popup or dashboard list, top to bottom. The sidebar's rows
+// carry no status word and do not match.
+export function listCards(out: string): Card[] {
+  const lines = out.split("\n");
+  return lines.flatMap((line, i) =>
+    ROW1_RE.test(line)
+      ? [{ index: i, row1: line, row2: lines[i + 1] ?? "" }]
+      : []
+  );
+}
+
 export async function tmux(args: string[]): Promise<string> {
   return await tmuxRun(args);
 }

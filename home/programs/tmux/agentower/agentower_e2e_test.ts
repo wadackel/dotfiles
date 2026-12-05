@@ -25,6 +25,7 @@ import {
   innerEnv,
   innerPaths,
   innerTmux,
+  listCards,
   paneExitCode,
   runInnerCli,
   sandboxEnv,
@@ -134,14 +135,11 @@ for (const cols of [120, 152]) {
           console.log(`${stem}:\n${out}\nCAPTURE: ${join(dir, stem)}.ansi`);
         }
         for (const [i, f] of fixtures.entries()) {
-          const lines = out.split("\n");
           const status = [" run ", " wait ", " err "][i];
-          const row = lines.findIndex((line) =>
-            ROW1_RE.test(line) && line.includes(status)
-          );
-          assertStringIncludes(lines[row], FIXTURE_TASK);
-          assertFalse(lines[row].includes("memo-project"));
-          assertStringIncludes(lines[row + 1], "memo-project");
+          const card = listCards(out).find((c) => c.row1.includes(status));
+          assertStringIncludes(card?.row1 ?? "", FIXTURE_TASK);
+          assertFalse(card?.row1.includes("memo-project"));
+          assertStringIncludes(card?.row2 ?? "", "memo-project");
           assertEquals((await f.calls()).length, 1);
         }
         assertStringIncludes(out, "確認が必要です");
@@ -239,7 +237,7 @@ test("S68: startup Codex is idle, filterable and selectable before hook registra
       selectedIncludes("registered-S68"),
     );
     assertStringIncludes(selectedLine(running), " run ");
-    assertEquals(cardRows(running).length, 1);
+    assertEquals(listCards(running).length, 1);
     await sendKey(agentower, "m");
     await waitFor(agentower, (o) => selectedLine(o).includes("review"));
     await sendKey(agentower, "M");
@@ -294,8 +292,7 @@ test("S69: startup discovery drops old session data and removes exited Codex", a
       agentower,
       (o) => selectedLine(o).includes(" idle "),
     );
-    // The hint bar's " preview" would match the "review" label.
-    const rows = out.split("\n").filter((l) => !l.includes(" quit")).join("\n");
+    const rows = listCards(out).map((c) => `${c.row1}\n${c.row2}`).join("\n");
     for (
       const marker of [
         "old-prompt-S69",
@@ -304,7 +301,7 @@ test("S69: startup discovery drops old session data and removes exited Codex", a
         "review",
       ]
     ) assertFalse(rows.includes(marker), marker);
-    assertEquals(cardRows(out).length, 1);
+    assertEquals(listCards(out).length, 1);
     await tmux(["kill-pane", "-t", pane]);
     // Not "no line says codex": the empty state names it as an agent to start.
     await waitFor(agentower, (o) => o.includes("No agents"));
@@ -314,14 +311,6 @@ test("S69: startup discovery drops old session data and removes exited Codex", a
     await teardown();
   }
 });
-
-// The preview's bottom edge names the selected pane's agent and state, on the
-// same terminal row as the hint bar in a side-by-side popup; a check about
-// the list rows leaves that row out.
-const PREVIEW_EDGE = " ─╯";
-function listLines(out: string): string[] {
-  return out.split("\n").filter((l) => !l.includes(PREVIEW_EDGE));
-}
 
 // Row 1 of the selected pane, which carries the prompt the scenarios identify
 // panes by. The "▌" marker runs down all four rows of the selected card, and
@@ -333,20 +322,8 @@ function selectedLine(out: string): string {
 const selectedIncludes = (marker: string) => (out: string) =>
   selectedLine(out).includes(marker);
 
-// Row 1 of each card: the marker, the status or label icon, then its word.
-// Rows name no agent; the preview's bottom edge does.
-const ROW1_RE =
-  /^(?:▌ | {2})\S (?:run|wait|idle|err|review|parked|feedback|pending) /u;
-
-function cardRows(out: string): string[] {
-  return out.split("\n").filter((l) => ROW1_RE.test(l));
-}
-
-// Status text is looked up on row 1 of each card only, because the key-hint
-// bar carries "next wait", which would satisfy a whole-screen "wait" match on
-// its own.
 function listStatuses(out: string): string[] {
-  const rows = cardRows(out);
+  const rows = listCards(out).map((c) => c.row1);
   return ["run", "wait", "idle", "err"].filter((s) =>
     rows.some((l) => l.includes(` ${s} `))
   );
@@ -1275,9 +1252,8 @@ test("S22c: a row labeled under the filter stays until the next w", async () => 
     const twice = await waitFor(agentower, selectedIncludes("parked"), 4000);
     assertStringIncludes(selectedLine(twice), labeled);
     assertStringIncludes(twice, other);
-    // A space on each side: the hint bar's "preview" contains "review".
     assertFalse(
-      listLines(twice).some((l) => l.includes(" review ")),
+      listCards(twice).some((c) => c.row1.includes(" review ")),
       `the second m labeled the neighbouring row:\n${twice}`,
     );
 
@@ -1556,8 +1532,9 @@ test("S-N1: userLabel='feedback' renders label text in row-1", async () => {
     // Label text replaces status text.
     assertStringIncludes(out, "feedback");
     // Status text from the underlying PaneStatus is suppressed.
+    assertEquals(listCards(out).length, 1, out);
     assertFalse(
-      listLines(out).some((l) => l.includes(" run ")),
+      listCards(out).some((c) => c.row1.includes(" run ")),
       `status text 'run' leaked into labeled row:\n${out}`,
     );
 
@@ -3559,9 +3536,7 @@ test("S81: a narrow popup puts the preview and the usage card under the list", a
     const lines = out.split("\n");
     const [preview, usage] = cardEdges(lines);
     const hint = lines.findIndex((l) => l.includes(" quit"));
-    const listRows = lines.flatMap((l, i) =>
-      l.includes(" idle ") && !l.includes(PREVIEW_EDGE) ? [i] : []
-    );
+    const listRows = listCards(out).map((c) => c.index);
 
     assertEquals(listRows.length, 2, out);
     assertEquals(listRows.every((i) => i < preview.top), true, out);
