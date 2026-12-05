@@ -26,6 +26,7 @@ Even when the request names the component, open the problem before designing: wh
 - A pick in this stage marks the minimum direction, not a look the user is convinced by. Read △ and partial praise as hints, and do not let one pick become the vocabulary of every later option. Keep widening until the user says a direction convinces them; only then move to details.
 - The user judges looks. Give each visual option its motivation and main tradeoff without ranking them; recommend freely on structure and behavior.
 - Show only options the user has not judged yet, unless they ask to compare.
+- What every option of a round shares and the user has not decided (an element removed, a fill or ground, a position kept) is your choice, not a premise. Make it a switch on the page that brings back today's product, because naming it beside the mocks did not stop the user from asking to see it the other way.
 
 ## Mocks
 
