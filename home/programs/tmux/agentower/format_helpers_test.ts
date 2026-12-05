@@ -4,6 +4,7 @@ import {
   basename,
   branchFromHead,
   elapsedSource,
+  fitLocation,
   formatElapsed,
   formatRemaining,
   freeCommandLabel,
@@ -13,7 +14,6 @@ import {
   parseSubagents,
   renderSubagentTree,
   repoLabel,
-  sidebarLocation,
   statusColor,
   statusIcon,
   statusShort,
@@ -340,23 +340,23 @@ test("repoLabel: no worktree → plain truncation", () => {
   });
 });
 
-// --- sidebarLocation ---
+// --- fitLocation ---
 
 const locCells = (l: { head: string; suffix: string; branch: string }) =>
   stringCells(l.head) + stringCells(l.suffix) +
   (l.branch ? stringCells(" · ") + stringCells(l.branch) : 0);
 
-test("sidebarLocation: repo and branch that fit stay whole", () => {
-  assertEquals(sidebarLocation("personal-feed", "", "feat/ui-refresh", 43), {
+test("fitLocation: repo and branch that fit stay whole", () => {
+  assertEquals(fitLocation("personal-feed", "", "feat/ui-refresh", 43), {
     head: "personal-feed",
     suffix: "",
     branch: "feat/ui-refresh",
   });
 });
 
-test("sidebarLocation: a branch named like the worktree is shown once", () => {
+test("fitLocation: a branch named like the worktree is shown once", () => {
   assertEquals(
-    sidebarLocation("dotfiles", "hermes-trace", "hermes-trace", 43),
+    fitLocation("dotfiles", "hermes-trace", "hermes-trace", 43),
     {
       head: "dotfiles",
       suffix: "(hermes-trace)",
@@ -365,8 +365,8 @@ test("sidebarLocation: a branch named like the worktree is shown once", () => {
   );
 });
 
-test("sidebarLocation: the branch gives way before the repo and the worktree", () => {
-  const loc = sidebarLocation(
+test("fitLocation: the branch gives way before the repo and the worktree", () => {
+  const loc = fitLocation(
     "obsidian-web-clip",
     "pstack",
     "refactor/refetch-module-pstack",
@@ -380,8 +380,8 @@ test("sidebarLocation: the branch gives way before the repo and the worktree", (
   assertEquals(locCells(loc), 43);
 });
 
-test("sidebarLocation: past 8 branch cells the repo gives way", () => {
-  const loc = sidebarLocation(
+test("fitLocation: past 8 branch cells the repo gives way", () => {
+  const loc = fitLocation(
     "vitest-mutation-testing-sandbox",
     "vitant-yaml-speed",
     "experiment/yaml-speed-h3-01",
@@ -395,22 +395,22 @@ test("sidebarLocation: past 8 branch cells the repo gives way", () => {
   assertEquals(locCells(loc), 43);
 });
 
-test("sidebarLocation: a short branch keeps its full name while the repo is cut", () => {
-  const loc = sidebarLocation("リポジトリ名がとても長いもの", "", "main", 20);
+test("fitLocation: a short branch keeps its full name while the repo is cut", () => {
+  const loc = fitLocation("リポジトリ名がとても長いもの", "", "main", 20);
   assertEquals(loc, { head: "リポジトリ名…", suffix: "", branch: "main" });
   assertEquals(locCells(loc), 20);
 });
 
-test("sidebarLocation: a worktree too long for the room drops the branch and is cut with the repo", () => {
+test("fitLocation: a worktree too long for the room drops the branch and is cut with the repo", () => {
   assertEquals(
-    sidebarLocation("repo", "a-very-long-worktree-name-here", "main", 20),
+    fitLocation("repo", "a-very-long-worktree-name-here", "main", 20),
     { head: "repo(a-very-long-wo…", suffix: "", branch: "" },
   );
 });
 
-test("sidebarLocation: no worktree and no branch → plain truncation", () => {
+test("fitLocation: no worktree and no branch → plain truncation", () => {
   assertEquals(
-    sidebarLocation("vitant-formbricks-minimal-diagnostic", "", "", 30),
+    fitLocation("vitant-formbricks-minimal-diagnostic", "", "", 30),
     { head: "vitant-formbricks-minimal-dia…", suffix: "", branch: "" },
   );
 });

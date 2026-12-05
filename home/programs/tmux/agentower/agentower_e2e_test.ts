@@ -133,10 +133,11 @@ for (const cols of [120, 152]) {
           );
           console.log(`${stem}:\n${out}\nCAPTURE: ${join(dir, stem)}.ansi`);
         }
-        for (const f of fixtures) {
+        for (const [i, f] of fixtures.entries()) {
           const lines = out.split("\n");
+          const status = [" run ", " wait ", " err "][i];
           const row = lines.findIndex((line) =>
-            line.includes(` ${f.id.agent} `)
+            ROW1_RE.test(line) && line.includes(status)
           );
           assertStringIncludes(lines[row], FIXTURE_TASK);
           assertFalse(lines[row].includes("memo-project"));
@@ -197,9 +198,7 @@ test("S68: startup Codex is idle, filterable and selectable before hook registra
     });
     const out = await waitFor(
       agentower,
-      (o) =>
-        selectedLine(o).includes(" codex ") &&
-        selectedLine(o).includes(" idle "),
+      (o) => selectedLine(o).includes(" idle ") && o.includes("codex · idle"),
     );
     assertFalse(out.includes("未入力"));
     assertEquals(
@@ -240,10 +239,7 @@ test("S68: startup Codex is idle, filterable and selectable before hook registra
       selectedIncludes("registered-S68"),
     );
     assertStringIncludes(selectedLine(running), " run ");
-    assertEquals(
-      listLines(running).filter((l) => l.includes(" codex ")).length,
-      1,
-    );
+    assertEquals(cardRows(running).length, 1);
     await sendKey(agentower, "m");
     await waitFor(agentower, (o) => selectedLine(o).includes("review"));
     await sendKey(agentower, "M");
@@ -308,10 +304,7 @@ test("S69: startup discovery drops old session data and removes exited Codex", a
         "review",
       ]
     ) assertFalse(rows.includes(marker), marker);
-    assertEquals(
-      listLines(out).filter((l) => l.includes(" codex ")).length,
-      1,
-    );
+    assertEquals(cardRows(out).length, 1);
     await tmux(["kill-pane", "-t", pane]);
     // Not "no line says codex": the empty state names it as an agent to start.
     await waitFor(agentower, (o) => o.includes("No agents"));
@@ -340,10 +333,20 @@ function selectedLine(out: string): string {
 const selectedIncludes = (marker: string) => (out: string) =>
   selectedLine(out).includes(marker);
 
-// Status text is looked up on list rows only, because the key-hint bar carries
-// "next wait", which would satisfy a whole-screen "wait" match on its own.
+// Row 1 of each card: the marker, the status or label icon, then its word.
+// Rows name no agent; the preview's bottom edge does.
+const ROW1_RE =
+  /^(?:▌ | {2})\S (?:run|wait|idle|err|review|parked|feedback|pending) /u;
+
+function cardRows(out: string): string[] {
+  return out.split("\n").filter((l) => ROW1_RE.test(l));
+}
+
+// Status text is looked up on row 1 of each card only, because the key-hint
+// bar carries "next wait", which would satisfy a whole-screen "wait" match on
+// its own.
 function listStatuses(out: string): string[] {
-  const rows = out.split("\n").filter((l) => l.includes("claude"));
+  const rows = cardRows(out);
   return ["run", "wait", "idle", "err"].filter((s) =>
     rows.some((l) => l.includes(` ${s} `))
   );
@@ -1272,11 +1275,9 @@ test("S22c: a row labeled under the filter stays until the next w", async () => 
     const twice = await waitFor(agentower, selectedIncludes("parked"), 4000);
     assertStringIncludes(selectedLine(twice), labeled);
     assertStringIncludes(twice, other);
-    // List rows only: the hint bar's "preview" contains "review".
+    // A space on each side: the hint bar's "preview" contains "review".
     assertFalse(
-      listLines(twice).some((l) =>
-        l.includes("claude") && l.includes("review")
-      ),
+      listLines(twice).some((l) => l.includes(" review ")),
       `the second m labeled the neighbouring row:\n${twice}`,
     );
 
@@ -1383,12 +1384,6 @@ test("S25: claude+opencode mixed list renders both with agent column", async () 
     const out = await captureOutput(agentower);
     assertStringIncludes(out, "claude-marker-S25");
     assertStringIncludes(out, "opencode-marker-S25");
-    // Chip body form: " " + agentLabel + " " (chip-width hugs the canonical
-    // name). Hyphenated marker prompts ("claude-marker-S25" etc.) follow
-    // "claude"/"opencode" with "-", not " ", so they cannot collide with the
-    // chip body substring. S28 covers codex; S25 fixture has no codex pane.
-    assertStringIncludes(out, " claude ");
-    assertStringIncludes(out, " opencode ");
     await sendKey(agentower, "Escape");
     await waitForExit();
   } finally {
@@ -1469,12 +1464,6 @@ test("S28: claude+opencode+codex mixed list renders all agent columns", async ()
     assertStringIncludes(out, "claude-marker-S28");
     assertStringIncludes(out, "opencode-marker-S28");
     assertStringIncludes(out, "codex-marker-S28");
-    // Chip body form: " " + agentLabel + " ". Hyphenated marker prompts
-    // ("claude-marker-S28" etc.) follow each agent name with "-", not " ",
-    // so they cannot collide with the chip body substring.
-    assertStringIncludes(out, " claude ");
-    assertStringIncludes(out, " opencode ");
-    assertStringIncludes(out, " codex ");
     await sendKey(agentower, "Escape");
     await waitForExit();
   } finally {
@@ -5297,6 +5286,7 @@ test("S121: sidebar a opens the preview; following the client or p stops it", as
 // ---- Pull requests ----
 
 const PR_ICON = "\u{F407}";
+const PILL_RIGHT = "\u{E0B4}";
 
 async function prCacheDir(): Promise<string> {
   return join(await sandboxHomePath(), ".cache", "agentower");
@@ -5347,9 +5337,9 @@ const PR_PANES = [
   { number: 200, ci: "pending", passed: 1, total: 4 },
 ];
 
-// S122: an idle pane whose PR failed CI waits on it, with the PR column where
-// the elapsed time was and the PR's CI count on the preview's bottom edge.
-test("S122: popup rows show the PR column, an idle pane with failed CI waits", async () => {
+// S122: an idle pane whose PR failed CI waits on it, with the PR at the end of
+// row 1 and the PR's CI count on the preview's bottom edge.
+test("S122: popup rows show the PR on row 1, an idle pane with failed CI waits", async () => {
   await setupServer({ cols: 200, rows: 40 });
   try {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -5380,13 +5370,18 @@ test("S122: popup rows show the PR column, an idle pane with failed CI waits", a
       (o) => o.includes("row-S122b") && o.includes("ci failed · " + PR_ICON),
     );
     const lines = out.split("\n");
+    const taskOf = (task: string) => lines.find((l) => l.includes(task)) ?? "";
     const rowOf = (task: string) =>
       lines[lines.findIndex((l) => l.includes(task)) + 1] ?? "";
-    assertStringIncludes(lines.find((l) => l.includes("row-S122a"))!, "◐ wait");
+    assertStringIncludes(taskOf("row-S122a"), "◐ wait");
+    assertStringIncludes(
+      taskOf("row-S122a"),
+      `${PR_ICON} #139 +1 ${PILL_RIGHT}`,
+    );
     assertStringIncludes(rowOf("row-S122a"), "! ci failed");
-    assertStringIncludes(rowOf("row-S122a"), `${PR_ICON} #139 +1  `);
+    assertFalse(rowOf("row-S122a").includes(PR_ICON), rowOf("row-S122a"));
     assertFalse(/ 12m /.test(rowOf("row-S122a")), rowOf("row-S122a"));
-    assertStringIncludes(rowOf("row-S122b"), `${PR_ICON} #200  `);
+    assertStringIncludes(taskOf("row-S122b"), `${PR_ICON} #200 ${PILL_RIGHT}`);
     assertFalse(rowOf("row-S122b").includes("!"), rowOf("row-S122b"));
     assertStringIncludes(
       out,
@@ -5400,8 +5395,9 @@ test("S122: popup rows show the PR column, an idle pane with failed CI waits", a
   }
 });
 
-// S123: the sidebar keeps the task on row 2 and puts the PR on its right; the
-// wait reason and an old fetch's `stale` go to the preview's bottom edge.
+// S123: the sidebar puts the PR on the right of the location row and keeps the
+// task row to itself; the wait reason and an old fetch's `stale` go to the
+// preview's bottom edge.
 test("S123: sidebar rows show the PR, the footer names the reason and stale", async () => {
   await setupServer(SIDEBAR);
   try {
@@ -5420,9 +5416,20 @@ test("S123: sidebar rows show the PR, the footer names the reason and stale", as
       agentower,
       (o) => o.includes("row-S123") && o.includes(`${PR_ICON} #139`),
     );
-    const task = listed.split("\n").find((l) => l.includes("row-S123"))!;
-    assertEquals(task.trimEnd().endsWith(`${PR_ICON} #139`), true, task);
-    assertEquals(stringCells(task.trimEnd()) <= SIDEBAR.cols - 1, true, task);
+    const rows = listed.split("\n");
+    const at = rows.findIndex((l) => l.includes("row-S123"));
+    const location = rows[at - 1] ?? "";
+    assertEquals(
+      location.trimEnd().endsWith(`${PR_ICON} #139 ${PILL_RIGHT}`),
+      true,
+      location,
+    );
+    assertEquals(
+      stringCells(location.trimEnd()) <= SIDEBAR.cols - 1,
+      true,
+      location,
+    );
+    assertFalse(rows[at].includes(PR_ICON), rows[at]);
 
     await sendKey(agentower, "p");
     const opened = await waitFor(

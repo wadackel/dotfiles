@@ -21,15 +21,15 @@ import { type PrInfo, prUrgency, type RowPr } from "./pr_status.ts";
 import {
   basename,
   elapsedSource,
+  fitLocation,
   formatElapsed,
   formatRemaining,
   freeCommandLabel,
+  LOCATION_SEP,
   locationParts,
   parseSubagents,
   renderSubagentTree,
   repoLabel,
-  SIDEBAR_SEP,
-  sidebarLocation,
   summaryOf,
   toolSegmentText,
 } from "./format_helpers.ts";
@@ -49,13 +49,14 @@ export interface TaskProgress {
 
 // --- Layout constants ---
 
-// A status-dependent prefix would move every summary when a pane enters review.
-export const ROW1_FIXED_OVERHEAD = 26;
+// Marker(2) + status icon(1) + space(1) + status/label column. A
+// status-dependent prefix would move every summary when a pane enters review.
+export const ROW1_FIXED_OVERHEAD = 13;
 
 // Width of the row-1 status/label text column (icon is rendered separately
 // as a 2-cell <Text>: icon glyph + trailing space). Sized to fit the
 // longest UserLabel short text — `feedback` (8 cells) — plus 1 cell of
-// trailing gap before the agent chip.
+// trailing gap before the task line.
 export const STATUS_OR_LABEL_TEXT_WIDTH = 9;
 
 // Row-2 segment (icon + body, colored together). Built in priority order; when
@@ -110,14 +111,17 @@ const ROW2_ICONS = {
   progress: "󰄱", // nf-md-checkbox-multiple-marked-outline
 } as const;
 
-// Row-2 right block: gap(2), the PR column and its gap(2) when the pane has a
-// PR, then the context gauge(GAUGE_CELLS) and percent(5, " 100%"), so the
-// gauges line up down the list whatever the PR column holds. The free-window
-// rows keep an elapsed column of ELAPSED_CELLS.
+// Row-2 right block: gap(2), then the context gauge(GAUGE_CELLS) and
+// percent(5, " 100%"). The free-window rows keep an elapsed column of
+// ELAPSED_CELLS.
 const ELAPSED_CELLS = 3;
 const GAUGE_CELLS = 8;
 const PCT_CELLS = 5;
 const ROW2_GAUGE_CELLS = 2 + GAUGE_CELLS + PCT_CELLS;
+
+// Row-2 cells the location leaves for what follows it. Without them a long
+// repo and branch on a narrow popup cut the tool down to nothing (S10, S15).
+const ROW2_ACTIVITY_CELLS = 18;
 
 // Box Drawing heavy/light horizontals: one cell in charCells and in tmux, and
 // present in the primary font, so the gauge never falls back to a wide glyph.
@@ -150,10 +154,10 @@ const PILL_RIGHT = "\u{E0B4}";
 export const DOGRUN = {
   fg: "#9ea3c0", // Normal — primary text / summary / repo label
   fgDim: "#757aa5", // StatusLine fg — row2 auxiliary segments
-  fgChip: "#8085a6", // Delimiter / NormalFloat — agent-chip text (between fgDim and fg)
+  fgChip: "#8085a6", // Delimiter / NormalFloat — chip text (between fgDim and fg)
   muted: "#545c8c", // Comment — separators / low-strength labels
   dim: "#4b4e6d", // StatusLineNC — preview border / target id / last tool
-  bgChip: "#2a2c3f", // ColorColumn / CursorLine — agent-chip fill (terminal-bg adjacent)
+  bgChip: "#2a2c3f", // ColorColumn / CursorLine — chip fill (terminal-bg adjacent)
   // On the selection band the regular chip fill is darker than the band and
   // reads as a hole cut into it, so the chip steps one shade lighter there.
   bgChipOnBand: "#444a70",
@@ -202,27 +206,43 @@ export function prMark(pr: PrInfo): { icon: string; color: string } {
   return { icon: pr.draft ? PR_ICONS.draft : PR_ICONS.open, color };
 }
 
-// The list rows' PR column: the icon, then "#139" and "+2" for the other open
-// PRs. Each is its own Text: a PUA glyph sharing a Text with what follows it
-// trips the Ink clipping bug described at PaneRowLine.
-function prColumn(pr: RowPr): { tokens: UsageToken[]; cells: number } {
+// The list rows' PR: the icon, "#139" and "+2" for the other open PRs, in the
+// key chips' neutral fill, so the icon is the only colour. A fill tinted by the
+// CI state outshouted the task line. Each part is its own Text: a PUA glyph
+// sharing a Text with what follows it trips the Ink clipping bug described at
+// PaneRowLine.
+function prPill(
+  pr: RowPr,
+  selected: boolean,
+): { tokens: UsageToken[]; cells: number } {
   const mark = prMark(pr.primary);
+  const fill = selected ? DOGRUN.bgChipOnBand : DOGRUN.bgChip;
+  const text = selected ? DOGRUN.fgChipOnBand : DOGRUN.fgChip;
+  const others = pr.others > 0 ? ` +${pr.others}` : "";
   const tokens: UsageToken[] = [
-    { text: mark.icon, color: mark.color },
-    { text: ` #${pr.primary.number}`, color: DOGRUN.fgDim },
+    { text: PILL_LEFT, color: fill },
+    { text: " ", color: text, backgroundColor: fill },
+    { text: mark.icon, color: mark.color, backgroundColor: fill },
+    {
+      text: ` #${pr.primary.number}${others} `,
+      color: text,
+      backgroundColor: fill,
+    },
+    { text: PILL_RIGHT, color: fill },
   ];
-  if (pr.others > 0) {
-    tokens.push({ text: ` +${pr.others}`, color: DOGRUN.muted });
-  }
   return {
     tokens,
     cells: tokens.reduce((n, t) => n + stringCells(t.text), 0),
   };
 }
 
-const PrColumn: React.FC<{ tokens: UsageToken[] }> = ({ tokens }) => (
+const PrPill: React.FC<{ tokens: UsageToken[] }> = ({ tokens }) => (
   <>
-    {tokens.map((t, i) => <Text key={i} color={t.color}>{t.text}</Text>)}
+    {tokens.map((t, i) => (
+      <Text key={i} color={t.color} backgroundColor={t.backgroundColor}>
+        {t.text}
+      </Text>
+    ))}
   </>
 );
 
@@ -269,32 +289,28 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
   const marker = selected ? "▌ " : "  ";
   const textPad = display.text.padEnd(STATUS_OR_LABEL_TEXT_WIDTH);
   const { repo, worktree, branch: branchName } = locationParts(row);
-  const pr = row.pr ? prColumn(row.pr) : null;
-  const budget = Math.max(
-    0,
-    listWidth - 2 - ROW2_GAUGE_CELLS - (pr ? pr.cells + 2 : 0),
-  );
-  const locationBudget = Math.max(
-    0,
-    budget - SEG_PREFIX_CELLS - ROW2_SEP.length - 18,
-  );
-  const repoText = repoLabel(
+  const pr = row.pr ? prPill(row.pr, selected) : null;
+  const budget = Math.max(0, listWidth - 2 - ROW2_GAUGE_CELLS);
+  // Past the activity's reserve the location takes what it needs and the
+  // activity is cut instead: the branch is what tells a row apart.
+  const loc = fitLocation(
     repo,
     worktree,
-    Math.max(0, Math.min(20, Math.floor((locationBudget - 3) * 0.6))),
-  );
-  const repoBody = repoText.head + repoText.suffix;
-  const branchText = truncateToCells(
     branchName,
-    Math.max(0, Math.min(24, locationBudget - stringCells(repoBody) - 3)),
+    Math.max(
+      0,
+      budget - SEG_PREFIX_CELLS - ROW2_SEP.length - ROW2_ACTIVITY_CELLS,
+    ),
   );
+  const locationBody = loc.head + loc.suffix +
+    (loc.branch ? LOCATION_SEP + loc.branch : "");
   const summary = summaryOf(row);
   // Truncate so CJK prompts (each char = 2 cells) do not wrap the row into a
   // third line — the previous 40 code-point cap was width-unaware.
   // truncateToCells short-circuits when the string already fits.
   const summaryBudget = Math.max(
     0,
-    listWidth - ROW1_FIXED_OVERHEAD,
+    listWidth - ROW1_FIXED_OVERHEAD - (pr ? pr.cells + 2 : 0),
   );
   const renderedSummary = truncateToCells(summary, summaryBudget);
   const subagents = parseSubagents(row.subagents);
@@ -304,11 +320,11 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
   // segments are dropped from the tail if over. target sits in flexGrow-pushed
   // right slot outside this budget.
   const segs: Row2Seg[] = [];
-  if (repoBody || branchText) {
+  if (locationBody) {
     segs.push({
       key: "location",
       icon: " ",
-      body: repoBody + (branchText ? ` · ${branchText}` : ""),
+      body: locationBody,
       color: DOGRUN.fgDim,
     });
   }
@@ -406,16 +422,6 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
     segs[0] = { ...segs[0], body: truncateTopSegBody(segs[0], budget) };
   }
 
-  // Varying agent names would otherwise shift the start of each summary.
-  const agentLabel = row.agent === "opencode"
-    ? "opencode"
-    : row.agent === "codex"
-    ? "codex"
-    : "claude";
-  const agentTrailingPad = " ".repeat(9 - agentLabel.length);
-  const chipFill = selected ? DOGRUN.bgChipOnBand : DOGRUN.bgChip;
-  const chipText = selected ? DOGRUN.fgChipOnBand : DOGRUN.fgChip;
-
   // row.contextUsedPct is sourced from the @pane_context_used_pct tmux option
   // (written by statusline.sh, read via pane_row.ts's TMUX_FORMAT).
   const pct = row.contextUsedPct;
@@ -444,15 +450,18 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
         <Text color={DOGRUN.accent}>{marker}</Text>
         <Text color={display.color}>{display.icon}</Text>
         <Text color={display.color}>{" " + textPad}</Text>
-        <Text color={chipFill}>{PILL_LEFT}</Text>
-        <Text color={chipText} backgroundColor={chipFill}>
-          {" " + agentLabel + " "}
-        </Text>
-        <Text color={chipFill}>{PILL_RIGHT}</Text>
-        <Text>{agentTrailingPad}</Text>
         <Text color={DOGRUN.fg} bold={selected}>
           {renderedSummary}
         </Text>
+        {pr
+          ? (
+            <>
+              <Box flexGrow={1} />
+              <Text>{"  "}</Text>
+              <PrPill tokens={pr.tokens} />
+            </>
+          )
+          : null}
       </Box>
       {
         /* Line 2: marker + priority-ordered segments + fixed right block.
@@ -473,14 +482,6 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
           ))}
         <Box flexGrow={1} />
         <Text>{"  "}</Text>
-        {pr
-          ? (
-            <>
-              <PrColumn tokens={pr.tokens} />
-              <Text>{"  "}</Text>
-            </>
-          )
-          : null}
         {pct === null ? <Text>{" ".repeat(GAUGE_CELLS + PCT_CELLS)}</Text> : (
           <>
             <Text color={pctColor}>{GAUGE_FILLED.repeat(lit)}</Text>
@@ -509,9 +510,9 @@ interface SidebarRowLineProps {
   listWidth: number;
 }
 
-// The WezTerm sidebar's card: where (`repo(worktree) · branch`), then what
-// (the task line) with the PR column on the right, between the same blank
-// rows as PaneRowLine's. The agent, state and context usage live on the
+// The WezTerm sidebar's card: where (`repo(worktree) · branch`) with the PR
+// on its right, as on PaneRowLine's row 1, then what (the task line), between
+// the same blank rows as PaneRowLine's. The agent, state and context usage live on the
 // preview's bottom edge instead. Both content rows leave the last cell free so
 // text never touches the pane's edge.
 export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
@@ -520,17 +521,17 @@ export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
   const display = displayMeta(row);
   const marker = selected ? "▌ " : "  ";
   const { repo, worktree, branch } = locationParts(row);
-  const loc = sidebarLocation(
+  const pr = row.pr ? prPill(row.pr, selected) : null;
+  const rightCells = pr ? pr.cells + 2 : 1;
+  const loc = fitLocation(
     repo,
     worktree,
     branch,
-    Math.max(0, listWidth - SIDEBAR_ROW_INDENT - 1),
+    Math.max(0, listWidth - SIDEBAR_ROW_INDENT - rightCells),
   );
-  const pr = row.pr ? prColumn(row.pr) : null;
-  const rightCells = pr ? pr.cells + 2 : 1;
   const summary = truncateToCells(
     summaryOf(row),
-    Math.max(0, listWidth - SIDEBAR_ROW_INDENT - rightCells - 1),
+    Math.max(0, listWidth - SIDEBAR_ROW_INDENT - 1),
   );
   return (
     <Box
@@ -547,8 +548,18 @@ export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
         {loc.branch
           ? (
             <>
-              <Text color={DOGRUN.muted}>{SIDEBAR_SEP}</Text>
+              <Text color={DOGRUN.muted}>{LOCATION_SEP}</Text>
               <Text color={DOGRUN.accent}>{loc.branch}</Text>
+            </>
+          )
+          : null}
+        {pr
+          ? (
+            <>
+              <Box flexGrow={1} />
+              <Text>{" "}</Text>
+              <PrPill tokens={pr.tokens} />
+              <Text>{" "}</Text>
             </>
           )
           : null}
@@ -557,16 +568,6 @@ export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
         <Text color={DOGRUN.accent}>{marker}</Text>
         <Text>{"  "}</Text>
         <Text color={DOGRUN.fg} bold={selected}>{summary}</Text>
-        <Box flexGrow={1} />
-        <Text>{" "}</Text>
-        {pr
-          ? (
-            <>
-              <PrColumn tokens={pr.tokens} />
-              <Text>{" "}</Text>
-            </>
-          )
-          : null}
       </Box>
       <Text color={DOGRUN.accent}>{marker}</Text>
     </Box>
