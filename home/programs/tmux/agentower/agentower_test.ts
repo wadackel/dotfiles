@@ -44,6 +44,8 @@ import {
   clampUsageTokens,
   DOGRUN,
   emptyMessage,
+  ENTER_ICON,
+  type HintState,
   hintTokens,
   previewFooterTokens,
   prMark,
@@ -1032,8 +1034,10 @@ test("bodyHeightFor: a top blank row plus the key-hint bar and its margin take t
   assertEquals(bodyHeightFor(50), 47);
 });
 
-test("bodyHeightFor: floor stays at 5", () => {
-  assertEquals(bodyHeightFor(6), 5);
+test("bodyHeightFor: a short terminal gets a short body, never one past the frame", () => {
+  assertEquals(bodyHeightFor(6), 3);
+  assertEquals(bodyHeightFor(3), 0);
+  assertEquals(bodyHeightFor(1), 0);
 });
 
 test("splitLayout: columns plus gutter never exceed the terminal", () => {
@@ -1940,8 +1944,6 @@ test("hintTokens: a toggles the auto-cycle, whose pill counts down", () => {
   assertStringIncludes(off, " auto");
   assertEquals(off.includes(" stop"), false);
   assertEquals(off.includes(" auto 3s "), false);
-  // Last, so a narrow list clips it before quit.
-  assertEquals(off.indexOf("quit") < off.indexOf(" auto"), true);
   const on = hintText(false, "agents", false, 3);
   assertEquals(on.startsWith(" auto 3s ", 1), true);
   assertStringIncludes(on, " stop");
@@ -1949,16 +1951,51 @@ test("hintTokens: a toggles the auto-cycle, whose pill counts down", () => {
   assertEquals(both.indexOf(" auto 3s ") < both.indexOf(" wait/idle "), true);
 });
 
-test("hintTokens: jump leads so a right-side clip never removes it", () => {
+test("hintTokens: the agent list leads with n w f m p a and leaves out Enter, j k and q", () => {
   const text = hintText(false);
-  assertEquals(text.indexOf("jump") < text.indexOf("move"), true);
+  const order = [
+    " next wait",
+    " filter",
+    " free",
+    " label",
+    " preview",
+    " auto",
+  ].map((label) => text.indexOf(label));
   assertEquals(
-    clampUsageTokens(hintTokens(agentHints), 20).map((t) => t.text).join(
-      "",
-    )
-      .includes("jump"),
+    order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])),
     true,
+    text,
   );
+  for (const absent of ["jump", "move", "quit", ENTER_ICON]) {
+    assertEquals(text.includes(absent), false, absent);
+  }
+});
+
+test("hintTokens: a row too wide for the list is drawn compact", () => {
+  const at = (width: number, state: HintState = agentHints) =>
+    hintTokens(state, width).map((t) => t.text).join("");
+  // The 48-column sidebar.
+  assertEquals(at(48), "n wait w filter f free m label p preview a auto");
+  assertEquals(stringCells(at(48)), 47);
+  // Compact keys sit on the chip fill without the rounded caps.
+  const chip = hintTokens(agentHints, 48).find((t) => t.text === "n")!;
+  assertEquals(chip.backgroundColor, DOGRUN.bgChip);
+  // The list of a 152-column popup beside its preview has 90 columns, and
+  // keeps the full row.
+  assertEquals(at(90).includes("next wait"), true, at(90));
+  assertEquals(at(90).endsWith(" auto"), true, at(90));
+  assertEquals(at(73).includes("next wait"), false, at(73));
+});
+
+test("hintTokens: what the compact row cannot hold is dropped whole from the right", () => {
+  const at = (width: number, state: HintState = agentHints) =>
+    hintTokens(state, width).map((t) => t.text).join("");
+  assertEquals(at(40), "n wait w filter f free m label p preview");
+  const pills = at(48, { ...agentHints, autoRemaining: 3 });
+  assertEquals(pills.endsWith(" label"), true, pills);
+  assertEquals(stringCells(pills) <= 48, true, pills);
+  assertEquals(pills.includes("…"), false, pills);
+  assertEquals(at(5), "");
 });
 
 test("hintTokens: the wait/idle pill and `clear` appear only with the filter on", () => {
@@ -1978,8 +2015,18 @@ test("hintTokens: the free view keeps only the keys that act there", () => {
   const text = hintText(true, "free");
   assertStringIncludes(text, " free windows ");
   assertStringIncludes(text, " agents   ");
-  assertEquals(text.indexOf("jump") < text.indexOf("move"), true);
-  for (const absent of ["next wait", "filter", "clear", "label", "wait/idle"]) {
+  assertEquals(text.endsWith(" preview"), true, text);
+  for (
+    const absent of [
+      "next wait",
+      "filter",
+      "clear",
+      "label",
+      "wait/idle",
+      "jump",
+      "quit",
+    ]
+  ) {
     assertEquals(text.includes(absent), false, absent);
   }
 });
@@ -1991,45 +2038,21 @@ test("hintTokens: key chips carry the chip fill", () => {
 
 test("hintTokens: an empty list keeps only the keys that still act", () => {
   const labels = (text: string) =>
-    // Two trailing spaces: the key's label is followed by the gap, the
-    // " free windows " pill is not.
     [
-      "jump",
-      "move",
       "next wait",
       "clear",
-      " free  ",
+      " free",
       "agents",
       "label",
-      "quit",
+      "preview",
       " auto",
     ]
       .filter((label) => text.includes(label));
-  assertEquals(labels(hintText(false, "agents", true)), [" free  ", "quit"]);
-  assertEquals(labels(hintText(true, "agents", true)), [
-    "clear",
-    " free  ",
-    "quit",
-  ]);
-  assertEquals(labels(hintText(false, "free", true)), ["agents", "quit"]);
+  assertEquals(labels(hintText(false, "agents", true)), [" free"]);
+  assertEquals(labels(hintText(true, "agents", true)), ["clear", " free"]);
+  // " free" here is the pill's " free windows ".
+  assertEquals(labels(hintText(false, "free", true)), [" free", "agents"]);
   assertStringIncludes(hintText(false, "free", true), " free windows ");
-});
-
-test("hintTokens: p trails quit wherever there is a preview to toggle", () => {
-  for (const screen of ["agents", "free"] as const) {
-    const text = hintText(false, screen);
-    assertEquals(
-      text.indexOf(" quit") < text.indexOf(" preview"),
-      true,
-      screen,
-    );
-    assertEquals(
-      text.endsWith(screen === "agents" ? " auto" : " preview"),
-      true,
-      screen,
-    );
-  }
-  assertEquals(hintText(false, "agents", true).includes("preview"), false);
 });
 
 // --- emptyMessage ---
@@ -2054,6 +2077,29 @@ test("emptyMessage: the filter hid every agent, and says how many", () => {
   assertEquals(
     emptyMessage({ screen: "agents", agents: 1, shown: 0 })?.detail,
     "1 agent is hidden by the filter",
+  );
+});
+
+test("emptyMessage: a list tmux did not answer for names the server, not the agents", () => {
+  const message = emptyMessage({
+    tmuxError: "no server running on /tmp/tmux-501/default\nsecond line",
+    screen: "agents",
+    agents: 0,
+    shown: 0,
+  });
+  assertEquals(message, {
+    title: "tmux server not running",
+    detail: "no server running on /tmp/tmux-501/default",
+  });
+  assertEquals(
+    emptyMessage({ tmuxError: "x", screen: "free", agents: 0, shown: 0 })
+      ?.title,
+    "tmux server not running",
+  );
+  assertEquals(
+    emptyMessage({ tmuxError: null, screen: "agents", agents: 0, shown: 0 })
+      ?.title,
+    "No agents",
   );
 });
 
@@ -2091,9 +2137,9 @@ test("visibleWindow: one row short scrolls and reserves both indicators", () => 
 });
 
 test("visibleWindow: the cards plus indicators never exceed the height", () => {
-  for (let height = 6; height <= 60; height++) {
+  for (let height = 0; height <= 60; height++) {
     const view = visibleWindow(40, 0, height, 0);
-    const rows = 2 + view.count * 4;
+    const rows = (view.scrolling ? 2 : 0) + view.count * 4;
     assertEquals(rows <= height, true, `height=${height} rows=${rows}`);
   }
 });
@@ -2126,10 +2172,26 @@ test("visibleWindow: a shrinking list clamps a stale offset", () => {
   assertEquals(visibleWindow(15, 5, 48, 10).offset, 4);
 });
 
-test("visibleWindow: a tiny height still shows the selected card", () => {
-  const view = visibleWindow(10, 7, 3, 0);
-  assertEquals(view.count, 1);
-  assertEquals(view.offset, 7);
+test("visibleWindow: too short for the indicators shows the selected card alone", () => {
+  for (const height of [4, 5]) {
+    assertEquals(visibleWindow(10, 7, height, 0), {
+      offset: 7,
+      count: 1,
+      above: 0,
+      below: 0,
+      scrolling: false,
+    });
+  }
+});
+
+test("visibleWindow: too short for a card shows none", () => {
+  for (const height of [0, 1, 3]) {
+    const view = visibleWindow(10, 7, height, 0);
+    assertEquals({ count: view.count, scrolling: view.scrolling }, {
+      count: 0,
+      scrolling: false,
+    });
+  }
 });
 
 test("bodyHeightFor: a short popup keeps the top blank row", () => {

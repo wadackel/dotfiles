@@ -500,9 +500,10 @@ export async function spawnAgentower(
   if (opts.waitForReady === false) return target;
   await waitFor(
     target,
-    // "jump" leads the bottom key-hint bar, which is clipped from the right,
-    // so it survives the narrowest scenario width.
-    (out) => out.includes("jump") || out.includes("No agents"),
+    // `n` leads the bottom key-hint bar, which drops keys from the right, so
+    // it survives the narrowest scenario width: "n wait" in the compact form a
+    // narrow list draws, "next wait" in the full one.
+    (out) => /n wait|next wait|No agents/.test(out),
   );
   return target;
 }

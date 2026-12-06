@@ -708,6 +708,9 @@ test("S12: navigation wraps at boundaries", async () => {
 
 test("S13: row-2 segments are prefixed with Nerd Font icons (fit)", async () => {
   await setupServer({ cols: 100, rows: 20 });
+  // Outside any repository: in the checkout, a long worktree or branch name
+  // takes the row-2 room the file segment needs.
+  const root = await mkdtemp("/tmp/agentower-s13-");
   try {
     await createClaudePane({
       status: "running",
@@ -715,6 +718,7 @@ test("S13: row-2 segments are prefixed with Nerd Font icons (fit)", async () => 
       currentTool: "Edit",
       lastEditFile: "/a/b/icon-test.ts",
       subagents: "Explore:x1",
+      cwd: root,
     });
     const agentower = await spawnAgentower();
     const out = await captureOutput(agentower);
@@ -728,6 +732,7 @@ test("S13: row-2 segments are prefixed with Nerd Font icons (fit)", async () => 
     await waitForExit();
   } finally {
     await teardown();
+    await rm(root, { recursive: true }).catch(() => {});
   }
 });
 
@@ -1493,31 +1498,31 @@ test("S29: stale codex pane (currentCommand=zsh) is filtered out", async () => {
 // resize-tracking useEffect subscribes to stdout 'resize' so the layout
 // (listWidth / previewWidth / bodyHeight / hint bar width) updates live.
 //
-// Signal: the key-hint bar is 84 cells, spans the list column, and is clipped
-// from the right, so its last hint " quit" is cut at cols 60 (stacked) and
-// shown at cols 150 (list 90).
+// Signal: the key-hint bar is 74 cells and spans the list column; one
+// narrower is drawn compact, which reads "n wait" for "next wait", so
+// "next wait" is missing at cols 60 (stacked) and shown at cols 150 (list 90).
 test("S30: Agentower re-layouts after tmux resize-window", async () => {
   await setupServer({ cols: 60, rows: 20 });
   try {
     await createClaudePane({ status: "waiting", prompt: "row-a" });
     const agentower = await spawnAgentower();
 
-    // Initial narrow render: the hint bar is clipped before " quit".
+    // Initial narrow render: the compact hint bar.
     const narrowOut = await captureOutput(agentower);
     assertFalse(
-      narrowOut.includes(" quit"),
-      `unexpected ' quit' hint at narrow width:\n${narrowOut}`,
+      narrowOut.includes("next wait"),
+      `unexpected 'next wait' hint at narrow width:\n${narrowOut}`,
     );
 
     // Widen the tmux window — Agentower must repaint and surface the hint.
     // Target is the same SESSION:WINDOW path that spawnAgentower uses; the
     // harness's SESSION const is "test" and AGENTOWER_WINDOW_NAME is "agentower".
     await tmux(["resize-window", "-t", agentower, "-x", "150", "-y", "30"]);
-    await waitFor(agentower, (out) => out.includes(" quit"));
+    await waitFor(agentower, (out) => out.includes("next wait"));
 
     // Narrow again — Agentower must repaint and hide the hint.
     await tmux(["resize-window", "-t", agentower, "-x", "60", "-y", "20"]);
-    await waitFor(agentower, (out) => !out.includes(" quit"));
+    await waitFor(agentower, (out) => !out.includes("next wait"));
 
     await sendKey(agentower, "Escape");
     await waitForExit();
@@ -3039,7 +3044,7 @@ test("S64: dashboard Enter jumps the attached client and stays open", async () =
       await waitForClientPane(clientName, paneB),
       { session: "test", pane: paneB },
     );
-    await waitFor(agentower, (o) => o.includes("jump"));
+    await waitFor(agentower, (o) => o.includes("next wait"));
     assertEquals(await windowAlive(), true);
 
     await sendKey(agentower, "q");
@@ -3058,7 +3063,7 @@ test("S65: dashboard ignores Escape and quits on q", async () => {
     await sendKey(agentower, "Escape");
     await new Promise((r) => setTimeout(r, 1500));
     assertEquals(await windowAlive(), true);
-    await waitFor(agentower, (o) => o.includes("jump"));
+    await waitFor(agentower, (o) => o.includes("next wait"));
 
     await sendKey(agentower, "q");
     await waitForExit();
@@ -3347,7 +3352,7 @@ test("S73: with no agent pane, f still reaches the free windows", async () => {
     const agentower = await spawnAgentower();
     const empty = await captureOutput(agentower);
     assertStringIncludes(empty, "No agents");
-    assertStringIncludes(empty, " free  ");
+    assertStringIncludes(empty, " free");
 
     await sendKey(agentower, "f");
     const free = await waitFor(agentower, onFreeScreen);
@@ -3380,7 +3385,7 @@ test("S73b: with an agent in every window, the free screen says so and f goes ba
       (o) => o.includes("No free windows"),
     );
     assertStringIncludes(none, "Every window has an agent");
-    assertStringIncludes(none, " agents  ");
+    assertStringIncludes(none, " agents");
 
     await sendKey(agentower, "f");
     await waitFor(
@@ -3666,8 +3671,8 @@ test("S80: an empty list centres its message and keeps the hint bar", async () =
     // 39 is the middle of the 78-cell list column at 130 columns.
     assertEquals(Math.abs(centre(lines[title]) - 39) <= 1, true, out);
     assertEquals(Math.abs(centre(lines[title + 1]) - 39) <= 1, true, out);
-    assertStringIncludes(out, " quit");
-    assertFalse(out.includes("jump"), out);
+    assertStringIncludes(out, " free");
+    assertFalse(out.includes("next wait"), out);
 
     await sendKey(agentower, "Escape");
     await waitForExit();
@@ -3709,7 +3714,7 @@ test("S81: a narrow popup puts the preview and the usage card under the list", a
     );
     const lines = out.split("\n");
     const [preview, usage] = cardEdges(lines);
-    const hint = lines.findIndex((l) => l.includes(" quit"));
+    const hint = lines.findIndex((l) => l.includes(" next wait"));
     const listRows = listCards(out).map((c) => c.index);
 
     assertEquals(listRows.length, 2, out);
@@ -3761,7 +3766,7 @@ test("S113: a short stacked list leaves the preview where a long one puts it", a
       const agentower = await spawnAgentower();
       const out = await waitFor(
         agentower,
-        (o) => o.includes("short-stack-0") && o.includes(" quit"),
+        (o) => o.includes("short-stack-0") && o.includes(" next wait"),
       );
       await sendKey(agentower, "Escape");
       await waitForExit();
@@ -3798,7 +3803,7 @@ test("S83: an empty stacked list centres its message above the usage card", asyn
 
     assertEquals(title >= 0 && title < usage.top, true, out);
     assertEquals(Math.abs(centre(lines[title]) - 60) <= 1, true, out);
-    assertStringIncludes(out, " quit");
+    assertStringIncludes(out, " free");
 
     await sendKey(agentower, "Escape");
     await waitForExit();
@@ -4885,6 +4890,11 @@ test("S107: sidebar rows show repo(worktree) · branch, the task, and no preview
     assertStringIncludes(lines[wt + 1], "wt-task-S107");
     assertStringIncludes(out, "proj · main");
     assertFalse(previewOpen(out), `preview drawn before p:\n${out}`);
+    // The compact hint bar fits every key in 48 columns.
+    assertStringIncludes(
+      out,
+      "n wait w filter f free m label p preview a auto",
+    );
     // Stacked Usage: an agent heading, then one gauge row per window.
     assertStringIncludes(out, "│ claude ");
     assertEquals(lines.filter((l) => /│ {3}(5h|7d) ━/.test(l)).length, 3);

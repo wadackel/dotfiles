@@ -1154,12 +1154,20 @@ export interface EmptyMessage {
 }
 
 // `shown` counts the rows of the current screen after the filter; `agents`
-// counts the agent panes before it.
+// counts the agent panes before it. `tmuxError` is fetchPanes' own: a list
+// tmux did not answer for is no evidence that there are no agents.
 export function emptyMessage(opts: {
+  tmuxError?: string | null;
   screen: ListScreen;
   agents: number;
   shown: number;
 }): EmptyMessage | null {
+  if (opts.tmuxError) {
+    return {
+      title: "tmux server not running",
+      detail: opts.tmuxError.split("\n")[0],
+    };
+  }
   if (opts.shown > 0) return null;
   if (opts.screen === "free") {
     return { title: "No free windows", detail: "Every window has an agent" };
@@ -1194,8 +1202,14 @@ export const EmptyState: React.FC<EmptyStateProps> = (
     justifyContent="center"
     alignItems="center"
   >
-    <Text color={DOGRUN.fgDim}>{truncateToCells(message.title, width)}</Text>
-    <Text color={DOGRUN.muted}>{truncateToCells(message.detail, width)}</Text>
+    {height >= 1 && (
+      <Text color={DOGRUN.fgDim}>{truncateToCells(message.title, width)}</Text>
+    )}
+    {height >= 2 && (
+      <Text color={DOGRUN.muted}>
+        {truncateToCells(message.detail, width)}
+      </Text>
+    )}
   </Box>
 );
 
@@ -1229,32 +1243,27 @@ export interface HintState {
 
 // The bottom row: a pill naming the view when it is not the plain agent list
 // (the wait/idle filter, or the free windows), then each key as a chip
-// followed by what it does. Built as tokens so clampUsageTokens can cut it
-// from the right on a narrow popup — "jump" sits first so the harness' spawn
-// marker survives the narrowest e2e width. An empty list keeps only the keys
-// that still act.
+// followed by what it does. Enter, j / k and q are left out: every list moves
+// and closes that way, and spending the row on them cut `p` and `a` off the
+// popup's list beside an open preview. An empty list keeps only the keys that
+// still act. A row wider than `width` is drawn compact, which fits all six
+// keys in the 48-column sidebar; whatever still does not fit is dropped whole
+// from the right, so the order is the priority.
 export function hintTokens(
   { filterEnabled, autoRemaining, screen, empty }: HintState,
+  width = Infinity,
 ): UsageToken[] {
-  const move: [string, string][] = empty
-    ? []
-    : [[ENTER_ICON, "jump"], ["j k", "move"]];
   const clear: [string, string][] = filterEnabled ? [["w", "clear"]] : [];
-  // `p` trails `q quit`: ahead of it, the 98-cell row would push quit out of
-  // the 90-column list of a 152-column popup.
   const preview: [string, string][] = empty ? [] : [["p", "preview"]];
   const keys: [string, string][] = screen === "free"
-    ? [...move, ["f", "agents"], ["q", "quit"], ...preview]
+    ? [["f", "agents"], ...preview]
     : empty
-    ? [...clear, ["f", "free"], ["q", "quit"]]
+    ? [...clear, ["f", "free"]]
     : [
-      [ENTER_ICON, "jump"],
-      ["j k", "move"],
       ["n", "next wait"],
       ["w", filterEnabled ? "clear" : "filter"],
       ["f", "free"],
       ["m", "label"],
-      ["q", "quit"],
       ...preview,
       ["a", autoRemaining === null ? "auto" : "stop"],
     ];
@@ -1262,15 +1271,47 @@ export function hintTokens(
     ...(autoRemaining === null ? [] : [` auto ${autoRemaining}s `]),
     ...(filterEnabled ? [" wait/idle "] : []),
   ];
-  const out: UsageToken[] = pills.flatMap((pill) => [
-    ...chipTokens(pill, DOGRUN.fg, DOGRUN.muted),
-    { text: HINT_GAP, color: DOGRUN.muted },
-  ]);
-  keys.forEach(([key, label], i) => {
-    if (i > 0) out.push({ text: HINT_GAP, color: DOGRUN.muted });
-    out.push(...chipTokens(key, DOGRUN.accent, DOGRUN.bgChip));
-    out.push({ text: " " + label, color: DOGRUN.fgDim });
-  });
+  const pillGroups = pills.map((pill) =>
+    chipTokens(pill, DOGRUN.fg, DOGRUN.muted)
+  );
+  const full = [
+    ...pillGroups,
+    ...keys.map(([key, label]) => [
+      ...chipTokens(key, DOGRUN.accent, DOGRUN.bgChip),
+      { text: " " + label, color: DOGRUN.fgDim },
+    ]),
+  ];
+  // The key on its chip colour without the rounded caps, one-word labels,
+  // and one space between.
+  const compact = [
+    ...pillGroups,
+    ...keys.map(([key, label]) => [
+      { text: key, color: DOGRUN.accent, backgroundColor: DOGRUN.bgChip },
+      {
+        text: " " + (label === "next wait" ? "wait" : label),
+        color: DOGRUN.fgDim,
+      },
+    ]),
+  ];
+  const cells = (ts: UsageToken[]) =>
+    ts.reduce((n, t) => n + stringCells(t.text), 0);
+  const rowCells = (groups: UsageToken[][], gap: string) =>
+    groups.reduce((n, g) => n + cells(g), 0) +
+    stringCells(gap) * Math.max(0, groups.length - 1);
+  const [groups, gap] = rowCells(full, HINT_GAP) <= width
+    ? [full, HINT_GAP]
+    : [compact, " "];
+  const out: UsageToken[] = [];
+  let used = 0;
+  for (const group of groups) {
+    const lead: UsageToken[] = out.length > 0
+      ? [{ text: gap, color: DOGRUN.muted }]
+      : [];
+    const add = cells([...lead, ...group]);
+    if (used + add > width) break;
+    out.push(...lead, ...group);
+    used += add;
+  }
   return out;
 }
 
@@ -1282,7 +1323,7 @@ export const HintBar: React.FC<HintBarProps> = (
   { width, ...state }: HintBarProps,
 ) => (
   <Box marginTop={1}>
-    {clampUsageTokens(hintTokens(state), width).map((t, i) => (
+    {hintTokens(state, width).map((t, i) => (
       <React.Fragment key={i}>
         <Text color={t.color} backgroundColor={t.backgroundColor}>
           {t.text}

@@ -177,9 +177,12 @@ const TOP_ROWS = 1;
 
 const MIN_BODY_ROWS = 5;
 
-// The list also gives up 2 rows to the key-hint bar and its marginTop.
+// The list also gives up 2 rows to the key-hint bar and its marginTop. No
+// floor: a body taller than what is left pushes the frame past the terminal,
+// and Yoga then shrinks the list's rows into each other, so a short terminal
+// gets a shorter list instead.
 export function bodyHeightFor(totalRows: number): number {
-  return Math.max(MIN_BODY_ROWS, totalRows - TOP_ROWS - 2);
+  return Math.max(0, totalRows - TOP_ROWS - 2);
 }
 
 // Gutter between the list and the preview, spent as the preview's marginLeft.
@@ -271,10 +274,19 @@ export function visibleWindow(
   if (total * CARD_ROWS <= height) {
     return { offset: 0, count: total, above: 0, below: 0, scrolling: false };
   }
-  const count = Math.max(
-    1,
-    Math.floor((height - 2) / CARD_ROWS),
-  );
+  const count = Math.floor((height - 2) / CARD_ROWS);
+  // Too short for a card between the indicators: the selected card alone
+  // when it fits, else nothing, since a row drawn past `height` lands on the
+  // next one.
+  if (count < 1) {
+    return {
+      offset: selected,
+      count: height >= CARD_ROWS ? 1 : 0,
+      above: 0,
+      below: 0,
+      scrolling: false,
+    };
+  }
   let offset = Math.min(Math.max(0, prevOffset), total - count);
   if (selected < offset) offset = selected;
   else if (selected >= offset + count) offset = selected - count + 1;
@@ -1317,6 +1329,7 @@ export function agentowerMode(args: string[]): AgentowerMode {
 
 function App({
   initialRows,
+  initialTmuxError,
   initialSelectedPaneId,
   initialTaskProgress,
   initialUsages,
@@ -1331,6 +1344,8 @@ function App({
   labelWrites,
 }: {
   initialRows: PaneRow[];
+  // fetchPanes' tmuxError for initialRows.
+  initialTmuxError: string | null;
   initialSelectedPaneId: string;
   initialTaskProgress: Map<string, TaskProgress | null>;
   initialUsages: AgentUsage[];
@@ -1387,6 +1402,7 @@ function App({
     };
   }, [stdout]);
   const [rows, setRows] = useState(initialRows);
+  const [tmuxError, setTmuxError] = useState(initialTmuxError);
   const [summaries, setSummaries] = useState(new Map<string, string | null>());
   useEffect(() => {
     let cancelled = false;
@@ -1564,6 +1580,7 @@ function App({
         // at the price of that extra frame every second.
         if (!cancelled) {
           setRows(withPrs(merged, prCacheRef.current));
+          setTmuxError(tmuxError);
           setPrCache(prCacheRef.current);
           if (nextFree) setFree(nextFree);
           setTaskProgressMap(new Map(entries));
@@ -1639,8 +1656,9 @@ function App({
     // The switch waits for the rows and their locations so the list is drawn
     // once, complete. `rows` stays with the tick, which merges pending labels.
     fetchPanes(true)
-      .then(({ free: next }) => {
+      .then(({ free: next, tmuxError: error }) => {
         if (!next) return;
+        setTmuxError(error);
         agentSelection.current = selectedRef.current;
         screenRef.current = "free";
         setScreen("free");
@@ -2003,6 +2021,7 @@ function App({
   });
 
   const empty = emptyMessage({
+    tmuxError,
     screen,
     agents: rows.length,
     shown: derivedRows.length,
@@ -2039,6 +2058,9 @@ function App({
         showUsageCard(usages, previewWidth, previewRows));
   listOffset.current = view.offset;
   const previewHeight = previewRows - (usageVisible ? usageHeight : 0);
+  // The empty message takes the whole body, so no row is drawn beside it: a
+  // stale tmuxError next to rows a later read found would stack both past
+  // bodyHeight, and Yoga would shrink them into each other.
   const listBody = (
     <Box flexDirection="column" height={bodyHeight} marginTop={topRows}>
       {empty && (
@@ -2048,13 +2070,13 @@ function App({
           height={bodyHeight}
         />
       )}
-      {view.scrolling && (
+      {!empty && view.scrolling && (
         <Text color={DOGRUN.muted}>
           {view.above > 0 ? `  ↑ ${view.above} more` : " "}
         </Text>
       )}
       <Box flexDirection="column">
-        {screen === "free"
+        {empty ? null : screen === "free"
           ? free
             .slice(view.offset, view.offset + view.count)
             .map((entry: FreeWindow, i: number) => (
@@ -2096,7 +2118,7 @@ function App({
                 );
             })}
       </Box>
-      {view.scrolling && (
+      {!empty && view.scrolling && (
         <Text color={DOGRUN.muted}>
           {view.below > 0 ? `  ↓ ${view.below} more` : " "}
         </Text>
@@ -2188,7 +2210,7 @@ export async function main(): Promise<void> {
     ? { tty: clientTty }
     : null;
   const [
-    { rows: paneRows },
+    { rows: paneRows, tmuxError },
     usages,
     prefixKey,
     initialPreviewOverride,
@@ -2276,6 +2298,7 @@ export async function main(): Promise<void> {
   const { waitUntilExit } = render(
     <App
       initialRows={rows}
+      initialTmuxError={tmuxError}
       initialSelectedPaneId={initialSelectedPaneId}
       initialTaskProgress={initialTaskProgress}
       initialUsages={usages}
