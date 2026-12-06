@@ -23,6 +23,7 @@ import {
   isNoServerError,
   isSameStart,
   layoutChecksum,
+  layoutWithout,
   parseCliArgs,
   parseEtime,
   parseRestoringFlag,
@@ -56,6 +57,7 @@ interface PaneFields {
   userLabelSession?: string;
   active?: boolean;
   title?: string;
+  exited?: boolean;
 }
 
 // One line of `list-panes -F PANE_SNAPSHOT_FORMAT`, field for field.
@@ -74,7 +76,9 @@ function paneLine(f: PaneFields = {}): string {
   row[21] = f.userLabel ?? "";
   row[22] = f.userLabelSession ?? "";
   const tail = [
-    "4242",
+    f.exited ? "" : "4242",
+    f.exited ? "1" : "0",
+    "/Users/me",
     "@1",
     session,
     windowIndex,
@@ -416,6 +420,113 @@ test("buildSnapshot: a zoomed window drops its floating panes by their geometry"
     "120x40,0,0{60x40,0,0,0,59x40,61,0[59x20,61,0,1,59x19,61,21,2]}",
   );
   assertEquals(window.panes.map((p) => p.index), [0, 1, 2]);
+});
+
+// Each is a layout, the panes killed in it in that order, and the layout tmux
+// next-3.8 printed after.
+const KILLED_PAIRS: [string, string[], string][] = [
+  ["0917,121x41,0,0{60x41,0,0,1,60x41,61,0,2}", ["2"], "af7e,121x41,0,0,1"],
+  ["0920,121x41,0,0{60x41,0,0,3,60x41,61,0,4}", ["3"], "af81,121x41,0,0,4"],
+  [
+    "f7f3,121x41,0,0{60x41,0,0[60x20,0,0,5,60x20,0,21,7],60x41,61,0,6}",
+    ["6"],
+    "d358,121x41,0,0[121x20,0,0,5,121x20,0,21,7]",
+  ],
+  [
+    "4490,121x41,0,0[121x20,0,0,8,121x10,0,21,9,121x9,0,32,10]",
+    ["9"],
+    "69f4,121x41,0,0[121x20,0,0,8,121x20,0,21,10]",
+  ],
+  [
+    "dcb6,121x41,0,0{60x41,0,0[60x20,0,0,11,60x20,0,21,13]," +
+    "60x41,61,0[60x20,61,0,12,60x20,61,21,14]}",
+    ["11", "14"],
+    "3e1e,121x41,0,0{60x41,0,0,13,60x41,61,0,12}",
+  ],
+  [
+    "c695,121x41,0,0{60x41,0,0,15,60x41,61,0[60x20,61,0,16,60x10,61,21,17," +
+    "60x9,61,32,18]}",
+    ["16", "17"],
+    "3e25,121x41,0,0{60x41,0,0,15,60x41,61,0,18}",
+  ],
+  [
+    "3863,121x41,0,0[121x20,0,0,19,121x10,0,21,20,121x9,0,32,21]",
+    ["19", "20"],
+    "d7f0,121x41,0,0,21",
+  ],
+  [
+    "91de,121x41,0,0{60x41,0,0,22,60x41,61,0[60x20,61,0,23," +
+    "60x20,61,21{30x20,61,21,24,29x20,92,21,25}]}",
+    ["23"],
+    "0cc8,121x41,0,0{60x41,0,0,22,60x41,61,0{30x41,61,0,24,29x41,92,0,25}}",
+  ],
+  [
+    "b2fc,121x41,0,0[121x9,0,0,1,121x10,0,10,2,121x20,0,21,3]",
+    ["2"],
+    "445b,121x41,0,0[121x9,0,0,1,121x31,0,10,3]",
+  ],
+  [
+    "9020,121x41,0,0{60x41,0,0,4,30x41,61,0,5,14x41,92,0,6,14x41,107,0,7}",
+    ["5"],
+    "a547,121x41,0,0{60x41,0,0,4,45x41,61,0,6,14x41,107,0,7}",
+  ],
+  [
+    "d7f2,121x41,0,0{60x41,0,0,1,60x41,61,0{30x41,61,0{15x41,61,0,5," +
+    "14x41,77,0,6},29x41,92,0,4}}",
+    ["1"],
+    "9243,121x41,0,0{61x41,0,0{46x41,0,0,5,14x41,47,0,6},59x41,62,0,4}",
+  ],
+];
+
+test("layoutWithout: gives an exited pane's cell away the way tmux kill-pane does", () => {
+  for (const [layout, killed, expected] of KILLED_PAIRS) {
+    assertEquals(layoutWithout(layout, new Set(killed)), expected);
+  }
+  assertEquals(layoutWithout(TWO_PANE_LAYOUT, new Set()), TWO_PANE_LAYOUT);
+  assertEquals(layoutWithout(TWO_PANE_LAYOUT, new Set(["1", "2"])), null);
+});
+
+test("buildSnapshot: a pane whose process exited is left out with its cell", () => {
+  const snapshot = build(
+    [
+      paneLine({ paneId: "%1", paneIndex: 0 }),
+      paneLine({
+        paneId: "%2",
+        paneIndex: 1,
+        exited: true,
+        command: "claude",
+        agent: "claude",
+        sessionId: CLAUDE_ID,
+      }),
+    ],
+    [windowLine({ layout: TWO_PANE_LAYOUT })],
+  );
+  const [window] = snapshot.sessions[0].windows;
+  assertEquals(window.layout, `${layoutChecksum("200x50,0,0,1")},200x50,0,0,1`);
+  assertEquals(window.panes.map((p) => [p.index, p.agent]), [[0, null]]);
+});
+
+test("buildSnapshot: a window whose panes have all exited is not saved", () => {
+  const snapshot = build(
+    [
+      paneLine({ paneId: "%1", windowIndex: 1, exited: true }),
+      paneLine({ paneId: "%2", windowIndex: 2 }),
+    ],
+    [
+      windowLine({ index: 1, layout: "c5dd,200x50,0,0,1" }),
+      windowLine({ index: 2, layout: "c5de,200x50,0,0,2" }),
+    ],
+  );
+  assertEquals(snapshot.sessions[0].windows.map((w) => w.index), [2]);
+  assertEquals(
+    buildSnapshot({
+      paneLines: [paneLine({ exited: true })],
+      windowLines: [windowLine()],
+      startTime: 1792629045,
+      nowSec: 1793631893,
+    }),
+    null,
+  );
 });
 
 test("buildSnapshot: a window of floating panes only is not saved", () => {

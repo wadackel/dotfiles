@@ -99,6 +99,8 @@ test("startup snapshot preserves the existing row format and adds title and pid"
     [
       ...fields,
       "100",
+      "0",
+      "/start",
       "@3",
       "wt:a",
       "2",
@@ -125,11 +127,44 @@ test("parsePaneSnapshot: session name is stripped and a blank activity is null",
   const fields = Array(25).fill("");
   fields[0] = "%10";
   const snapshot = parsePaneSnapshot(
-    [...fields, "100", "@3", "s\x1bname", "0", "0", "", "t"].join("\x1f"),
+    [...fields, "100", "0", "/s", "@3", "s\x1bname", "0", "0", "", "t"].join(
+      "\x1f",
+    ),
   );
   assertEquals(snapshot?.active, false);
   assertEquals(snapshot?.windowActivitySec, null);
   assertEquals(snapshot?.sessionName, "s name");
+});
+
+test("parsePaneSnapshot: a dead pane parses without a pid, a live one needs it", () => {
+  const fields = Array(25).fill("");
+  fields[0] = "%10";
+  const line = (pid: string, dead: string) =>
+    [...fields, pid, dead, "/start\x1bdir", "@3", "s", "0", "1", "", "t"]
+      .join("\x1f");
+  assertEquals(parsePaneSnapshot(line("", "1"))?.panePid, null);
+  assertEquals(parsePaneSnapshot(line("", "0")), null);
+  assertEquals(parsePaneSnapshot(line("0", "0")), null);
+  assertEquals(parsePaneSnapshot(line("100", "0"))?.panePid, 100);
+});
+
+test("parsePaneSnapshot: a dead pane without a current path takes its start path", () => {
+  const fields = Array(25).fill("");
+  fields[0] = "%10";
+  const line = (current: string, pid: string, dead: string) => {
+    fields[3] = current;
+    return [...fields, pid, dead, "/start\x1bdir", "@3", "s", "0", "1", "", "t"]
+      .join("\x1f");
+  };
+  assertEquals(
+    parsePaneSnapshot(line("", "", "1"))?.row.currentPath,
+    "/start dir",
+  );
+  assertEquals(
+    parsePaneSnapshot(line("/cur", "", "1"))?.row.currentPath,
+    "/cur",
+  );
+  assertEquals(parsePaneSnapshot(line("", "100", "0"))?.row.currentPath, "");
 });
 
 function freeSnapshot(
@@ -140,6 +175,7 @@ function freeSnapshot(
     active?: boolean;
     activity?: number | null;
     row?: Partial<PaneRow>;
+    exited?: boolean;
   },
 ): PaneSnapshot {
   const session = opts.session ?? "s";
@@ -150,7 +186,7 @@ function freeSnapshot(
   fields[3] = `/work/${opts.window}`;
   return {
     row: { ...parseRow(fields.join("\x1f"))!, ...opts.row },
-    panePid: 100,
+    panePid: opts.exited ? null : 100,
     windowId: `@${session}-${opts.window}`,
     sessionName: session,
     windowIndex: opts.window,
@@ -272,6 +308,33 @@ test("selectFreeWindows: the other panes' commands follow in pane order, without
   );
 });
 
+test("selectFreeWindows: an exited agent pane kept by remain-on-exit leaves its window free", () => {
+  const snapshots = [
+    freeSnapshot({ paneId: "%1", window: "1", exited: true, row: LIVE_CLAUDE }),
+    freeSnapshot({ paneId: "%2", window: "2", active: true }),
+    freeSnapshot({
+      paneId: "%3",
+      window: "2",
+      active: false,
+      exited: true,
+      row: { currentCommand: "true" },
+    }),
+  ];
+  const agents = selectPaneRows(snapshots, parseProcesses(""));
+  assertEquals(agents, []);
+  assertEquals(
+    selectFreeWindows(snapshots, agents, null).map((
+      w,
+    ) => [label(w), w.row.paneId, w.row.agent, w.otherCommands]),
+    [["s:1", "%1", "", []], ["s:2", "%2", "", ["true"]]],
+  );
+});
+
+test("isStartupCodex: a dead pane with a Codex command and title is not one", () => {
+  assertEquals(isStartupCodex(startupSnapshot()), true);
+  assertEquals(isStartupCodex({ ...startupSnapshot(), panePid: null }), false);
+});
+
 test("selectFreeWindows: longest untouched first, then by session and window number", () => {
   const snapshots = [
     freeSnapshot({ paneId: "%1", window: "1", activity: 300 }),
@@ -384,8 +447,8 @@ test("TMUX_FORMAT contains 25 US-separated field tokens", () => {
 // the pane would leave the list; tmux has to blank them before printing.
 test("every free-text field has tmux blank its control bytes", () => {
   const fields = PANE_SNAPSHOT_FORMAT.split("\x1f");
-  assertEquals(fields.length, 32);
-  const generated = new Set([0, 1, 25, 26, 27, 28, 29, 30]);
+  assertEquals(fields.length, 34);
+  const generated = new Set([0, 1, 25, 26, 28, 29, 30, 31, 32]);
   const blanked = /^#\{s\/\[\x01- \]\/ \/:[@a-z_]+\}$/;
   for (const [i, field] of fields.entries()) {
     assertEquals(blanked.test(field), !generated.has(i), field);

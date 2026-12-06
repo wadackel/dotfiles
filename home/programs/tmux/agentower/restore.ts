@@ -291,6 +291,86 @@ function layoutText(cell: LayoutCell): string {
   }${close}`;
 }
 
+// The cell widened (across) or heightened by delta, the way tmux's
+// layout_resize_adjust does it: a split along the same axis hands the cells out
+// one at a time from its first child, each as a growth of its own, so a nested
+// split along that axis passes every one to its own first child.
+function grownCell(
+  cell: LayoutCell,
+  across: boolean,
+  delta: number,
+): LayoutCell {
+  const w = across ? cell.w + delta : cell.w;
+  const h = across ? cell.h : cell.h + delta;
+  if (cell.id !== null) return { ...cell, w, h };
+  if ((cell.split === "{") !== across) {
+    return {
+      ...cell,
+      w,
+      h,
+      children: cell.children.map((child) => grownCell(child, across, delta)),
+    };
+  }
+  const children = [...cell.children];
+  for (let k = 0; k < delta; k++) {
+    const i = k % children.length;
+    children[i] = grownCell(children[i], across, 1);
+  }
+  return { ...cell, w, h, children };
+}
+
+// Unlike withoutLeaves, a dropped cell's space goes to the cell after it, or
+// before it for the last, as tmux next-3.8 gives it when the pane is killed:
+// select-layout refuses splits that do not add up to their container.
+function closedLeaves(
+  cell: LayoutCell,
+  drop: Set<string>,
+): LayoutCell | null {
+  if (cell.id !== null) return drop.has(cell.id) ? null : cell;
+  const across = cell.split === "{";
+  const kept: LayoutCell[] = [];
+  let owed = 0;
+  for (const child of cell.children) {
+    const closed = closedLeaves(child, drop);
+    if (closed === null) {
+      owed += (across ? child.w : child.h) + 1;
+    } else {
+      kept.push(owed > 0 ? grownCell(closed, across, owed) : closed);
+      owed = 0;
+    }
+  }
+  if (kept.length === 0) return null;
+  if (owed > 0) kept.push(grownCell(kept.pop()!, across, owed));
+  if (kept.length === 1) return kept[0];
+  return { ...cell, children: kept };
+}
+
+function placedCell(cell: LayoutCell, x: number, y: number): LayoutCell {
+  if (cell.id !== null) return { ...cell, x, y };
+  const across = cell.split === "{";
+  let at = across ? x : y;
+  const children = cell.children.map((child) => {
+    const placed = across ? placedCell(child, at, y) : placedCell(child, x, at);
+    at += (across ? child.w : child.h) + 1;
+    return placed;
+  });
+  return { ...cell, x, y, children };
+}
+
+// The tiled layout without the panes whose process has exited, which are not
+// restored. null when no pane is left.
+export function layoutWithout(
+  layout: string,
+  exited: Set<string>,
+): string | null {
+  if (exited.size === 0) return layout;
+  const root = parseLayoutCell(layout, { i: layout.indexOf(",") + 1 });
+  const kept = closedLeaves(root, exited);
+  if (kept === null) return null;
+  const body = layoutText(placedCell(kept, root.x, root.y));
+  return `${layoutChecksum(body)},${body}`;
+}
+
 // tmux's layout_checksum: select-layout refuses a body whose sum disagrees.
 export function layoutChecksum(body: string): string {
   let sum = 0;
@@ -338,7 +418,8 @@ function typedName(name: string): string {
 // Thrown on any disagreement between the two tmux reads, which is what a window
 // opened between them looks like: the previous file stays and the next minute
 // succeeds. A snapshot short of a pane would not restore its layout at all.
-// null when only floating panes are open, which leaves nothing to restore.
+// A pane whose process exited under `remain-on-exit` is left out, and a window
+// of nothing else with it. null when that leaves nothing to restore.
 export function buildSnapshot(input: {
   paneLines: string[];
   windowLines: string[];
@@ -347,7 +428,7 @@ export function buildSnapshot(input: {
 }): Snapshot | null {
   const panesByWindow = new Map<
     string,
-    { paneId: string; pane: SnapshotPane }[]
+    { paneId: string; exited: boolean; pane: SnapshotPane }[]
   >();
   for (const line of nonEmpty(input.paneLines)) {
     const parsed = parsePaneSnapshot(line);
@@ -361,7 +442,11 @@ export function buildSnapshot(input: {
     const key = windowKey(parsed.sessionName, parsed.windowIndex);
     panesByWindow.set(key, [
       ...(panesByWindow.get(key) ?? []),
-      { paneId: parsed.row.paneId, pane: snapshotPane(parsed) },
+      {
+        paneId: parsed.row.paneId,
+        exited: parsed.panePid === null,
+        pane: snapshotPane(parsed),
+      },
     ]);
   }
 
@@ -376,10 +461,18 @@ export function buildSnapshot(input: {
     panesByWindow.delete(key);
     const tiled = tiledLayout(window.layout, window.zoomed);
     if (tiled === null) continue;
-    const panes = placed
-      .filter(({ paneId }) => !tiled.floating.has(paneId.slice(1)))
-      .map(({ pane }) => pane);
-    if (layoutLeaves(tiled.layout) !== panes.length) {
+    const tiledPanes = placed.filter(({ paneId }) =>
+      !tiled.floating.has(paneId.slice(1))
+    );
+    const layout = layoutWithout(
+      tiled.layout,
+      new Set(
+        tiledPanes.filter((p) => p.exited).map((p) => p.paneId.slice(1)),
+      ),
+    );
+    if (layout === null) continue;
+    const panes = tiledPanes.filter((p) => !p.exited).map(({ pane }) => pane);
+    if (layoutLeaves(layout) !== panes.length) {
       throw new Error(
         `layout disagrees with panes: ${session}:${window.index}`,
       );
@@ -389,7 +482,7 @@ export function buildSnapshot(input: {
     entry.windows.push({
       ...window,
       name: typedName(window.name),
-      layout: tiled.layout,
+      layout,
       panes: panes.toSorted((a, b) => a.index - b.index),
     });
     sessions.set(session, entry);
@@ -696,7 +789,7 @@ async function runSnapshot(): Promise<number> {
   }
   const snapshot = await captureSnapshot(startTime);
   if (snapshot === null) {
-    console.error("skipped: every pane is floating");
+    console.error("skipped: every pane is floating or has exited");
     return 0;
   }
   // A restore can replace the server between the reads; its panes would then be

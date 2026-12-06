@@ -94,7 +94,7 @@ This skill only exercises:
 
 - agentower.tsx's live rendering + key handling inside a spawned tmux pane
 - restore.ts's `--snapshot` and `--restore` against a second isolated server
-- select-window / select-pane side-effects (switch-client is out of scope)
+- select-window / select-pane side-effects, and switch-client against real attached clients (S64, S67, S128, the `--next` / `--prev` steps of S125)
 - Escape-driven clean exit
 
 It does NOT cover:

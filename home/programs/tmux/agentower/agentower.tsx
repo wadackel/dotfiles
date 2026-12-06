@@ -646,10 +646,12 @@ async function readHeadBranch(gitDir: string): Promise<string> {
   }
 }
 
-// A directory's toplevel, git dir and common dir cannot change while the popup
-// is open, so each is resolved once. The branch is not among them: a checkout
-// inside the pane moves it, so HEAD is read every tick — which is a file read,
-// not a process, precisely because it sits on the tick.
+// A directory's toplevel, git dir and common dir are resolved once and kept,
+// because the lookup is a process and fetchPanes runs on every tick. A
+// dashboard or sidebar lives long enough to see a `git init`, a clone or a
+// removed `.git`, so entering the free screen forgets them (forgetGitLookups).
+// The branch is not among them: a checkout inside the pane moves it, so HEAD is
+// read every tick — a file read, not a process.
 const gitLocationCache = new Map<string, GitLocation>();
 
 // Falls back to the directory's basename when git has nothing to say (not a
@@ -812,12 +814,19 @@ async function fetchPanes(
 }
 
 // The remote a checkout pushes to is read from files rather than through git,
-// once per repository for the life of the process, because it sits on the
-// tick and git would read the repository's own config to answer.
+// once per repository until forgetGitLookups, because it sits on the tick and
+// git would read the repository's own config to answer.
 const githubRemoteCache = new Map<
   string,
   { slug: string; defaultBranch: string }
 >();
+
+// `f` into the free screen is the documented re-read: it starts the git
+// lookups over, so a long-running dashboard or sidebar catches up there.
+function forgetGitLookups(): void {
+  gitLocationCache.clear();
+  githubRemoteCache.clear();
+}
 
 async function githubRemote(
   commonDir: string,
@@ -1626,6 +1635,7 @@ function App({
     }
     if (freeLoading.current) return;
     freeLoading.current = true;
+    forgetGitLookups();
     // The switch waits for the rows and their locations so the list is drawn
     // once, complete. `rows` stays with the tick, which merges pending labels.
     fetchPanes(true)

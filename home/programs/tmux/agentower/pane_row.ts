@@ -292,7 +292,10 @@ export function expireBackground(row: PaneRow, nowSec: number): PaneRow {
 
 export interface PaneSnapshot {
   row: PaneRow;
-  panePid: number;
+  // null when the pane's process has exited and `remain-on-exit` keeps the
+  // pane (`#{pane_dead}`): it still holds its window, but is no agent's and
+  // nothing to restore.
+  panePid: number | null;
   windowId: string;
   sessionName: string;
   windowIndex: string;
@@ -302,17 +305,24 @@ export interface PaneSnapshot {
   title: string;
 }
 
-export const PANE_SNAPSHOT_FORMAT = `${TMUX_FORMAT}\x1f#{pane_pid}` +
+export const PANE_SNAPSHOT_FORMAT =
+  `${TMUX_FORMAT}\x1f#{pane_pid}\x1f#{pane_dead}` +
+  `\x1f${oneLine("pane_start_path")}` +
   "\x1f#{window_id}\x1f#{session_name}\x1f#{window_index}" +
   `\x1f#{pane_active}\x1f#{window_activity}\x1f${oneLine("pane_title")}`;
 const ROW_FIELD_COUNT = TMUX_FORMAT.split("\x1f").length;
 
+// A dead pane prints an empty pane_pid; a live one must name its process. tmux
+// reads pane_current_path from the pane's process, so a dead pane has none, and
+// the directory it was started in stands for it.
 export function parsePaneSnapshot(line: string): PaneSnapshot | null {
   const fields = line.split("\x1f");
-  if (fields.length !== ROW_FIELD_COUNT + 7) return null;
-  const row = parseRow(fields.slice(0, ROW_FIELD_COUNT).join("\x1f"));
+  if (fields.length !== ROW_FIELD_COUNT + 9) return null;
+  const parsed = parseRow(fields.slice(0, ROW_FIELD_COUNT).join("\x1f"));
   const [
     panePid,
+    paneDead,
+    startPath,
     windowId,
     sessionName,
     windowIndex,
@@ -320,11 +330,16 @@ export function parsePaneSnapshot(line: string): PaneSnapshot | null {
     windowActivity,
     title,
   ] = fields.slice(ROW_FIELD_COUNT);
+  if (!parsed) return null;
+  const dead = paneDead === "1";
   const pid = parseIntOrNull(panePid);
-  if (!row || pid === null || pid <= 0) return null;
+  if (!dead && (pid === null || pid <= 0)) return null;
+  const row = dead && !parsed.currentPath
+    ? { ...parsed, currentPath: stripControlBytes(startPath) }
+    : parsed;
   return {
     row,
-    panePid: pid,
+    panePid: dead ? null : pid,
     windowId,
     sessionName: stripControlBytes(sessionName),
     windowIndex: stripControlBytes(windowIndex),
@@ -334,7 +349,9 @@ export function parsePaneSnapshot(line: string): PaneSnapshot | null {
   };
 }
 
-export function isStartupCodex({ row, title }: PaneSnapshot): boolean {
+// A dead pane keeps its command and title, and would cost each caller a `ps`.
+export function isStartupCodex({ row, title, panePid }: PaneSnapshot): boolean {
+  if (panePid === null) return false;
   if (!isLivePaneCommand("codex", row.currentCommand)) return false;
   const identity = parseTitleIdentity(title);
   return identity !== null &&
@@ -383,6 +400,8 @@ export function selectPaneRows(
 ): PaneRow[] {
   return snapshots.flatMap((snapshot) => {
     const { row, panePid } = snapshot;
+    // A dead pane keeps the command it ran, so it would pass as a live agent.
+    if (panePid === null) return [];
     if (isStartupCodex(snapshot)) {
       return topLevelCodexPid(panePid, procs) === null ? [] : [startupRow(row)];
     }
