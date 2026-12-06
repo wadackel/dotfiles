@@ -2450,6 +2450,105 @@ test("S54: a wheel burst moves per event and clamps at the end", async () => {
   }
 });
 
+test("S53b: j then Enter in one write jumps to the row j moved to; qq quits", async () => {
+  await setupServer();
+  const root = await mkdtemp("/tmp/agentower-burst-");
+  try {
+    await mkdir(`${root}/free-S53b`);
+    await createFreeSession("free-S53b", `${root}/free-S53b`);
+    await createClaudePane({ status: "running", prompt: "row-a" });
+    const paneB = await createClaudePane({
+      status: "running",
+      prompt: "row-b",
+    });
+    await createClaudePane({ status: "running", prompt: "row-c" });
+    let agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("row-a"));
+
+    await sendBurst(agentower, "j\r");
+    await waitForExit();
+    assertEquals(
+      (await tmux(["display-message", "-t", paneB, "-p", "#{pane_active}"]))
+        .trim(),
+      "1",
+    );
+    assertEquals(
+      (await tmux(["display-message", "-t", paneB, "-p", "#{window_active}"]))
+        .trim(),
+      "1",
+    );
+
+    agentower = await spawnAgentower();
+    await waitFor(agentower, (o) => o.includes("row-c"));
+    await sendBurst(agentower, "qq");
+    await waitForExit();
+
+    // The free screen comes after a fetch, so the Enter after `f` is dropped
+    // rather than jumping to the agent the screen is leaving.
+    agentower = await spawnAgentower();
+    await waitFor(agentower, (o) => o.includes("row-c"));
+    await sendBurst(agentower, "f\r");
+    await waitFor(agentower, (o) => o.includes("free-S53b"));
+    await new Promise((r) => setTimeout(r, 300));
+    assertStringIncludes(await captureOutput(agentower), "free-S53b");
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+    await rm(root, { recursive: true }).catch(() => {});
+  }
+});
+
+async function waitForLabel(pane: string, label: string): Promise<void> {
+  const deadline = Date.now() + 4000;
+  let value = "";
+  while (Date.now() < deadline) {
+    value = (
+      await tmux(["display-message", "-p", "-t", pane, "#{@pane_user_label}"])
+    ).trim();
+    if (value === label) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`${pane} label: expected "${label}", got "${value}"`);
+}
+
+test("S53c: label keys in one write step one by one, on the row j moved to", async () => {
+  await setupServer();
+  try {
+    const paneA = await createClaudePane({
+      status: "running",
+      prompt: "label-a",
+    });
+    const paneB = await createClaudePane({
+      status: "running",
+      prompt: "label-b",
+    });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("label-a"));
+
+    // Right Right: the second press steps from the label the first one left.
+    await sendBurst(agentower, "\x1b[C\x1b[C");
+    await waitFor(agentower, selectedIncludes("parked"), 4000);
+    await waitForLabel(paneA, "parked");
+
+    await sendBurst(agentower, "j\x1b[C");
+    await waitFor(
+      agentower,
+      (o) => selectedIncludes("label-b")(o) && selectedIncludes("review")(o),
+      4000,
+    );
+    await waitForLabel(paneB, "review");
+    await waitForLabel(paneA, "parked");
+
+    // q in the same write: both chained writes still reach tmux before exit.
+    await sendBurst(agentower, "\x1b[C\x1b[Cq");
+    await waitForExit();
+    await waitForLabel(paneB, "feedback");
+  } finally {
+    await teardown();
+  }
+});
+
 // The progress segment used to arrive with the first tick, a full second after
 // the popup opened, shifting the row under the cursor. main() now reads it
 // before render, so it is on the frame spawnAgentower waits for. A corrupt
@@ -5553,7 +5652,10 @@ test("S125: user keys step the pressing client through agent panes", async () =>
 test("S126: sidebar follows a user-key step without waiting for its tick", async () => {
   await setupServer(SIDEBAR);
   try {
-    const paneA = await createClaudePane({ status: "running", prompt: "row-a-S126" });
+    const paneA = await createClaudePane({
+      status: "running",
+      prompt: "row-a-S126",
+    });
     await createClaudePane({ status: "running", prompt: "row-b-S126" });
     await createClaudePane({ status: "running", prompt: "row-c-S126" });
     await createAwaySession();

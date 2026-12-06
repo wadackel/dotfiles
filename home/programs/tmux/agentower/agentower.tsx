@@ -524,19 +524,19 @@ export function matchesWaitFilter(
     (row.userLabel === "" || kept.has(row.paneId));
 }
 
-// One stdin read can carry several keypresses: Ink splits escape sequences into
-// separate events but hands a run of printable characters over whole. Only the
-// navigation keys are split, because every printable character would also split
-// terminal replies parseMouse does not claim (`\x1b[0n` arrives as `[0n`, whose
-// `n` jumps the selection) and short pastes, whose `m` writes a pane option.
+// One stdin read can carry several keypresses, as keys typed while the popup
+// starts do: Ink splits off escape sequences but hands a run of printable
+// characters over whole. Only a run made entirely of keys splits, so a terminal
+// reply parseMouse does not claim stays whole (`[0n`, whose `n` would jump).
+// `m`/`M` stay out: a short paste would write an agent's label, where `p` only
+// flips the popup's own preview choice. `\n` is Enter typed before raw mode.
 export function isKeyBurst(input: string): boolean {
-  return /^[jkn]{2,8}$/.test(input);
+  return /^[jknqfpaw\r\n]{2,8}$/.test(input);
 }
 
 // Where the selection moves to, given where it is now. Ink runs every event
-// from one stdin read in a single synchronous loop, so handlers in a burst all
-// close over the same render; App applies these inside a functional state
-// update so each one resolves against the previous result instead.
+// from one stdin read in a single synchronous loop, before React re-renders,
+// so App resolves each one against what the previous one left.
 export type SelectionResolver = (cur: number, rows: PaneRow[]) => number;
 
 export function wrapStep(step: number): SelectionResolver {
@@ -1270,6 +1270,7 @@ function App({
   clientFollow,
   initialClientPane,
   initialPrCache,
+  labelWrites,
 }: {
   initialRows: PaneRow[];
   initialSelectedPaneId: string;
@@ -1284,6 +1285,8 @@ function App({
   clientFollow: ClientFollow | null;
   initialClientPane: string | null;
   initialPrCache: PrCache | null;
+  // main() awaits it before the process exits, as it does `previewWrites`.
+  labelWrites: { current: Promise<void> };
 }) {
   const { exit } = useApp();
   const { stdout, write } = useStdout();
@@ -1624,17 +1627,26 @@ function App({
     setSelectedPaneId(clientPane);
   }, [clientPane, clientPaneListed]);
 
-  // The resolver runs inside the state updater rather than against `index`
-  // above: `index` is this render's value, and Ink dispatches every event from
-  // one stdin read before React re-renders, so a burst would otherwise resolve
-  // every step from the same starting row.
+  // The selection and the preview as the handlers of one stdin read left them.
+  // Ink dispatches every event of a read before React re-renders, so `index`
+  // and `previewOverride` are still this render's values for all of them: a
+  // `j` then Enter would jump to the row `j` left, and `pp` would open twice.
+  // Each render starts it over from state; each handler reads and writes it.
+  const live = useRef({ index, previewOverride });
+  live.current = { index, previewOverride };
+  const selectIndex = (i: number) => {
+    const row = derivedRows[i];
+    if (!row) return;
+    live.current.index = i;
+    setSelectedPaneId(row.paneId);
+  };
   const updateSelection = (next: SelectionResolver) => {
-    setSelectedPaneId((prev: string) => {
-      if (derivedRows.length === 0) return prev;
-      const found = derivedRows.findIndex((r: PaneRow) => r.paneId === prev);
-      const cur = found >= 0 ? found : index;
-      return derivedRows[next(cur, derivedRows)]?.paneId ?? prev;
-    });
+    if (derivedRows.length === 0) return;
+    selectIndex(next(live.current.index, derivedRows));
+  };
+  const overridePreview = (shown: boolean) => {
+    live.current.previewOverride = shown;
+    setPreviewOverride(shown);
   };
 
   // Re-assigned every render so the interval below, which never re-subscribes,
@@ -1644,7 +1656,7 @@ function App({
     const next = nextCycleIndex(derivedRows, index);
     if (next === index) return;
     autoMove.current = { at: Date.now(), from: derivedRows[index].paneId };
-    setSelectedPaneId(derivedRows[next].paneId);
+    selectIndex(next);
   };
   useEffect(() => {
     if (!autoCycle) return;
@@ -1688,17 +1700,24 @@ function App({
         r.paneId === paneId ? { ...r, userLabel: label } : r
       )
     );
-    Promise.all([
-      tmuxRun(["set-option", "-p", "-t", paneId, "@pane_user_label", label]),
-      tmuxRun([
-        "set-option",
-        "-p",
-        "-t",
-        paneId,
-        "@pane_user_label_session",
-        sessionId,
-      ]),
-    ]).catch((e) => {
+    // Chained: two presses in one stdin read start their writes together, and
+    // the first to land last would leave its label in tmux while the guard
+    // keeps showing the second.
+    const written = labelWrites.current.then(() =>
+      Promise.all([
+        tmuxRun(["set-option", "-p", "-t", paneId, "@pane_user_label", label]),
+        tmuxRun([
+          "set-option",
+          "-p",
+          "-t",
+          paneId,
+          "@pane_user_label_session",
+          sessionId,
+        ]),
+      ])
+    );
+    labelWrites.current = written.then(() => {}, () => {});
+    written.catch((e) => {
       console.error("agentower: writeUserLabel tmux write failed:", e);
       // Only drop our own guard — a later press may have superseded `label`,
       // in which case the newer pending write should remain in effect.
@@ -1711,7 +1730,7 @@ function App({
   // The render, the mouse handler and `p` all read the frame from here, so a
   // click and a toggle act on the layout that is on screen.
   const sidebar = mode === "sidebar";
-  const geometryNow = () =>
+  const geometryNow = (override = previewOverride) =>
     listGeometry({
       columns: size.columns,
       rows: size.rows,
@@ -1721,7 +1740,7 @@ function App({
       usageRows: sidebar
         ? usageStackedCardRows(usages)
         : usageRowsFor(usages, size.columns),
-      previewOverride,
+      previewOverride: override,
       sidebar,
     });
 
@@ -1740,44 +1759,57 @@ function App({
     if (hit === null) return;
     const target = derivedRows[hit];
     if (mouse.button === MOUSE_LEFT) {
-      if (hit === index) {
+      if (hit === live.current.index) {
         onSelect(target);
         if (mode === "popup") exit();
       } else {
         stopAutoCycle();
-        setSelectedPaneId(target.paneId);
+        selectIndex(hit);
       }
     } else if (mouse.button === MOUSE_RIGHT) {
-      setSelectedPaneId(target.paneId);
-      writeUserLabel(
-        target.paneId,
-        nextUserLabel(target.userLabel),
-        target.sessionId,
-      );
+      selectIndex(hit);
+      stepUserLabel(target, 1);
     }
   };
 
+  // From the label the last press left rather than the row's: a second press in
+  // the same stdin read would otherwise step from the same label again.
+  const stepUserLabel = (target: PaneRow, step: 1 | -1) => {
+    const from = pendingLabelWrites.current.get(target.paneId) ??
+      target.userLabel;
+    writeUserLabel(target.paneId, nextUserLabel(from, step), target.sessionId);
+  };
+
   // Pick rather than a structural literal, so an Ink rename fails the build
-  // here instead of silently never matching.
+  // here instead of silently never matching. Returns true when the rest of a
+  // burst must not be acted on: Agentower is closing or changing screens.
   const dispatch = (
     input: string,
     key: Pick<
       Key,
       "escape" | "return" | "upArrow" | "downArrow" | "leftArrow" | "rightArrow"
     >,
-  ) => {
+  ): boolean => {
     // Escape closes only the popup: a stray press must not take down a
     // dashboard that is meant to stay on screen.
     if (input === "q" || (key.escape && mode === "popup")) {
       onSelect(null);
       exit();
-      return;
+      return true;
     }
-    if (key.escape) return;
-    if (key.return) {
-      onSelect(enterTarget(derivedRows, index, autoMove.current, Date.now()));
-      if (mode === "popup") exit();
-      return;
+    if (key.escape) return false;
+    if (key.return || input === "\r" || input === "\n") {
+      onSelect(
+        enterTarget(
+          derivedRows,
+          live.current.index,
+          autoMove.current,
+          Date.now(),
+        ),
+      );
+      if (mode !== "popup") return false;
+      exit();
+      return true;
     }
     if (key.upArrow || input === "k") {
       stopAutoCycle();
@@ -1790,60 +1822,61 @@ function App({
     if (input === "f") {
       stopAutoCycle();
       toggleScreen();
-      return;
+      // The free screen arrives only after fetchPanes, so the keys after `f`
+      // in this read would act on the agents it is leaving.
+      return true;
     }
     if (input === "p") {
       if (derivedRows.length > 0) {
-        const shown = !geometryNow().previewShown;
+        const shown = !geometryNow(live.current.previewOverride).previewShown;
         if (!shown) stopAutoCycle();
-        setPreviewOverride(shown);
+        overridePreview(shown);
         onPreviewChange?.(shown);
       }
-      return;
+      return false;
     }
     // The keys below act on an agent's state, which a free window lacks.
-    if (screenRef.current === "free") return;
+    if (screenRef.current === "free") return false;
     if (input === "n") {
       stopAutoCycle();
       updateSelection((cur, rows) => nextWaitingIndex(rows, cur));
-      return;
+      return false;
     }
     if (input === "a") {
-      if (autoCycle) {
+      // The ref, not `autoCycle`, which stays this render's value for the
+      // rest of the read.
+      if (autoOn.current) {
         stopAutoCycle();
-        return;
+        return false;
       }
       // Not through onPreviewChange: the preview choice the popup keeps is
       // the one made with `p`, and `a` is forgotten with the popup.
-      if (!geometryNow().previewShown) setPreviewOverride(true);
+      if (!geometryNow(live.current.previewOverride).previewShown) {
+        overridePreview(true);
+      }
       autoOn.current = true;
       setAutoRemaining(AUTO_CYCLE_SECONDS);
-      return;
+      return false;
     }
     if (input === "w") {
       labeledInFilter.current.clear();
       setFilterEnabled((v: boolean) => !v);
-      return;
+      return false;
     }
     if (input === "m" || key.rightArrow || key.leftArrow) {
       // Cycle the user-defined label on the currently selected pane.
       // writeUserLabel applies an optimistic local update + tmux write.
-      const target = derivedRows[index];
-      if (target) {
-        writeUserLabel(
-          target.paneId,
-          nextUserLabel(target.userLabel, key.leftArrow ? -1 : 1),
-          target.sessionId,
-        );
-      }
-      return;
+      const target = derivedRows[live.current.index];
+      if (target) stepUserLabel(target, key.leftArrow ? -1 : 1);
+      return false;
     }
     if (input === "M") {
       // Reset user label to none (counterpart to m's cycle).
-      const target = derivedRows[index];
+      const target = derivedRows[live.current.index];
       if (target) writeUserLabel(target.paneId, "", target.sessionId);
-      return;
+      return false;
     }
+    return false;
   };
 
   useInput((chunk, key) => {
@@ -1880,7 +1913,9 @@ function App({
     // mouse check above has claimed the SGR reports, which reach useInput as
     // printable text (`[<0;12;3M`) once Ink strips their ESC.
     if (isKeyBurst(input)) {
-      for (const ch of input) dispatch(ch, NO_MODIFIERS);
+      for (const ch of input) {
+        if (dispatch(ch, NO_MODIFIERS)) return;
+      }
       return;
     }
     dispatch(input, key);
@@ -2134,6 +2169,7 @@ export async function main(): Promise<void> {
   // Chained so the last `p` is the value left behind, and awaited at exit
   // like `jumps`, so an Escape right after `p` does not cut the write.
   let previewWrites = Promise.resolve();
+  const labelWrites = { current: Promise.resolve() };
   const onPreviewChange = mode === "popup"
     ? (shown: boolean) => {
       previewWrites = previewWrites.then(async () => {
@@ -2160,6 +2196,7 @@ export async function main(): Promise<void> {
       clientFollow={clientFollow}
       initialClientPane={clientPane}
       initialPrCache={prCache}
+      labelWrites={labelWrites}
     />,
     {
       // Opt-in per-line diffing. Ink's default renderer rewrites every line of
@@ -2179,6 +2216,7 @@ export async function main(): Promise<void> {
   // cut a jump started just before `q` between its tmux calls.
   await jumps;
   await previewWrites;
+  await labelWrites.current;
 
   const picked = result.value;
   if (!picked) return;
