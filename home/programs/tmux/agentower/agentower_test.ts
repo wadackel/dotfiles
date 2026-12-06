@@ -2159,6 +2159,17 @@ test("isKeyBurst: a run of navigation keys splits", () => {
   assertEquals(isKeyBurst("jjjjjjjj"), true);
 });
 
+test("isKeyBurst: Enter, quit and the toggles split along with them", () => {
+  assertEquals(isKeyBurst("j\r"), true);
+  assertEquals(isKeyBurst("\rj"), true);
+  assertEquals(isKeyBurst("jj\r"), true);
+  assertEquals(isKeyBurst("qq"), true);
+  assertEquals(isKeyBurst("pp"), true);
+  assertEquals(isKeyBurst("fwa"), true);
+  // Typed before raw mode: the tty turned the Enter into LF.
+  assertEquals(isKeyBurst("j\n"), true);
+});
+
 test("isKeyBurst: a terminal reply Ink stripped the ESC from does not", () => {
   // `\x1b[0n` (DSR) reaches useInput as `[0n`; splitting it would fire `n`.
   assertEquals(isKeyBurst("[0n"), false);
@@ -2169,7 +2180,9 @@ test("isKeyBurst: pastes and single keys do not", () => {
   assertEquals(isKeyBurst("jjjjjjjjj"), false);
   assertEquals(isKeyBurst("j"), false);
   assertEquals(isKeyBurst("mm"), false);
-  assertEquals(isKeyBurst("qq"), false);
+  assertEquals(isKeyBurst("jm"), false);
+  assertEquals(isKeyBurst("jM"), false);
+  assertEquals(isKeyBurst("jx"), false);
   assertEquals(isKeyBurst(""), false);
 });
 
