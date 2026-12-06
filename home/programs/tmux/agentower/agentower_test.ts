@@ -59,6 +59,7 @@ import {
   expireBackground,
   type FreeWindow,
   isStartupCodex,
+  PANE_SNAPSHOT_FORMAT,
   type PaneSnapshot,
   parsePaneSnapshot,
   selectFreeWindows,
@@ -376,6 +377,19 @@ test("TMUX_FORMAT contains 25 US-separated field tokens", () => {
   assertEquals(fields.length, 25);
 });
 
+// A line break or US in a free-text value would split or shift the line, and
+// the pane would leave the list; tmux has to blank them before printing.
+test("every free-text field has tmux blank its control bytes", () => {
+  const fields = PANE_SNAPSHOT_FORMAT.split("\x1f");
+  assertEquals(fields.length, 32);
+  const generated = new Set([0, 1, 25, 26, 27, 28, 29, 30]);
+  const blanked = /^#\{s\/\[\x01- \]\/ \/:[@a-z_]+\}$/;
+  for (const [i, field] of fields.entries()) {
+    assertEquals(blanked.test(field), !generated.has(i), field);
+  }
+  assertEquals(PANE_SNAPSHOT_FORMAT.includes("\n"), false);
+});
+
 test("parseRow: full row with all fields present", () => {
   const line = [
     "%42",
@@ -580,7 +594,7 @@ test("parseRow: control bytes (ESC/BEL/NUL) in string fields are stripped to spa
     "/repo/\x1b[2Jproject", // 7 cwd — ESC + screen-clear
     "feat\x07branch", // 8 worktreeBranch — BEL
     "Type:id\x00x", // 9 subagents — NUL
-    "hi\x1b[Aworld", // 10 prompt
+    "hi\x1b[Aworld\u009b31m\u009d0;t\x7fx", // 10 prompt — C1 CSI / OSC, DEL
     "stuck\x07", // 11 waitReason
     "Bash\x00", // 12 currentTool
     "sid-001", // 13 sessionId
@@ -597,15 +611,13 @@ test("parseRow: control bytes (ESC/BEL/NUL) in string fields are stripped to spa
     "", // 24 backgroundUntil
   ];
   const row = parseRow(fields.join("\x1f"));
-  // All ESC / BEL / NUL bytes replaced with " ". \x1f is excluded from the
-  // strip set (it is the separator) but never appears within field values
-  // because split() consumed it.
+  // All ESC / BEL / NUL / DEL bytes and C1 controls replaced with " ".
   assertEquals(row?.currentPath, "/tmp/ ]0;pwn /dir");
   assertEquals(row?.background, "shell [A 1");
   assertEquals(row?.cwd, "/repo/ [2Jproject");
   assertEquals(row?.worktreeBranch, "feat branch");
   assertEquals(row?.subagents, "Type:id x");
-  assertEquals(row?.prompt, "hi [Aworld");
+  assertEquals(row?.prompt, "hi [Aworld 31m 0;t x");
   assertEquals(row?.waitReason, "stuck ");
   assertEquals(row?.currentTool, "Bash ");
   assertEquals(row?.lastEditFile, "/path/to/ [2Kfile.ts");
@@ -623,6 +635,8 @@ test("parseRow: malformed input returns null", () => {
   // 23 fields but paneId empty → null (matches bash SELF_PANE_ID skip logic)
   const emptyId = Array(25).fill("").join("\x1f");
   assertEquals(parseRow(emptyId), null);
+  // 26 fields: a value carrying a US would shift every field after it
+  assertEquals(parseRow(["%1", ...Array(25).fill("x")].join("\x1f")), null);
 });
 
 test("isLivePaneCommand: accepts live claude entry points", () => {

@@ -133,34 +133,49 @@ export function nextUserLabel(current: UserLabel, step: 1 | -1 = 1): UserLabel {
   return USER_LABEL_CYCLE[(idx + step + len) % len];
 }
 
+// A free-text value (a path, a command name, an @pane_* value) with every control
+// byte replaced by a space in tmux itself, so no value can carry the line break
+// that ends a pane or the US that separates fields. The range starts at \x01: a
+// literal US in the format would itself count as a separator, and tmux reads the
+// `:` of [[:cntrl:]] as the end of the modifier. tmux's regex skips a value that
+// is not valid UTF-8, which APFS paths and the hooks' writes never are.
+function oneLine(name: string): string {
+  return `#{s/[\x01- ]/ /:${name}}`;
+}
+
 // Format string passed to `tmux list-panes -a -F ...`. US (\x1f) separates fields
-// because tmux format output can contain tabs/spaces and @pane_* values may be empty.
+// and a line break ends a pane. Session and window names need no oneLine: tmux
+// refuses a name holding a control byte.
 // Field count = 25; parseRow's malformed-check below must match.
-export const TMUX_FORMAT = "#{pane_id}\x1f" +
-  "#{session_name}:#{window_index}.#{pane_index}\x1f" +
-  "#{pane_current_command}\x1f" +
-  "#{pane_current_path}\x1f" +
-  "#{@pane_agent}\x1f" +
-  "#{@pane_status}\x1f" +
-  "#{@pane_started_at}\x1f" +
-  "#{@pane_cwd}\x1f" +
-  "#{@pane_worktree_branch}\x1f" +
-  "#{@pane_subagents}\x1f" +
-  "#{@pane_prompt}\x1f" +
-  "#{@pane_wait_reason}\x1f" +
-  "#{@pane_current_tool}\x1f" +
-  "#{@pane_session_id}\x1f" +
-  "#{@pane_last_tool}\x1f" +
-  "#{@pane_last_edit_file}\x1f" +
-  "#{@pane_last_activity_at}\x1f" +
-  "#{@pane_current_tool_subject}\x1f" +
-  "#{@pane_last_tool_subject}\x1f" +
-  "#{@pane_last_tool_error}\x1f" +
-  "#{@pane_context_used_pct}\x1f" +
-  "#{@pane_user_label}\x1f" +
-  "#{@pane_user_label_session}\x1f" +
-  "#{@pane_background}\x1f" +
-  "#{@pane_background_until}";
+export const TMUX_FORMAT = [
+  "#{pane_id}",
+  "#{session_name}:#{window_index}.#{pane_index}",
+  oneLine("pane_current_command"),
+  oneLine("pane_current_path"),
+  ...[
+    "agent",
+    "status",
+    "started_at",
+    "cwd",
+    "worktree_branch",
+    "subagents",
+    "prompt",
+    "wait_reason",
+    "current_tool",
+    "session_id",
+    "last_tool",
+    "last_edit_file",
+    "last_activity_at",
+    "current_tool_subject",
+    "last_tool_subject",
+    "last_tool_error",
+    "context_used_pct",
+    "user_label",
+    "user_label_session",
+    "background",
+    "background_until",
+  ].map((name) => oneLine(`@pane_${name}`)),
+].join("\x1f");
 
 const NUMERIC = /^\d+$/;
 
@@ -180,22 +195,19 @@ function normalizeUserLabel(raw: string): UserLabel {
 // attacker-controlled directory / branch / path leaking ESC sequences into
 // `tmux list-panes -F` output (e.g. `/tmp/$'\x1b]0;pwn\x07'`). Writer-side
 // sanitization stays trustless — every text field that flows from the kernel
-// or `@pane_*` value into Ink rendering passes through here.
-//
-// `\x1f` (US, field separator) is intentionally out of scope: it is excluded
-// from the strip set so injecting it into a value would still desync the
-// 25-field layout (parseRow returns null on `fields.length < 25`).
-const CONTROL_BYTE_RE = /[\x00-\x1e\x7f]/g;
+// or `@pane_*` value into Ink rendering passes through here. C1 controls
+// (U+0080–U+009F) count too: U+009B is a CSI on its own in some terminals.
+const CONTROL_BYTE_RE = /[\x00-\x1f\x7f-\x9f]/g;
 
 function stripControlBytes(raw: string): string {
   return raw.replace(CONTROL_BYTE_RE, " ");
 }
 
 // Parse one line of `tmux list-panes -a -F TMUX_FORMAT` output into a PaneRow.
-// Returns null when the line is malformed (< 25 fields or empty pane_id).
+// Returns null when the line is malformed (not 25 fields, or an empty pane_id).
 export function parseRow(line: string): PaneRow | null {
   const fields = line.split("\x1f");
-  if (fields.length < 25) return null;
+  if (fields.length !== 25) return null;
   const [
     paneId,
     target,
@@ -290,11 +302,9 @@ export interface PaneSnapshot {
   title: string;
 }
 
-// pane_title stays last: it is free text, and a title carrying the separator
-// then fails the field count instead of shifting the fields after it.
 export const PANE_SNAPSHOT_FORMAT = `${TMUX_FORMAT}\x1f#{pane_pid}` +
   "\x1f#{window_id}\x1f#{session_name}\x1f#{window_index}" +
-  "\x1f#{pane_active}\x1f#{window_activity}\x1f#{pane_title}";
+  `\x1f#{pane_active}\x1f#{window_activity}\x1f${oneLine("pane_title")}`;
 const ROW_FIELD_COUNT = TMUX_FORMAT.split("\x1f").length;
 
 export function parsePaneSnapshot(line: string): PaneSnapshot | null {

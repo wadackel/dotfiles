@@ -5591,3 +5591,36 @@ test("S126: sidebar follows a user-key step without waiting for its tick", async
     await teardown();
   }
 });
+
+test("S127: a line break or US inside a value keeps the pane and the window listed", async () => {
+  await setupServer();
+  const root = await mkdtemp("/tmp/agentower-sep-");
+  try {
+    await createClaudePane({ status: "running", prompt: "us\x1fin-S127" });
+    await createClaudePane({
+      status: "waiting",
+      waitReason: "perm\nsecond",
+      prompt: "reason-S127",
+    });
+    await mkdir(`${root}/nl\ndir`);
+    await createClaudePane({
+      status: "running",
+      prompt: "dir-S127",
+      startDir: `${root}/nl\ndir`,
+    });
+    await createFreeSession("free-S127", `${root}/free\nline`);
+    const agentower = await spawnAgentower();
+    const out = await waitFor(agentower, (o) => o.includes("dir-S127"));
+    assertStringIncludes(out, "us in-S127");
+    assertStringIncludes(out, "perm second");
+
+    await sendKey(agentower, "f");
+    await waitFor(agentower, (o) => o.includes("free line"));
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+    await rm(root, { recursive: true }).catch(() => {});
+  }
+});
