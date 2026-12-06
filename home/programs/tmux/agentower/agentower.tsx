@@ -470,12 +470,13 @@ export function cardIndexAt(
   return view.offset + i;
 }
 
-// Index `n` moves to: the first waiting row after `from`, wrapping past the
-// end. `from` itself when no row is waiting, so the key is a no-op then.
+// Index `n` moves to: the first unlabeled waiting row after `from`, wrapping
+// past the end. `from` itself when no row qualifies, so the key is a no-op
+// then. Labeled rows are skipped as `w` and the auto-cycle skip them.
 export function nextWaitingIndex(rows: PaneRow[], from: number): number {
   for (let d = 1; d <= rows.length; d++) {
     const i = (from + d) % rows.length;
-    if (rows[i].status === "waiting") return i;
+    if (rows[i].status === "waiting" && rows[i].userLabel === "") return i;
   }
   return from;
 }
@@ -490,6 +491,45 @@ export function nextCycleIndex(rows: PaneRow[], from: number): number {
     if (rows[i].userLabel === "") return i;
   }
   return from;
+}
+
+// An `m`/`M` write tmux has not acknowledged yet, with the session the label
+// was written for.
+export interface PendingLabel {
+  label: UserLabel;
+  sessionId: string;
+}
+
+// The label a row shows once this process's pending write for it lands.
+export function labelWithPending(
+  row: PaneRow,
+  pending: PendingLabel | undefined,
+): UserLabel {
+  return pending?.sessionId === row.sessionId ? pending.label : row.userLabel;
+}
+
+// A tick's rows with the pending labels kept on screen until tmux returns
+// them. A guard ends when tmux has the label, or when the pane runs another
+// session: parseRow drops a label written for a closed session, so waiting
+// for tmux to return it would keep it on screen for good. Deletes the ended
+// guards from `pending`.
+export function mergePendingLabels(
+  rows: PaneRow[],
+  pending: Map<string, PendingLabel>,
+): PaneRow[] {
+  if (pending.size === 0) return rows;
+  return rows.map((row) => {
+    const want = pending.get(row.paneId);
+    if (want === undefined) return row;
+    if (
+      row.startup || want.sessionId !== row.sessionId ||
+      row.userLabel === want.label
+    ) {
+      pending.delete(row.paneId);
+      return row;
+    }
+    return { ...row, userLabel: want.label };
+  });
 }
 
 // The last auto-cycle move: when, and the pane it moved away from.
@@ -1143,9 +1183,17 @@ async function readClientPane(
 // By pane id rather than `session:window.pane`: tmux accepts ':' and '.' in a
 // session name, and a name with ':' cannot be split back out of that string —
 // tmux itself fails to resolve it. Each command takes the window or session
-// that contains the pane.
-async function jumpTo(paneId: string): Promise<void> {
-  await tmuxRun(["switch-client", "-t", paneId]);
+// that contains the pane. A null client leaves switch-client to the client
+// tmux resolves as the most recently active one. Three tmux calls rather than
+// one list: tmux drops the rest of a list once a command fails, and with no
+// client attached switch-client fails while select-window still matters.
+async function jumpTo(paneId: string, client: string | null): Promise<void> {
+  await tmuxRun([
+    "switch-client",
+    ...(client ? ["-c", client] : []),
+    "-t",
+    paneId,
+  ]);
   await tmuxRun(["select-window", "-t", paneId]);
   await tmuxRun(["select-pane", "-t", paneId]);
 }
@@ -1249,7 +1297,8 @@ function Preview(
 // terminal window of its own, outside tmux, and stays open after a jump; with
 // no client of its own, its switch-client lands on the client tmux resolves as
 // the most recently active one. "sidebar" (--sidebar) behaves as the dashboard
-// in a 48-column WezTerm pane beside tmux, with its own row layout.
+// in a 48-column WezTerm pane beside tmux, with its own row layout, and jumps
+// the client beside it.
 export type AgentowerMode = "popup" | "dashboard" | "sidebar";
 
 export function agentowerMode(args: string[]): AgentowerMode {
@@ -1361,7 +1410,7 @@ function App({
   // paneId lets the merge below keep showing the user's intended value until
   // SSOT catches up. useRef (not useState) because mutations are always
   // paired with a setRows call that drives the re-render.
-  const pendingLabelWrites = useRef<Map<string, UserLabel>>(new Map());
+  const pendingLabelWrites = useRef<Map<string, PendingLabel>>(new Map());
   // Panes labeled since `w` last toggled; see matchesWaitFilter. A ref for the
   // same reason as pendingLabelWrites: writeUserLabel's setRows re-renders.
   const labeledInFilter = useRef<Set<string>>(new Set());
@@ -1378,10 +1427,18 @@ function App({
   const [usages, setUsages] = useState(initialUsages);
   const [selectedPaneId, setSelectedPaneId] = useState(initialSelectedPaneId);
   const [clientPane, setClientPane] = useState(initialClientPane);
-  // The client pane the selection last moved to. Following only a change of
-  // it, not the pane itself, is what keeps a j/k from being pulled back on the
-  // next tick while the client stays where it was.
-  const followedPane = useRef<string | null>(null);
+  // The client pane as last read, listed or not, and whether the agent rows
+  // held it then. Following only a change of it, not the pane itself, is what
+  // keeps a j/k from being pulled back on the next tick while the client stays
+  // where it was. Against the pane last followed instead, a return through a
+  // shell window or an agent restarted under the client was no change.
+  const seenClient = useRef<{ pane: string | null; inRows: boolean }>({
+    pane: null,
+    inRows: false,
+  });
+  // A client pane that changed and is not listed yet (a shell window, hidden
+  // by `w`), to follow once it is.
+  const followTarget = useRef<string | null>(null);
   const [filterEnabled, setFilterEnabled] = useState(false);
   // Seconds until the next auto-cycle move, or null while `a` is off. Kept in
   // this process only, so every popup opens with the cycle stopped.
@@ -1470,27 +1527,11 @@ function App({
       const started = performance.now();
       const clientRead = ++clientReads.current.started;
       try {
-        const { rows: r, free: nextFree } = await fetchPanes(
+        const { rows: r, free: nextFree, tmuxError } = await fetchPanes(
           screenRef.current === "free",
         );
         if (cancelled) return;
-        // Merge in any pending m/M writes whose tmux SSOT hasn't caught up.
-        // When SSOT matches the pending label, clear the guard so future ticks
-        // accept canonical values again (self-healing on external writes).
-        const pending = pendingLabelWrites.current;
-        const merged = pending.size === 0 ? r : r.map((row) => {
-          if (row.startup) {
-            pending.delete(row.paneId);
-            return row;
-          }
-          const want = pending.get(row.paneId);
-          if (want === undefined) return row;
-          if (row.userLabel === want) {
-            pending.delete(row.paneId);
-            return row;
-          }
-          return { ...row, userLabel: want };
-        });
+        const merged = mergePendingLabels(r, pendingLabelWrites.current);
         // Fetch task progress for every supported pane in parallel. Failures are
         // isolated (readTaskProgress swallows them) so one bad session dir does
         // not block the whole tick.
@@ -1518,7 +1559,12 @@ function App({
           if (nextFree) setFree(nextFree);
           setTaskProgressMap(new Map(entries));
           if (nextUsages) setUsages(nextUsages);
-          applyClientPane(clientRead, nextClientPane);
+          // Read with no rows behind it, the client's pane would seem to come
+          // back into the list on the next tick and pull a j/k back to it.
+          applyClientPane(
+            clientRead,
+            tmuxError === null ? nextClientPane : null,
+          );
         }
       } catch (e) {
         console.error("agentower: fetchPanes tick failed:", e);
@@ -1616,16 +1662,26 @@ function App({
       setSelectedPaneId(shownPaneId);
     }
   }, [shownPaneId, selectedPaneId]);
-  // A client pane that is not listed yet (a shell window, hidden by `w`) is
-  // not marked as followed, so the selection still moves once it is listed.
-  const clientPaneListed = clientPane !== null &&
-    derivedRows.some((r: PaneRow) => r.paneId === clientPane);
+  // A failed or clientless read (null) is no observation, so a read that
+  // fails once does not pull the selection back. Coming back into the agent
+  // rows counts against `rows`, not the `w` view, so toggling `w` is no change.
+  if (clientPane !== null) {
+    const inRows = rows.some((r: PaneRow) => r.paneId === clientPane);
+    const seen = seenClient.current;
+    if (clientPane !== seen.pane || (inRows && !seen.inRows)) {
+      followTarget.current = clientPane;
+    }
+    seenClient.current = { pane: clientPane, inRows };
+  }
+  const follow = followTarget.current;
+  const followListed = follow !== null &&
+    derivedRows.some((r: PaneRow) => r.paneId === follow);
   useEffect(() => {
-    if (!clientPaneListed || clientPane === followedPane.current) return;
+    if (!followListed || follow === null) return;
     stopAutoCycle();
-    followedPane.current = clientPane;
-    setSelectedPaneId(clientPane);
-  }, [clientPane, clientPaneListed]);
+    followTarget.current = null;
+    setSelectedPaneId(follow);
+  }, [follow, followListed]);
 
   // The selection and the preview as the handlers of one stdin read left them.
   // Ink dispatches every event of a read before React re-renders, so `index`
@@ -1693,7 +1749,8 @@ function App({
     // new agent session (fresh @pane_session_id) drops the stale label
     // automatically. Both keys are written together; on label="" the session
     // value is irrelevant but writing it keeps the path uniform.
-    pendingLabelWrites.current.set(paneId, label);
+    const entry = { label, sessionId };
+    pendingLabelWrites.current.set(paneId, entry);
     if (filterEnabled) labeledInFilter.current.add(paneId);
     setRows((prev: PaneRow[]) =>
       prev.map((r: PaneRow) =>
@@ -1721,7 +1778,7 @@ function App({
       console.error("agentower: writeUserLabel tmux write failed:", e);
       // Only drop our own guard — a later press may have superseded `label`,
       // in which case the newer pending write should remain in effect.
-      if (pendingLabelWrites.current.get(paneId) === label) {
+      if (pendingLabelWrites.current.get(paneId) === entry) {
         pendingLabelWrites.current.delete(paneId);
       }
     });
@@ -1767,6 +1824,9 @@ function App({
         selectIndex(hit);
       }
     } else if (mouse.button === MOUSE_RIGHT) {
+      // A free window has no label to step, so the click would only move the
+      // selection.
+      if (screenRef.current === "free") return;
       selectIndex(hit);
       stepUserLabel(target, 1);
     }
@@ -1774,10 +1834,14 @@ function App({
 
   // From the label the last press left rather than the row's: a second press in
   // the same stdin read would otherwise step from the same label again.
+  const labelOf = (row: PaneRow) =>
+    labelWithPending(row, pendingLabelWrites.current.get(row.paneId));
   const stepUserLabel = (target: PaneRow, step: 1 | -1) => {
-    const from = pendingLabelWrites.current.get(target.paneId) ??
-      target.userLabel;
-    writeUserLabel(target.paneId, nextUserLabel(from, step), target.sessionId);
+    writeUserLabel(
+      target.paneId,
+      nextUserLabel(labelOf(target), step),
+      target.sessionId,
+    );
   };
 
   // Pick rather than a structural literal, so an Ink rename fails the build
@@ -1839,7 +1903,14 @@ function App({
     if (screenRef.current === "free") return false;
     if (input === "n") {
       stopAutoCycle();
-      updateSelection((cur, rows) => nextWaitingIndex(rows, cur));
+      // With the labels earlier keys of this read wrote, which the rows of
+      // this render do not hold yet.
+      updateSelection((cur, rows) =>
+        nextWaitingIndex(
+          rows.map((row) => ({ ...row, userLabel: labelOf(row) })),
+          cur,
+        )
+      );
       return false;
     }
     if (input === "a") {
@@ -2132,6 +2203,16 @@ export async function main(): Promise<void> {
   // value through session env, set BEFORE display-popup, sidesteps that quirk.
   // Reserved TMUX_PANE is unsuitable: tmux overwrites it with the popup's own pane id at spawn.
   const fromPane = process.env.AGENTOWER_FROM_PANE ?? null;
+  // The client a jump moves. bind-key e writes the pressing client's tty next
+  // to AGENTOWER_FROM_PANE: tmux does not count keys typed into a popup as its
+  // client's activity, so without -c a key typed into another window while the
+  // popup is open sends that window's client instead. The dashboard is
+  // started outside tmux and names none.
+  const jumpClient = mode === "popup"
+    ? process.env.AGENTOWER_FROM_CLIENT || null
+    : mode === "sidebar"
+    ? clientTty || null
+    : null;
   const initialSelectedPaneId =
     [fromPane, clientPane].find((pane) =>
       pane && rows.some((r) => r.paneId === pane)
@@ -2162,7 +2243,7 @@ export async function main(): Promise<void> {
     : (r: PaneRow | null) => {
       if (!r) return;
       jumps = jumps.then(async () => {
-        await jumpTo(r.paneId);
+        await jumpTo(r.paneId, jumpClient);
         if (mode === "sidebar") notifyJumped(r.paneId);
       }).catch(() => {});
     };
@@ -2220,5 +2301,5 @@ export async function main(): Promise<void> {
 
   const picked = result.value;
   if (!picked) return;
-  await jumpTo(picked.paneId);
+  await jumpTo(picked.paneId, jumpClient);
 }

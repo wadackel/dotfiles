@@ -376,6 +376,9 @@ export async function sandboxEnv(): Promise<Record<string, string>> {
     // every fresh tmux server reissues %0, %1, … — and silently moves the
     // initial selection off the first row.
     AGENTOWER_FROM_PANE: "",
+    // Likewise a client tty left there would aim every popup jump at a
+    // client the sandbox server does not have.
+    AGENTOWER_FROM_CLIENT: "",
   };
   // Bun keeps its transpiler cache under HOME, so a replaced HOME would start
   // every scenario cold and collect cache files; aim it back at the real one.

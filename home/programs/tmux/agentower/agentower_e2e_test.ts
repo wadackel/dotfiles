@@ -1124,6 +1124,17 @@ test("S21: tmux.conf bind-key e uses source-pane capture pattern", async () => {
         `display-popup@${popupMatch.index}. Line: ${bind}`,
     );
   }
+  // The pressing client rides the same transport: the popup's jump names it
+  // with -c (S128).
+  const clientEnvMatch =
+    /set-environment\s+-t\s+"#\{session_name\}"\s+AGENTOWER_FROM_CLIENT\s+"#\{client_tty\}"/
+      .exec(bind);
+  if (!clientEnvMatch || clientEnvMatch.index >= popupMatch.index) {
+    throw new Error(
+      `bind-key e must set AGENTOWER_FROM_CLIENT to #{client_tty} before ` +
+        `display-popup. Line: ${bind}`,
+    );
+  }
 
   // Forbidden: any `-e AGENTOWER_FROM_PANE=...` flag on display-popup, regardless
   // of quoting (no quotes / single quotes / double quotes). All forms reintroduce
@@ -2033,12 +2044,17 @@ test("S38: repo column shows repo(worktree) from git", async () => {
 
 // S39: `n` moves the selection to the next waiting pane, skipping others, and
 // wraps past the end of the list.
-test("S39: n jumps to the next waiting pane and wraps", async () => {
+test("S39: n jumps to the next waiting pane, past a labeled one, and wraps", async () => {
   await setupServer();
   try {
     await createClaudePane({ status: "running", prompt: "row-run" });
     await createClaudePane({ status: "waiting", prompt: "row-wait-1" });
     await createClaudePane({ status: "idle", prompt: "row-idle" });
+    await createClaudePane({
+      status: "waiting",
+      prompt: "row-wait-parked",
+      userLabel: "parked",
+    });
     await createClaudePane({ status: "waiting", prompt: "row-wait-2" });
     const agentower = await spawnAgentower();
     assertStringIncludes(
@@ -3080,6 +3096,48 @@ test("S66: dashboard click on the selected card jumps and stays open", async () 
   }
 });
 
+// The popup runs in a window here, as everywhere in the suite, and the env
+// stands in for what bind-key e writes. Typing into B makes B the client a
+// switch-client without -c would move.
+test("S128: popup Enter jumps the client that opened it, not the one with input last", async () => {
+  await setupServer();
+  try {
+    await createClaudePane({ status: "running", prompt: "row-a" });
+    const paneB = await createClaudePane({
+      status: "running",
+      prompt: "row-b",
+    });
+    await createAwaySession();
+    const clientA = await attachClient("away");
+    const clientB = await attachClient("away");
+    const ttyA = (await tmux([
+      "display-message",
+      "-c",
+      clientA.clientName,
+      "-p",
+      "#{client_tty}",
+    ])).trim();
+    const agentower = await spawnAgentower({
+      env: { AGENTOWER_FROM_CLIENT: ttyA },
+    });
+
+    await sendKey(clientB.hostPane, "Z");
+    await waitFor("away", (o) => o.includes("Z"));
+    await sendKey(agentower, "Down");
+    await waitFor(agentower, selectedIncludes("row-b"));
+    await sendKey(agentower, "Enter");
+    await waitForExit();
+
+    assertEquals(
+      await waitForClientPane(clientA.clientName, paneB),
+      { session: "test", pane: paneB },
+    );
+    assertEquals((await clientView(clientB.clientName)).session, "away");
+  } finally {
+    await teardown();
+  }
+});
+
 // B attaches last, so it starts out as the most recent client; typing into A
 // has to overtake it for A to be the one that moves.
 test("S67: dashboard jumps the client that had input last", async () => {
@@ -3354,12 +3412,18 @@ test("S74: the agent-only keys do nothing on the free screen", async () => {
     await sendKey(agentower, "Right");
     await sendKey(agentower, "Left");
     await sendKey(agentower, "w");
-    await sendClick(agentower, 2, CARD_0);
+    await sendClick(agentower, 2, CARD_1);
     // The move is handled after the keys above, so once it shows they have
-    // all been through dispatch.
+    // all been through dispatch. It lands on the second card only if the
+    // right-click left the selection on the first.
     await sendKey(agentower, "j");
     const moved = await waitFor(agentower, (o) => selectedLine(o) !== first);
     assertFalse(moved.includes("wait/idle"), moved);
+    assertEquals(
+      moved.split("\n").findIndex((l) => l.includes("▌")),
+      CARD_1.y - 1,
+      moved,
+    );
     for (const pane of panes) {
       const label = await tmux([
         "show-options",
@@ -3370,6 +3434,17 @@ test("S74: the agent-only keys do nothing on the free screen", async () => {
       ]);
       assertEquals(label.trim(), "");
     }
+
+    // The free screen's hint bar never shows the cycle's pill, but a started
+    // cycle would open the closed preview.
+    const popupPreview = (o: string) => /╭─ (?!Usage)/.test(o);
+    assertEquals(popupPreview(await captureOutput(agentower)), true);
+    await sendKey(agentower, "p");
+    await waitFor(agentower, (o) => !popupPreview(o));
+    await sendKey(agentower, "a");
+    await new Promise((r) => setTimeout(r, 1500));
+    const afterA = await captureOutput(agentower);
+    assertFalse(popupPreview(afterA), afterA);
 
     await sendKey(agentower, "f");
     const back = await waitFor(agentower, (o) => !onFreeScreen(o));
@@ -4980,6 +5055,21 @@ test("S114: sidebar follows the client beside it, and keeps a k until that clien
     const away = await captureOutput(agentower);
     assertEquals(sidebarSelectedIncludes("row-a-S114")(away), true, away);
 
+    // Back from the shell session to the pane last followed is a change too.
+    await sendKey(agentower, "j");
+    await waitFor(agentower, sidebarSelectedIncludes("row-b-S114"));
+    await showOnClient(clientName, paneA);
+    await waitFor(agentower, sidebarSelectedIncludes("row-a-S114"));
+
+    // So is the client's pane coming back into the list, as when its agent
+    // restarts, though the client never moved.
+    await sendKey(agentower, "j");
+    await waitFor(agentower, sidebarSelectedIncludes("row-b-S114"));
+    await tmux(["set-option", "-p", "-u", "-t", paneA, "@pane_agent"]);
+    await waitFor(agentower, (o) => !o.includes("row-a-S114"));
+    await tmux(["set-option", "-p", "-t", paneA, "@pane_agent", "claude"]);
+    await waitFor(agentower, sidebarSelectedIncludes("row-a-S114"));
+
     await sendKey(agentower, "q");
     await waitForExit();
   } finally {
@@ -4990,7 +5080,8 @@ test("S114: sidebar follows the client beside it, and keeps a k until that clien
 // B attaches last and sits on the shell session, so nothing is followed at
 // start. Typing into A after it moves to row-b makes A the client the
 // dashboard's jump would switch; typing into B afterwards leaves the shell
-// session it shows, which lists nothing, so the k stays.
+// session it shows, which lists nothing, so the k stays. A going to a shell
+// window and back to row-c's pane takes the selection back to row-c.
 test("S115: dashboard follows the most recently active client", async () => {
   await setupServer();
   try {
@@ -5025,6 +5116,25 @@ test("S115: dashboard follows the most recently active client", async () => {
     await new Promise((r) => setTimeout(r, 2500));
     const kept = await captureOutput(agentower);
     assertEquals(selectedIncludes("row-b-S115")(kept), true, kept);
+
+    // Through test's own shell window: the dashboard runs inside tmux here,
+    // where display-message without -t reads the current pane of its own
+    // session, so a stay in another session would show no change at all.
+    const shell = (await tmux([
+      "display-message",
+      "-t",
+      "test:0",
+      "-p",
+      "#{pane_id}",
+    ])).trim();
+    await showOnClient(clientA.clientName, shell);
+    await sendKey(clientA.hostPane, "Z");
+    await new Promise((r) => setTimeout(r, 1500));
+    const onShell = await captureOutput(agentower);
+    assertEquals(selectedIncludes("row-b-S115")(onShell), true, onShell);
+    await showOnClient(clientA.clientName, paneC);
+    await sendKey(clientA.hostPane, "Z");
+    await waitFor(agentower, selectedIncludes("row-c-S115"));
 
     await sendKey(agentower, "q");
     await waitForExit();

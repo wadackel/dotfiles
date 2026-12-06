@@ -14,8 +14,10 @@ import {
   inListArea,
   isKeyBurst,
   isLivePaneCommand,
+  labelWithPending,
   listGeometry,
   matchesWaitFilter,
+  mergePendingLabels,
   MOUSE_LEFT,
   MOUSE_RIGHT,
   MOUSE_WHEEL_DOWN,
@@ -28,6 +30,7 @@ import {
   parsePrefixKey,
   parsePreviewOption,
   parseRow,
+  type PendingLabel,
   readTaskProgress,
   readTaskProgressForRow,
   showUsageCard,
@@ -1699,6 +1702,66 @@ test("nextWaitingIndex: the only waiting row selected stays put", () => {
 test("nextWaitingIndex: no waiting row → no move", () => {
   assertEquals(nextWaitingIndex(statusRows("running", "idle"), 1), 1);
   assertEquals(nextWaitingIndex([], 0), 0);
+});
+
+test("nextWaitingIndex: skips a labeled waiting row", () => {
+  const rows = statusRows("idle", "waiting", "waiting");
+  rows[1] = { ...rows[1], userLabel: "parked" };
+  assertEquals(nextWaitingIndex(rows, 0), 2);
+  assertEquals(nextWaitingIndex(rows, 2), 2);
+  rows[2] = { ...rows[2], userLabel: "review" };
+  assertEquals(nextWaitingIndex(rows, 0), 0);
+});
+
+// --- mergePendingLabels / labelWithPending ---
+
+function sessionRow(
+  paneId: string,
+  sessionId: string,
+  userLabel: PaneRow["userLabel"],
+): PaneRow {
+  return {
+    ...parseRow(`${paneId}${"\x1f".repeat(24)}`)!,
+    sessionId,
+    userLabel,
+  };
+}
+
+test("mergePendingLabels: keeps the written label until tmux returns it", () => {
+  const pending = new Map<string, PendingLabel>([
+    ["%1", { label: "review", sessionId: "s1" }],
+  ]);
+  const stale = mergePendingLabels([sessionRow("%1", "s1", "")], pending);
+  assertEquals(stale[0].userLabel, "review");
+  assertEquals(pending.has("%1"), true);
+  const caught = mergePendingLabels(
+    [sessionRow("%1", "s1", "review")],
+    pending,
+  );
+  assertEquals(caught[0].userLabel, "review");
+  assertEquals(pending.has("%1"), false);
+});
+
+test("mergePendingLabels: a label written for a session the pane left is dropped", () => {
+  const pending = new Map<string, PendingLabel>([
+    ["%1", { label: "review", sessionId: "s1" }],
+  ]);
+  const merged = mergePendingLabels([sessionRow("%1", "s2", "")], pending);
+  assertEquals(merged[0].userLabel, "");
+  assertEquals(pending.has("%1"), false);
+});
+
+test("labelWithPending: the pending label only for the session it was written for", () => {
+  const pending: PendingLabel = { label: "parked", sessionId: "s1" };
+  assertEquals(labelWithPending(sessionRow("%1", "s1", ""), pending), "parked");
+  assertEquals(
+    labelWithPending(sessionRow("%1", "s2", "review"), pending),
+    "review",
+  );
+  assertEquals(
+    labelWithPending(sessionRow("%1", "s1", "review"), undefined),
+    "review",
+  );
 });
 
 // --- matchesWaitFilter ---
