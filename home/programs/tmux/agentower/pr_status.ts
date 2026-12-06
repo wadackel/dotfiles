@@ -99,14 +99,37 @@ export function emptyPrCache(): PrCache {
   };
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+const isTime = (v: unknown): boolean =>
+  v === null || (typeof v === "number" && Number.isFinite(v));
+
+const isKeyLists = (v: unknown): boolean =>
+  isRecord(v) &&
+  Object.values(v).every((keys) =>
+    Array.isArray(keys) && keys.every((k) => typeof k === "string")
+  );
+
+const isPrInfo = (v: unknown): boolean =>
+  isRecord(v) && typeof v.repo === "string" && typeof v.number === "number" &&
+  (v.state === "OPEN" || v.state === "MERGED" || v.state === "CLOSED") &&
+  typeof v.ci === "string" && isTime(v.mergedAtSec) &&
+  typeof v.author === "string" && typeof v.passed === "number" &&
+  typeof v.total === "number";
+
+// Every reader dereferences the cache on each tick, so a file of the right
+// version and the wrong shape is refused like one that does not parse.
 export function parsePrCache(text: string): PrCache | null {
   try {
     const v = JSON.parse(text);
     if (
-      v?.version !== 1 || typeof v.prs !== "object" ||
-      typeof v.branches !== "object" || typeof v.sessions !== "object"
+      !isRecord(v) || v.version !== 1 || !isTime(v.fetchedAtSec) ||
+      !isTime(v.attemptedAtSec) || !isRecord(v.prs) ||
+      !Object.values(v.prs).every(isPrInfo) || !isKeyLists(v.branches) ||
+      !isKeyLists(v.sessions)
     ) return null;
-    return v as PrCache;
+    return v as unknown as PrCache;
   } catch {
     return null;
   }
@@ -116,9 +139,15 @@ export function prKey(repo: string, number: number): string {
   return `${repo}#${number}`;
 }
 
+// A time ahead of the clock was written before the clock was set back. Taken
+// as it is, its distance to now stays negative, and neither the fetch nor the
+// stale mark would come until the clock caught up.
+const pastOrNull = (sec: number | null, nowSec: number): number | null =>
+  sec !== null && sec <= nowSec ? sec : null;
+
 export function prCacheStale(cache: PrCache, nowSec: number): boolean {
-  return cache.fetchedAtSec === null ||
-    nowSec - cache.fetchedAtSec > PR_STALE_SEC;
+  const fetched = pastOrNull(cache.fetchedAtSec, nowSec);
+  return fetched === null || nowSec - fetched > PR_STALE_SEC;
 }
 
 // Whether a reader should start a fetch: nothing ran in the last interval,
@@ -126,7 +155,10 @@ export function prCacheStale(cache: PrCache, nowSec: number): boolean {
 // rather than once a tick.
 export function prFetchDue(cache: PrCache | null, nowSec: number): boolean {
   if (!cache) return true;
-  const last = Math.max(cache.fetchedAtSec ?? 0, cache.attemptedAtSec ?? 0);
+  const last = Math.max(
+    pastOrNull(cache.fetchedAtSec, nowSec) ?? 0,
+    pastOrNull(cache.attemptedAtSec, nowSec) ?? 0,
+  );
   return nowSec - last >= PR_FETCH_INTERVAL_SEC;
 }
 
@@ -306,22 +338,46 @@ function parsePrNode(repo: string, node: any): PrInfo | null {
   };
 }
 
+// Whether one of the two paths lies inside the other. An error without a path
+// has the empty one, which lies inside every part of the answer.
+const overlaps = (a: string[], b: string[]): boolean =>
+  a.slice(0, Math.min(a.length, b.length)).every((seg, i) => seg === b[i]);
+
+export interface ResponseContext {
+  targets: FetchTargets;
+  sessionLinks: Record<string, string[]>;
+  nowSec: number;
+  // The cache the answer replaces, for the parts the answer could not read.
+  prev: PrCache | null;
+}
+
 // Fills the cache from the answer to buildPrQuery. A PR the transcript links
 // is kept only when the viewer wrote it, since a session also links PRs it
 // merely looked at; a branch's PR from a fork is dropped, since a fork's
 // `main` shares the name of every repository's default branch. A closed PR is
-// dropped everywhere. Returns null when the answer carries no data at all.
+// dropped everywhere. Returns null when the answer carries no data, or no
+// viewer to tell the user's own PRs by.
+//
+// gh exits non-zero with the rest of the answer on stdout when a repository or
+// a PR cannot be read. A part that is null, or that an error's path points
+// into, is unknown rather than empty: it keeps what `prev` held for it, and
+// when that was a PR, `fetchedAtSec` stays `prev`'s, so the row goes stale
+// instead of losing its PR or passing for fresh.
 export function prCacheFromResponse(
   response: any,
-  targets: FetchTargets,
-  sessionLinks: Record<string, string[]>,
-  nowSec: number,
+  { targets, sessionLinks, nowSec, prev }: ResponseContext,
 ): PrCache | null {
   const data = response?.data;
   if (!data || typeof data !== "object") return null;
   const viewer: string = data.viewer?.login ?? "";
+  if (!viewer) return null;
+  const errorPaths: string[][] = Array.isArray(response.errors)
+    ? response.errors.map((e: any) =>
+      Array.isArray(e?.path) ? e.path.map(String) : []
+    )
+    : [];
+  const unknown = (path: string[]) => errorPaths.some((p) => overlaps(p, path));
   const cache = emptyPrCache();
-  cache.fetchedAtSec = nowSec;
   cache.attemptedAtSec = nowSec;
   const repos = [
     ...new Set([
@@ -329,27 +385,72 @@ export function prCacheFromResponse(
       ...targets.numbers.map((t) => t.repo),
     ]),
   ];
+  const unreadBranches: string[] = [];
+  const unreadPrs: string[] = [];
+  // Every PR this answer did read, the ones it then dropped included.
+  const read = new Map<string, PrInfo>();
   repos.forEach((repo, i) => {
     const r = data[`r${i}`];
-    if (!r) return;
     targets.branches.filter((t) => t.repo === repo).forEach((t, j) => {
+      const branchKey = `${repo}:${t.branch}`;
+      const nodes = r?.[`b${j}`]?.nodes;
+      if (!Array.isArray(nodes) || unknown([`r${i}`, `b${j}`])) {
+        unreadBranches.push(branchKey);
+        return;
+      }
       const keys: string[] = [];
-      for (const node of r[`b${j}`]?.nodes ?? []) {
+      for (const node of nodes) {
         const pr = parsePrNode(repo, node);
-        if (!pr || pr.crossRepo || pr.state === "CLOSED") continue;
+        if (!pr) continue;
+        read.set(prKey(repo, pr.number), pr);
+        if (pr.crossRepo || pr.state === "CLOSED") continue;
         cache.prs[prKey(repo, pr.number)] = pr;
         keys.push(prKey(repo, pr.number));
       }
-      cache.branches[`${repo}:${t.branch}`] = keys;
+      cache.branches[branchKey] = keys;
     });
-    targets.numbers.filter((t) => t.repo === repo).forEach((_t, k) => {
-      const pr = parsePrNode(repo, r[`p${k}`]);
-      if (!pr || pr.state === "CLOSED" || !viewer || pr.author !== viewer) {
+    targets.numbers.filter((t) => t.repo === repo).forEach((t, k) => {
+      const node = r?.[`p${k}`];
+      if (!node || unknown([`r${i}`, `p${k}`])) {
+        unreadPrs.push(prKey(repo, t.number));
         return;
       }
+      const pr = parsePrNode(repo, node);
+      if (!pr) return;
+      read.set(prKey(repo, pr.number), pr);
+      if (pr.state === "CLOSED" || pr.author !== viewer) return;
       cache.prs[prKey(repo, pr.number)] = pr;
     });
   });
+  // A PR another part did read is kept as that part found it, or dropped when
+  // that showed it closed; only a PR nothing read falls back to `prev`.
+  let carried = false;
+  const carryForBranch = (key: string): boolean => {
+    const fresh = read.get(key);
+    if (fresh) {
+      if (fresh.crossRepo || fresh.state === "CLOSED") return false;
+      cache.prs[key] = fresh;
+      return true;
+    }
+    const pr = prev?.prs[key];
+    if (!pr) return false;
+    cache.prs[key] = pr;
+    carried = true;
+    return true;
+  };
+  for (const branchKey of unreadBranches) {
+    const keys = prev?.branches[branchKey];
+    if (keys) cache.branches[branchKey] = keys.filter(carryForBranch);
+  }
+  // Only the viewer's own: another author's PR reaches no row through a
+  // transcript, and keeping it would only hold the fetch time back.
+  for (const key of unreadPrs) {
+    const pr = prev?.prs[key];
+    if (read.has(key) || cache.prs[key] || pr?.author !== viewer) continue;
+    cache.prs[key] = pr;
+    carried = true;
+  }
+  cache.fetchedAtSec = carried ? prev?.fetchedAtSec ?? null : nowSec;
   for (const [session, links] of Object.entries(sessionLinks)) {
     const keys = links.filter((k) => {
       const pr = cache.prs[k];

@@ -6,6 +6,7 @@ import {
   emptyPrCache,
   githubSlugFromConfig,
   parseGithubRemote,
+  parsePrCache,
   type PrCache,
   prCacheFromResponse,
   prCacheStale,
@@ -206,9 +207,12 @@ test("prCacheFromResponse: CI counts, the problems, and the viewer's own transcr
         },
       },
     },
-    targets,
-    { "claude/s1": ["o/r#8", "o/r#9"] },
-    2000,
+    {
+      targets,
+      sessionLinks: { "claude/s1": ["o/r#8", "o/r#9"] },
+      nowSec: 2000,
+      prev: null,
+    },
   )!;
   assertEquals(cache.fetchedAtSec, 2000);
   assertEquals(cache.branches, { "o/r:feat": ["o/r#7"] });
@@ -220,11 +224,173 @@ test("prCacheFromResponse: CI counts, the problems, and the viewer's own transcr
   assertEquals(cache.prs["o/r#9"], undefined);
 });
 
-test("prCacheFromResponse: an answer without data is no result", () => {
-  assertEquals(
-    prCacheFromResponse({ errors: [{}] }, { branches: [], numbers: [] }, {}, 1),
-    null,
-  );
+test("prCacheFromResponse: an answer without data or without a viewer is no result", () => {
+  const ctx = {
+    targets: { branches: [], numbers: [] },
+    sessionLinks: {},
+    nowSec: 1,
+    prev: null,
+  };
+  assertEquals(prCacheFromResponse({ errors: [{}] }, ctx), null);
+  assertEquals(prCacheFromResponse({ data: { viewer: null } }, ctx), null);
+});
+
+test("prCacheFromResponse: a part the answer could not read keeps the previous PRs and the old fetch time", () => {
+  const prev = mkCache([mkPr({ number: 7, ci: "failure" })], {
+    branches: { "o/r:feat": ["o/r#7"] },
+  });
+  const targets = { branches: [{ repo: "o/r", branch: "feat" }], numbers: [] };
+  // What gh printed, with exit 1, for a repository it could not resolve.
+  const cache = prCacheFromResponse(
+    {
+      data: { viewer: { login: "me" }, r0: null },
+      errors: [{ type: "NOT_FOUND", path: ["r0"] }],
+    },
+    { targets, sessionLinks: {}, nowSec: 2000, prev },
+  )!;
+  assertEquals(cache.branches, { "o/r:feat": ["o/r#7"] });
+  assertEquals(cache.prs["o/r#7"].ci, "failure");
+  assertEquals([cache.fetchedAtSec, cache.attemptedAtSec], [1000, 2000]);
+});
+
+test("prCacheFromResponse: an error inside one part leaves the parts it does not touch fresh", () => {
+  const prev = mkCache([
+    mkPr({ number: 7, ci: "failure" }),
+    mkPr({ repo: "o/s", number: 8, ci: "failure" }),
+  ], { branches: { "o/r:feat": ["o/r#7"], "o/s:x": ["o/s#8"] } });
+  const targets = {
+    branches: [{ repo: "o/r", branch: "feat" }, { repo: "o/s", branch: "x" }],
+    numbers: [],
+  };
+  const cache = prCacheFromResponse(
+    {
+      data: {
+        viewer: { login: "me" },
+        r0: { b0: { nodes: [node({ number: 7 })] } },
+        r1: { b0: { nodes: [node({ number: 8 })] } },
+      },
+      // A field deep in o/s's PR failed; its node is there but cannot be trusted.
+      errors: [{ path: ["r1", "b0", "nodes", 0, "commits"] }],
+    },
+    { targets, sessionLinks: {}, nowSec: 2000, prev },
+  )!;
+  assertEquals(cache.branches, { "o/r:feat": ["o/r#7"], "o/s:x": ["o/s#8"] });
+  assertEquals(cache.prs["o/r#7"].passed, 3);
+  assertEquals(cache.prs["o/s#8"], prev.prs["o/s#8"]);
+  assertEquals(cache.fetchedAtSec, 1000);
+});
+
+test("prCacheFromResponse: an unread part with nothing to keep leaves the fetch fresh", () => {
+  const targets = {
+    branches: [{ repo: "o/r", branch: "feat" }],
+    numbers: [{ repo: "o/r", number: 9 }],
+  };
+  const cache = prCacheFromResponse(
+    {
+      data: {
+        viewer: { login: "me" },
+        r0: { b0: { nodes: [node({ number: 7 })] }, p0: null },
+      },
+      errors: [{ type: "NOT_FOUND", path: ["r0", "p0"] }],
+    },
+    {
+      targets,
+      sessionLinks: { "claude/s1": ["o/r#9"] },
+      nowSec: 2000,
+      prev: mkCache([], {}),
+    },
+  )!;
+  assertEquals(cache.branches, { "o/r:feat": ["o/r#7"] });
+  assertEquals(cache.prs["o/r#9"], undefined);
+  assertEquals(cache.sessions, {});
+  assertEquals(cache.fetchedAtSec, 2000);
+});
+
+test("prCacheFromResponse: a PR one part read is not put back to its older state by an unread part", () => {
+  const prev = mkCache([mkPr({ number: 7, ci: "failure" })], {
+    branches: { "o/r:feat": ["o/r#7"] },
+  });
+  const targets = {
+    branches: [{ repo: "o/r", branch: "feat" }],
+    numbers: [{ repo: "o/r", number: 7 }],
+  };
+  const success = node({
+    number: 7,
+    commits: {
+      nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }],
+    },
+  });
+  const cache = prCacheFromResponse(
+    {
+      data: { viewer: { login: "me" }, r0: { b0: { nodes: [success] } } },
+      errors: [{ path: ["r0", "p0"] }],
+    },
+    { targets, sessionLinks: {}, nowSec: 2000, prev },
+  )!;
+  assertEquals(cache.prs["o/r#7"].ci, "success");
+  assertEquals(cache.fetchedAtSec, 2000);
+});
+
+test("prCacheFromResponse: a PR another part read as closed is dropped, not kept from before", () => {
+  const prev = mkCache([mkPr({ number: 7, ci: "failure" })], {
+    branches: { "o/r:feat": ["o/r#7"] },
+  });
+  const targets = {
+    branches: [{ repo: "o/r", branch: "feat" }],
+    numbers: [{ repo: "o/r", number: 7 }],
+  };
+  const cache = prCacheFromResponse(
+    {
+      data: {
+        viewer: { login: "me" },
+        r0: { b0: null, p0: node({ number: 7, state: "CLOSED" }) },
+      },
+      errors: [{ path: ["r0", "b0"] }],
+    },
+    { targets, sessionLinks: {}, nowSec: 2000, prev },
+  )!;
+  assertEquals(cache.branches, { "o/r:feat": [] });
+  assertEquals(cache.prs["o/r#7"], undefined);
+  assertEquals(cache.fetchedAtSec, 2000);
+});
+
+test("prCacheFromResponse: an unread transcript PR by someone else is not kept", () => {
+  const prev = mkCache([mkPr({ number: 9, author: "someone" })], {});
+  const targets = { branches: [], numbers: [{ repo: "o/r", number: 9 }] };
+  const cache = prCacheFromResponse(
+    {
+      data: { viewer: { login: "me" }, r0: { p0: null } },
+      errors: [{ path: ["r0", "p0"] }],
+    },
+    { targets, sessionLinks: {}, nowSec: 2000, prev },
+  )!;
+  assertEquals(cache.prs, {});
+  assertEquals(cache.fetchedAtSec, 2000);
+});
+
+test("parsePrCache: a cache of the wrong shape is no cache", () => {
+  const good = mkCache([mkPr()], { branches: { "o/r:feat": ["o/r#1"] } });
+  good.attemptedAtSec = 1000;
+  assertEquals(parsePrCache(JSON.stringify(good)), good);
+  const broken: Record<string, unknown>[] = [
+    { prs: null },
+    { branches: null },
+    { sessions: [] },
+    { branches: { "o/r:feat": "o/r#1" } },
+    { prs: { "o/r#1": null } },
+    { prs: { "o/r#1": { ...mkPr(), number: "1" } } },
+    { fetchedAtSec: "1000" },
+    { attemptedAtSec: undefined },
+  ];
+  for (const change of broken) {
+    assertEquals(
+      parsePrCache(JSON.stringify({ ...good, ...change })),
+      null,
+      JSON.stringify(change),
+    );
+  }
+  assertEquals(parsePrCache("null"), null);
+  assertEquals(parsePrCache("{"), null);
 });
 
 test("prFetchDue / prCacheStale: a minute between fetches, three before stale", () => {
@@ -235,6 +401,22 @@ test("prFetchDue / prCacheStale: a minute between fetches, three before stale", 
   assertEquals(prFetchDue({ ...cache, attemptedAtSec: 1050 }, 1100), false);
   assertEquals(prCacheStale(cache, 1180), false);
   assertEquals(prCacheStale(cache, 1181), true);
+});
+
+test("prFetchDue / prCacheStale: times ahead of the clock count as no fetch", () => {
+  // Written an hour ahead, before the clock was set back.
+  const ahead = {
+    ...mkCache([], {}),
+    fetchedAtSec: 4600,
+    attemptedAtSec: 4600,
+  };
+  assertEquals(prFetchDue(ahead, 1000), true);
+  assertEquals(prCacheStale(ahead, 1000), true);
+  // The fetch that then failed moved only attemptedAtSec.
+  const retried = { ...ahead, attemptedAtSec: 1000 };
+  assertEquals(prFetchDue(retried, 1059), false);
+  assertEquals(prFetchDue(retried, 1060), true);
+  assertEquals(prCacheStale(retried, 1000), true);
 });
 
 // --- which PR a row shows ---
