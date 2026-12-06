@@ -190,8 +190,98 @@ local function tab_is_zoomed(tab)
   return false
 end
 
+-- サイドバーの区画ごとの幅。cols は守る幅、seen_* は前回見たときのタブとサイドバーの幅。
+-- wezterm.GLOBAL に置くのは、設定の再読み込みでこのファイルの表が作り直されても覚えた幅を残すため
+local function sidebar_widths()
+  if wezterm.GLOBAL.agentower_sidebar_widths == nil then
+    wezterm.GLOBAL.agentower_sidebar_widths = {}
+  end
+  return wezterm.GLOBAL.agentower_sidebar_widths
+end
+
+local function remember_new_sidebar(sidebar)
+  sidebar_widths()[tostring(sidebar:pane_id())] = { cols = AGENTOWER_SIDEBAR_COLS, seen_tab = 0, seen_cols = 0 }
+end
+
+-- 毎秒呼ばれるので、覚えている区画を先に探し、プロセスを調べるのはそれが無いときだけ
+local function sidebar_with_width(tab)
+  local panes = tab:panes()
+  if #panes < 2 then
+    return nil
+  end
+  local widths = sidebar_widths()
+  for _, p in ipairs(panes) do
+    local width = widths[tostring(p:pane_id())]
+    if width ~= nil then
+      return p, width
+    end
+  end
+  local sidebar = find_agentower_sidebar(tab)
+  if sidebar == nil then
+    return nil
+  end
+  remember_new_sidebar(sidebar)
+  return sidebar, widths[tostring(sidebar:pane_id())]
+end
+
+-- WezTerm はウィンドウの幅の増減を左右の区画に配るので、そのたびに覚えている幅へ戻す。
+-- ウィンドウの幅が前回と同じなのにサイドバーの幅だけ変わっていれば、境目のドラッグとみなしてその幅を覚える
+local holding_sidebar_width = false
+
+local function hold_sidebar_width(window, tab)
+  -- window-resized と update-status は perform_action の完了を待つ間に入れ替わって動く。
+  -- 両方が同じ古い幅から差分を足すと二重に動くので、直している間に来た呼び出しは捨てる
+  if holding_sidebar_width then
+    return
+  end
+  local sidebar, width = sidebar_with_width(tab)
+  if sidebar == nil then
+    return
+  end
+  if tab_is_zoomed(tab) then
+    -- 出し直したときに配り直された幅を、ドラッグと取り違えないため
+    width.seen_tab = 0
+    return
+  end
+  local tab_cols = tab:get_size().cols
+  local cols = sidebar:get_dimensions().cols
+  if tab_cols == width.seen_tab then
+    if cols ~= width.seen_cols then
+      width.cols = cols
+    end
+  elseif cols ~= width.cols then
+    -- AdjustPaneSize は渡したペインではなく前面のペインから境目を探す。
+    -- 区画はサイドバーと tmux 側の 2 つだけなので、どちらが前面でも同じ境目が動く
+    local delta = width.cols - cols
+    holding_sidebar_width = true
+    local ok, err = pcall(function()
+      window:perform_action(
+        wezterm.action.AdjustPaneSize({ delta > 0 and "Right" or "Left", math.abs(delta) }),
+        sidebar
+      )
+    end)
+    holding_sidebar_width = false
+    if not ok then
+      wezterm.log_error("agentower sidebar: " .. tostring(err))
+      return
+    end
+    cols = sidebar:get_dimensions().cols
+  end
+  width.seen_tab = tab_cols
+  width.seen_cols = cols
+end
+
+wezterm.on("window-resized", function(window, _pane)
+  hold_sidebar_width(window, window:active_tab())
+end)
+
+-- 境目のドラッグを知らせるイベントは無い。update-status はドラッグや画面の更新のおよそ 1 秒後に起きる
+wezterm.on("update-status", function(window, _pane)
+  hold_sidebar_width(window, window:active_tab())
+end)
+
 local function open_agentower_sidebar(pane)
-  pane:split({
+  local sidebar = pane:split({
     direction = "Left",
     top_level = true,
     size = AGENTOWER_SIDEBAR_COLS,
@@ -203,10 +293,11 @@ local function open_agentower_sidebar(pane)
     -- 追従する tmux クライアントを tty で教える。tmux に最後に使われたクライアントを聞くと、別のウィンドウの tmux を指すことがある
     set_environment_variables = { AGENTOWER_CLIENT_TTY = pane:get_tty_name() },
   })
+  remember_new_sidebar(sidebar)
 end
 
 -- Cmd+E: 表示と非表示。閉じずに tmux 側をズームして隠すので、出し直したときも一覧の状態はそのまま
-local function toggle_agentower_sidebar(_window, pane)
+local function toggle_agentower_sidebar(window, pane)
   local tab = pane:tab()
   local sidebar = find_agentower_sidebar(tab)
   if sidebar == nil then
@@ -214,6 +305,7 @@ local function toggle_agentower_sidebar(_window, pane)
     pane:activate()
   elseif tab_is_zoomed(tab) then
     tab:set_zoomed(false)
+    hold_sidebar_width(window, tab)
   else
     -- ズームは前面のペインに掛かるので、サイドバーにいるときは tmux 側へ移ってから掛ける
     if sidebar:pane_id() == pane:pane_id() then
@@ -224,13 +316,14 @@ local function toggle_agentower_sidebar(_window, pane)
 end
 
 -- Cmd+Shift+E: サイドバーと tmux 側の間でフォーカスを移す。無ければ開き、隠れていれば出してから移る
-local function focus_agentower_sidebar(_window, pane)
+local function focus_agentower_sidebar(window, pane)
   local tab = pane:tab()
   local sidebar = find_agentower_sidebar(tab)
   if sidebar == nil then
     open_agentower_sidebar(pane)
   elseif tab_is_zoomed(tab) then
     tab:set_zoomed(false)
+    hold_sidebar_width(window, tab)
     sidebar:activate()
   elseif sidebar:pane_id() == pane:pane_id() then
     focus_other_pane(sidebar)
