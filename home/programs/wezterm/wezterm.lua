@@ -332,6 +332,41 @@ local function focus_agentower_sidebar(window, pane)
   end
 end
 
+-- Cmd+] / Cmd+[: tmux.conf の User0 / User1 に当たるキー列を tmux へ送り、Agentower の一覧の次 / 前のエージェントへ移る。
+-- ここで agentower を直接呼ばずに tmux を通すのは、popup の表示中に捨てることと、押しっぱなしで 1 回ずつ進むことを tmux が受け持つため
+local function step_agentower(sequence)
+  return function(window, pane)
+    local target = pane
+    if is_agentower_sidebar(pane) then
+      for _, p in ipairs(pane:tab():panes()) do
+        if p:pane_id() ~= pane:pane_id() then
+          target = p
+          break
+        end
+      end
+    end
+    -- tmux のクライアントでないペインに送ると、シェルにキー列がそのまま入る
+    local tty = target:get_tty_name()
+    if tty == nil then
+      return
+    end
+    local is_client = false
+    for client_tty in (tmux({ "list-clients", "-F", "#{client_tty}" }) or ""):gmatch("[^\r\n]+") do
+      if client_tty == tty then
+        is_client = true
+        break
+      end
+    end
+    if not is_client then
+      return
+    end
+    window:perform_action(wezterm.action.SendString(sequence), target)
+    if target:pane_id() ~= pane:pane_id() then
+      target:activate()
+    end
+  end
+end
+
 wezterm.on("user-var-changed", function(_window, pane, name, _value)
   if name == "agentower_jumped" then
     focus_other_pane(pane)
@@ -465,6 +500,16 @@ return {
       key = "e",
       mods = "SUPER|SHIFT",
       action = wezterm.action_callback(focus_agentower_sidebar),
+    },
+    {
+      key = "]",
+      mods = "SUPER",
+      action = wezterm.action_callback(step_agentower("\x1b[5;30012~")),
+    },
+    {
+      key = "[",
+      mods = "SUPER",
+      action = wezterm.action_callback(step_agentower("\x1b[5;30013~")),
     },
     {
       key = "v",

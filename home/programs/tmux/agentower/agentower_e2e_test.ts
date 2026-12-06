@@ -5458,3 +5458,89 @@ test("S124: opening Agentower without a PR cache starts a background fetch", asy
     await teardown();
   }
 });
+
+// The user keys tmux.conf binds for WezTerm's Cmd+] / Cmd+[, taken from the
+// real file so the scenario runs the shipped lines; only the binary and the
+// log are pointed at the sandbox.
+async function loadStepBindings(): Promise<string> {
+  const conf = await readFile(
+    join(import.meta.dirname, "../config/tmux.conf"),
+    "utf8",
+  );
+  const lines = conf.split("\n").filter((line) =>
+    /^set -s user-keys\[[01]\] /.test(line) ||
+    /^bind-key -n User[01] /.test(line)
+  );
+  assertEquals(lines.length, 4, lines.join("\n"));
+  const bin = process.env.AGENTOWER_E2E_BIN ??
+    join(import.meta.dirname, "agentower-main.ts");
+  const log = join(await sandboxHomePath(), "agentower-step.log");
+  const dir = await mkdtemp("/tmp/agentower-e2e-step-");
+  const path = join(dir, "step.conf");
+  await writeFile(
+    path,
+    lines.map((line) =>
+      line
+        .replaceAll("~/.local/share/agentower/agentower", bin)
+        .replaceAll("~/Library/Logs/agentower-step.log", log)
+    ).join("\n") + "\n",
+  );
+  await tmux(["source-file", path]);
+  return log;
+}
+
+const STEP_NEXT = "\x1b[5;30012~";
+const STEP_PREV = "\x1b[5;30013~";
+
+// S125: Cmd+] / Cmd+[ arrive as user keys on the client that pressed them and
+// move it along the agent panes in list order: from a shell session to the
+// first agent after it, through a labeled one, across sessions, wrapping at
+// both ends; a burst of two presses moves two steps; with a popup open the key
+// does nothing.
+test("S125: user keys step the pressing client through agent panes", async () => {
+  await setupServer();
+  try {
+    const paneA = await createClaudePane({ status: "running", prompt: "a" });
+    const paneB = await createClaudePane({
+      status: "idle",
+      prompt: "b",
+      sessionId: "s125b",
+      userLabel: "review",
+      userLabelSession: "s125b",
+    });
+    const paneC = await createClaudePane({ status: "waiting", prompt: "c" });
+    await tmux(["new-session", "-d", "-s", "zz", "-x", "200", "-y", "50"]);
+    await tmux(["move-window", "-s", paneC, "-t", "zz:"]);
+    await createAwaySession();
+    const log = await loadStepBindings();
+    const { clientName, hostPane } = await attachClient("away");
+    const press = async (seq: string, want: string) => {
+      await sendBurst(hostPane, seq);
+      const view = await waitForClientPane(clientName, want);
+      const err = await readFile(log, "utf8").catch(() => "");
+      assertEquals(view.pane, want, err);
+    };
+
+    await press(STEP_NEXT, paneA);
+    await press(STEP_NEXT, paneB);
+    await press(STEP_NEXT, paneC);
+    assertEquals((await clientView(clientName)).session, "zz");
+    await press(STEP_NEXT, paneA);
+    await press(STEP_PREV, paneC);
+
+    await press(STEP_NEXT + STEP_NEXT, paneB);
+    await new Promise((r) => setTimeout(r, 500));
+    assertEquals((await clientView(clientName)).pane, paneB);
+
+    tmux(["display-popup", "-c", clientName, "-E", "cat"]).catch(() => {});
+    await new Promise((r) => setTimeout(r, 500));
+    await sendBurst(hostPane, STEP_NEXT);
+    await new Promise((r) => setTimeout(r, 1000));
+    assertEquals((await clientView(clientName)).pane, paneB);
+    await tmux(["display-popup", "-C", "-c", clientName]);
+
+    await press(STEP_NEXT, paneC);
+  } finally {
+    await teardown();
+  }
+});
