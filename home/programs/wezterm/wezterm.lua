@@ -511,6 +511,17 @@ return {
       mods = "SUPER",
       action = wezterm.action_callback(step_agentower("\x1b[5;30013~")),
     },
+    -- ブラウザのタブ切り替えと同じ Shift 付きでも動かす。Shift 付きは IME へ回り修飾キーが外れて "]" だけが届くので、IME の前に照合される物理キーで割り当てる
+    {
+      key = "phys:RightBracket",
+      mods = "SUPER|SHIFT",
+      action = wezterm.action_callback(step_agentower("\x1b[5;30012~")),
+    },
+    {
+      key = "phys:LeftBracket",
+      mods = "SUPER|SHIFT",
+      action = wezterm.action_callback(step_agentower("\x1b[5;30013~")),
+    },
     {
       key = "v",
       mods = "SUPER",
