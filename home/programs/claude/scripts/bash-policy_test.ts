@@ -201,7 +201,7 @@ test("the breaker-only refusal does not apply to the main session or another age
       agent_type: "code-reviewer",
     }]
   ) {
-    const { code, stderr } = await asAgent("tmux kill-server", agent);
+    const { code, stderr } = await asAgent("tmux list-panes", agent);
     assertEquals(code, 0, `${JSON.stringify(agent)}: ${stderr}`);
   }
 });
@@ -566,4 +566,75 @@ test("ownTranscript: a subagent reads its own transcript beside the session's", 
     "/p/s1/subagents/agent-a7.jsonl",
   );
   assertEquals(ownTranscript({ agent_id: "a7" }), undefined);
+});
+
+// --- tmux on the user's server, every session ---
+
+async function userTmux(command: string): Promise<string | null> {
+  const { getSegments } = await import("./shell-utils.ts");
+  const { userTmuxRefusal } = await import("./bash-policy.ts");
+  return userTmuxRefusal(await getSegments(command));
+}
+
+// The three past mistakes this check exists for, in the shape they were typed.
+test("userTmuxRefusal: refuses the past mistakes on the user's server", async () => {
+  for (
+    const command of [
+      // a cleanup that reached the user's server through the inherited TMUX
+      "TMUX_TMPDIR=/tmp/sandbox tmux kill-server",
+      // an id that came back empty, so -t named the current window
+      'w=$(tmux new-window -d -P -F "#{window_id}" -x 152) && tmux capture-pane -p -t "$w"; tmux kill-window -t "$w"',
+      // a client of the user's server attached from a sandbox pane, then moved
+      'tmux -L sandbox -f /dev/null new-session -d -s outer -x 150 -y 40 "env -u TMUX tmux attach -t 0"',
+    ]
+  ) {
+    const refusal = await userTmux(command);
+    assertStringIncludes(refusal ?? "", "tmux -L <name>", command);
+  }
+});
+
+test("userTmuxRefusal: refuses aliases, prefixes, wrappers and later commands", async () => {
+  for (
+    const command of [
+      "tmux killw -t 3",
+      "tmux kill-p",
+      "tmux -L default switch-client -t %1",
+      "tmux -S /private/tmp/tmux-501/default kill-pane",
+      "env -u TMUX timeout 5 tmux selectw -t 1",
+      "bash -c 'tmux send-keys -t %3 q'",
+      String.raw`tmux list-panes \; kill-server`,
+      "tmux -L sandbox run-shell 'tmux detach-client'",
+    ]
+  ) {
+    assertEquals((await userTmux(command)) !== null, true, command);
+  }
+});
+
+test("userTmuxRefusal: lets reads, reloads and private sockets through", async () => {
+  for (
+    const command of [
+      "tmux list-clients -F '#{client_tty}'",
+      "tmux display -p '#{socket_path}'",
+      "tmux show -s user-keys",
+      'TMUX="" tmux source-file ~/.config/tmux/tmux.conf',
+      "tmux set-environment -g LLM_WIKI_VAULT_ROOT /tmp/v",
+      "tmux -L sandbox kill-server",
+      "tmux -S /tmp/x/sock kill-window -t 1",
+      "tmux -S /tmp/xs-AbC/tmux-501/default kill-server",
+      "tmux -L sandbox send-keys -t outer -H 1b 5b",
+      "tmux -L sandbox new-session -d -s o 'env -u TMUX tmux -L inner attach'",
+      "echo tmux kill-server",
+    ]
+  ) {
+    assertEquals(await userTmux(command), null, command);
+  }
+});
+
+test("entry point: the main session's kill-server on the user's server exits 2", async () => {
+  const { code, stderr } = await invokeHook({
+    tool_name: "Bash",
+    tool_input: { command: "tmux kill-server" },
+  });
+  assertEquals(code, 2);
+  assertStringIncludes(stderr, "tmux kill-server without a global -L or -S");
 });

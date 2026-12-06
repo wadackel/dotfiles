@@ -41,6 +41,7 @@ Example: `/Users/foo/github.com/bar` → `-Users-foo-github-com-bar`
 `bash-policy.ts` evaluates all Bash commands as a global `PreToolUse` hook.
 - **Blocking behavior**: exit 2 → command not executed → stderr returned to Claude as error feedback → self-correction
 - **Global rules**: `~/.claude/scripts/bash-policy.yaml`, currently `rules: []`. The `breaker-reviewer` and `exploratory-session` restrictions (see Agents) are in `bash-policy.ts` itself, so they stay active with no YAML rules
+- **The user's tmux, every session**: `userTmuxRefusal` refuses a tmux that reaches the user's server (no global `-L` / `-S`, or one naming `default` or `/tmp/tmux-<uid>/default`) with a command that ends or changes what they see (`kill-*`, `attach`, `switch-client`, `select-window`, `send-keys`, `respawn-*`, `display-popup`, layout moves; aliases and prefixes resolve as tmux resolves them), also inside the shell command a tmux call is given to run. Reads, `source-file` and `set-environment` pass. A written rule did not stop three such mistakes: a cleanup `kill-server` through the inherited `TMUX`, a `kill-window` on an id that came back empty, and a client attached to the user's server from a sandbox pane that moved the user's own clients. Only a command that names `tmux` is parsed for it
 - **Project rules**: Create `.claude/bash-policy.yaml` and it will be auto-loaded by searching upward from `cwd` (already in global gitignore)
 - **Rule format**: YAML with `pattern: "npx *"` + `message: "..."` (glob matching)
 

@@ -129,6 +129,133 @@ function tmuxReachesDefault(
   return true;
 }
 
+// tmux's commands as `tmux list-commands` prints them (next-3.8): each name with its
+// alias. tmux takes an alias, a full name, or a prefix that only one name starts with.
+const TMUX_COMMAND_LIST =
+  "attach-session attach,bind-key bind,break-pane breakp,capture-pane capturep,choose-buffer,choose-client,choose-tree,clear-history clearhist,clear-prompt-history clearphist,clock-mode,command-prompt,confirm-before confirm,copy-mode,customize-mode,delete-buffer deleteb,detach-client detach,display-menu menu,display-message display,display-popup popup,display-panes displayp,find-window findw,has-session has,if-shell if,join-pane joinp,kill-pane killp,kill-server,kill-session,kill-window killw,last-pane lastp,last-window last,link-window linkw,list-buffers lsb,list-clients lsc,list-commands lscm,list-keys lsk,list-panes lsp,list-sessions ls,list-windows lsw,load-buffer loadb,lock-client lockc,lock-server lock,lock-session locks,move-pane movep,move-window movew,new-pane newp,new-session new,new-window neww,next-layout nextl,next-window next,paste-buffer pasteb,pipe-pane pipep,previous-layout prevl,previous-window prev,refresh-client refresh,rename-session rename,rename-window renamew,resize-pane resizep,resize-window resizew,respawn-pane respawnp,respawn-window respawnw,rotate-window rotatew,run-shell run,save-buffer saveb,select-layout selectl,select-pane selectp,select-window selectw,send-keys send,send-prefix,server-access,set-buffer setb,set-environment setenv,set-hook,set-option set,set-window-option setw,show-buffer showb,show-environment showenv,show-hooks,show-messages showmsgs,show-options show,show-prompt-history showphist,show-window-options showw,source-file source,split-window splitw,start-server start,suspend-client suspendc,swap-pane swapp,swap-window swapw,switch-client switchc,switch-mode,unbind-key unbind,unlink-window unlinkw,wait-for wait";
+const TMUX_NAMES: string[] = [];
+const TMUX_ALIASES = new Map<string, string>();
+for (const entry of TMUX_COMMAND_LIST.split(",")) {
+  const [name, alias] = entry.split(" ");
+  TMUX_NAMES.push(name);
+  if (alias) TMUX_ALIASES.set(alias, name);
+}
+
+/** The tmux command a word names, or null where tmux itself would refuse it. */
+function tmuxCommand(word: string): string | null {
+  if (TMUX_NAMES.includes(word)) return word;
+  const alias = TMUX_ALIASES.get(word);
+  if (alias) return alias;
+  const matches = TMUX_NAMES.filter((name) => name.startsWith(word));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+// Commands that end what the user sees in their tmux or change it under them.
+// Reads, source-file and set-environment stay allowed for the main session.
+const USER_TMUX_REFUSED = new Set([
+  "kill-server",
+  "kill-session",
+  "kill-window",
+  "kill-pane",
+  "attach-session",
+  "detach-client",
+  "switch-client",
+  "select-window",
+  "select-pane",
+  "last-window",
+  "last-pane",
+  "next-window",
+  "previous-window",
+  "send-keys",
+  "send-prefix",
+  "respawn-pane",
+  "respawn-window",
+  "display-popup",
+  "display-menu",
+  "swap-pane",
+  "swap-window",
+  "move-pane",
+  "move-window",
+  "join-pane",
+  "break-pane",
+  "unlink-window",
+  "rotate-window",
+  "resize-pane",
+  "resize-window",
+  "select-layout",
+]);
+// The user's server under -S; a sandbox's own `tmux-<uid>/default` (exploratory-testing's) is not it.
+const USER_SOCKET = /^(\/private)?\/tmp\/tmux-\d+\/default$/;
+// Commands whose trailing words are a shell command tmux runs.
+const TMUX_SHELL_COMMANDS = new Set([
+  "new-session",
+  "new-window",
+  "new-pane",
+  "split-window",
+  "respawn-pane",
+  "respawn-window",
+  "display-popup",
+  "run-shell",
+  "if-shell",
+  "pipe-pane",
+]);
+
+/** Each command of a tmux call, split at `;`: its index in `args` and its name. */
+function tmuxCommands(args: string[]): { at: number; name: string | null }[] {
+  let i = 0;
+  while (i < args.length && args[i].startsWith("-") && args[i] !== "--") {
+    if (TMUX_ARG_OPTIONS.has(args[i])) i++;
+    i++;
+  }
+  if (args[i] === "--") i++;
+  const commands: { at: number; name: string | null }[] = [];
+  let start = i;
+  for (let j = i; j <= args.length; j++) {
+    if (j === args.length || args[j] === ";") {
+      if (start < j) {
+        commands.push({ at: start, name: tmuxCommand(args[start]) });
+      }
+      start = j + 1;
+    }
+  }
+  return commands;
+}
+
+/**
+ * Every session, the main one included: a tmux that reaches the user's server and
+ * ends or changes what they see. A written rule did not stop three of these: a
+ * cleanup kill-server that reached the user's server through the inherited TMUX,
+ * a kill-window on an id that came back empty and named the current window, and a
+ * client attached to the user's server from a sandbox pane, which moved the user's
+ * own clients of that session. The shell command tmux is given to run is read too.
+ */
+export function userTmuxRefusal(segments: string[]): Promise<string | null> {
+  const decide: Decide = async (head, words) => {
+    if (head !== "tmux") return null;
+    const args = words.slice(1);
+    const reachesUser = tmuxReachesDefault(args, (p) => !USER_SOCKET.test(p));
+    for (const { at, name } of tmuxCommands(args)) {
+      if (!name) continue;
+      if (reachesUser && USER_TMUX_REFUSED.has(name)) {
+        return `tmux ${name} without a global -L or -S ends or changes what the user sees in their tmux; run it on a private socket (tmux -L <name> ${name} ...), or ask the user to run it themselves`;
+      }
+      if (!TMUX_SHELL_COMMANDS.has(name)) continue;
+      for (let j = at + 1; j < args.length; j++) {
+        if (args[j].startsWith("-") || args[j] === ";") {
+          continue;
+        }
+        const inner = await refusalIn(
+          await getSegments(unquote(args.slice(j).join(" "))),
+          decide,
+        );
+        if (inner) return inner;
+      }
+    }
+    return null;
+  };
+  return refusalIn(segments, decide);
+}
+
 type Decide = (
   head: string,
   words: string[],
@@ -578,6 +705,14 @@ if (import.meta.main) {
           `Blocked: ${command}`,
         ].join("\n"),
       );
+      process.exit(2);
+    }
+  }
+
+  if (/\btmux\b/.test(command)) {
+    const refusal = await userTmuxRefusal(await getSegments(command));
+    if (refusal) {
+      console.error([`[bash-policy] ${refusal}`, `Blocked: ${command}`].join("\n"));
       process.exit(2);
     }
   }
