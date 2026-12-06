@@ -1,6 +1,6 @@
 import { assertEquals } from "@std/assert";
 import { test } from "bun:test";
-import { stepTarget } from "./step.ts";
+import { isFollower, stepTarget } from "./step.ts";
 
 // Every pane in list-panes -a order; a, c, e are agents.
 const ORDER = ["sh1", "a", "sh2", "c", "sh3", "e"];
@@ -32,4 +32,12 @@ test("stepTarget has nowhere to go with no other agent", () => {
   assertEquals(stepTarget(ORDER, new Set(["a"]), "a", 1), null);
   assertEquals(stepTarget(ORDER, new Set(["a"]), "sh2", 1), "a");
   assertEquals(stepTarget([], new Set(), "x", -1), null);
+});
+
+test("isFollower picks the sidebar and the dashboard, not the popup", () => {
+  assertEquals(isFollower("/Users/u/.local/share/agentower/agentower --sidebar"), true);
+  assertEquals(isFollower("bun /x/agentower-main.ts --dashboard"), true);
+  assertEquals(isFollower("/Users/u/.local/share/agentower/agentower"), false);
+  assertEquals(isFollower("/Users/u/.local/share/agentower/agentower --next /dev/ttys0 %1"), false);
+  assertEquals(isFollower("vim --sidebar-notes"), false);
 });

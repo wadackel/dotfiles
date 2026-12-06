@@ -40,6 +40,26 @@ async function tmux(args: string[]): Promise<string> {
   return stdout;
 }
 
+// The sidebar and the dashboard follow their client on a one-second tick;
+// SIGURG has them read it now. Its default action is to ignore, so one started
+// from an older binary without the handler is not killed by it.
+export function isFollower(args: string): boolean {
+  return /agentower/.test(args) && /\s--(sidebar|dashboard)(\s|$)/.test(args);
+}
+
+async function nudgeFollowers(): Promise<void> {
+  const ps = await run("ps", ["-A", "-o", "pid=,args="]);
+  for (const line of ps.stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match || !isFollower(match[2])) continue;
+    try {
+      process.kill(Number(match[1]), "SIGURG");
+    } catch {
+      // gone since ps, or another user's
+    }
+  }
+}
+
 export async function runStep(argv: string[]): Promise<number> {
   const step = argv.includes("--prev") ? -1 : 1;
   const [clientTty, fromPane] = argv.filter((arg) => !arg.startsWith("--"));
@@ -81,5 +101,6 @@ export async function runStep(argv: string[]): Promise<number> {
     "-t",
     target,
   ]);
+  await nudgeFollowers();
   return 0;
 }

@@ -1408,6 +1408,30 @@ function App({
     startPrFetchIfDue(prCacheRef.current);
   }, []);
 
+  // A tick reads the client before its slow reads finish, so its answer can
+  // be older than one a SIGURG read got since; the later-started read wins.
+  const clientReads = useRef({ started: 0, applied: 0 });
+  const applyClientPane = (read: number, pane: string | null) => {
+    if (read < clientReads.current.applied) return;
+    clientReads.current.applied = read;
+    setClientPane(pane);
+  };
+  // `--next` / `--prev` (step.ts) send SIGURG once they have moved a client,
+  // so the selection follows at once instead of at the next tick.
+  useEffect(() => {
+    if (!clientFollow) return;
+    const onStep = () => {
+      const read = ++clientReads.current.started;
+      readClientPane(clientFollow)
+        .then((pane) => applyClientPane(read, pane))
+        .catch(() => {});
+    };
+    process.on("SIGURG", onStep);
+    return () => {
+      process.off("SIGURG", onStep);
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -1415,6 +1439,7 @@ function App({
     // no out-of-order overwrite, and errors do not break the loop.
     const tick = async () => {
       const started = performance.now();
+      const clientRead = ++clientReads.current.started;
       try {
         const { rows: r, free: nextFree } = await fetchPanes(
           screenRef.current === "free",
@@ -1464,7 +1489,7 @@ function App({
           if (nextFree) setFree(nextFree);
           setTaskProgressMap(new Map(entries));
           if (nextUsages) setUsages(nextUsages);
-          setClientPane(nextClientPane);
+          applyClientPane(clientRead, nextClientPane);
         }
       } catch (e) {
         console.error("agentower: fetchPanes tick failed:", e);

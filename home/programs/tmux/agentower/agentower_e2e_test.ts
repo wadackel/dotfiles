@@ -5544,3 +5544,49 @@ test("S125: user keys step the pressing client through agent panes", async () =>
     await teardown();
   }
 });
+
+// S126: a sidebar moves its selection as soon as Cmd+] has moved its client,
+// rather than at its next one-second tick: `--next` signals it once the
+// switch is done. Each of three presses has to land well inside a tick, which
+// polling alone meets only by chance.
+test("S126: sidebar follows a user-key step without waiting for its tick", async () => {
+  await setupServer(SIDEBAR);
+  try {
+    const paneA = await createClaudePane({ status: "running", prompt: "row-a-S126" });
+    await createClaudePane({ status: "running", prompt: "row-b-S126" });
+    await createClaudePane({ status: "running", prompt: "row-c-S126" });
+    await createAwaySession();
+    await loadStepBindings();
+    const { clientName, hostPane } = await attachClient("away");
+    const clientTty = (await tmux([
+      "display-message",
+      "-c",
+      clientName,
+      "-p",
+      "#{client_tty}",
+    ])).trim();
+    await showOnClient(clientName, paneA);
+    const agentower = await spawnAgentower({
+      args: ["--sidebar"],
+      env: { AGENTOWER_CLIENT_TTY: clientTty },
+    });
+    await waitFor(agentower, sidebarSelectedIncludes("row-a-S126"));
+    await new Promise((r) => setTimeout(r, 1500));
+
+    const took: number[] = [];
+    for (const row of ["row-b-S126", "row-c-S126", "row-a-S126"]) {
+      const started = Date.now();
+      await sendBurst(hostPane, STEP_NEXT);
+      await waitFor(agentower, sidebarSelectedIncludes(row), 3000);
+      took.push(Date.now() - started);
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    console.error(`S126 follow ms: ${took.join(", ")}`);
+    assertEquals(took.every((ms) => ms < 450), true, `follow ms: ${took}`);
+
+    await sendKey(agentower, "q");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
