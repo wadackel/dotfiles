@@ -354,7 +354,7 @@ export interface BackgroundProbe {
   // Keyed by the background task id from the Stop payload.
   shells: ReadonlyMap<string, ShellProbe>;
   // The next fire time (epoch seconds) per cron id, for the schedules that
-  // parsed.
+  // parsed; Infinity for one that never fires (`0 0 31 2 *`).
   cronNextSec: ReadonlyMap<string, number>;
 }
 export const NO_PROBE: BackgroundProbe = {
@@ -411,7 +411,7 @@ function leftForUser(p: ShellProbe): boolean {
 
 // A question at the end of the turn wants the user even while work runs on.
 function asksUser(message: string): boolean {
-  return /[?？][\s*_`」』)）]*$/.test(message);
+  return /[?？][\s*_`」』)）"'。]*$/.test(message);
 }
 
 // How one background task or cron was judged at Stop. It goes to the hook log
@@ -501,6 +501,8 @@ export function backgroundDecisions(
         why: "schedule not parsed",
         untilSec: nowSec + CRON_HORIZON_SECONDS,
       });
+    } else if (next === Infinity) {
+      out.push({ ...base, counted: false, why: "never fires", untilSec: null });
     } else if (next > nowSec + CRON_HORIZON_SECONDS) {
       out.push({ ...base, counted: false, why: "fires later", untilSec: null });
     } else {
@@ -806,6 +808,7 @@ function statusEventOps(
         const endWait: Op[] = [
           { kind: "unset", key: "@pane_background" },
           { kind: "unset", key: "@pane_background_until" },
+          { kind: "unset", key: "@pane_wait_reason" },
         ];
         // A finished background task or another agent's message resumes the
         // turn through this event too; the row keeps the user's own prompt
@@ -931,6 +934,14 @@ function statusEventOps(
             if (state.status === "waiting" && state.waitReason === "question") {
               return [];
             }
+            const last = Number(state.lastActivityAt);
+            const fresh = Number.isFinite(last) && last > 0 &&
+              nowSec - last < SUBAGENT_STALE_SECONDS;
+            // It is raised after a minute without activity, so one that finds
+            // fresh activity on a running pane was raised before it: for the
+            // idle time a prompt just ended. A turn ended by Escape fires no
+            // Stop, and its last activity is a minute old by then.
+            if (state.status === "running" && fresh) return [];
             if (count(state.subagents) === 0) {
               return [
                 { kind: "set", key: "@pane_status", value: "waiting" },
@@ -943,9 +954,6 @@ function statusEventOps(
             // unconditional overwrite was the accidental recovery path for
             // exactly that leak. Keep the recovery: no recent activity means
             // the list is a ghost — discard it and fall through to waiting.
-            const last = Number(state.lastActivityAt);
-            const fresh = Number.isFinite(last) && last > 0 &&
-              nowSec - last < SUBAGENT_STALE_SECONDS;
             if (fresh) return [];
             return [
               { kind: "unset", key: "@pane_subagents" },
@@ -1181,9 +1189,11 @@ function statusEventOps(
         // No main-agent resume here — but a subagent starting while the pane
         // sits at idle (or idle-prompt waiting) is pane-level activity, so
         // recover via subagentActivityStatusOps. A permission wait survives.
+        // Without an agent_id no SubagentStop or tool event could ever match
+        // the entry, and it would hold every later Stop at running.
+        const id = str(data.agent_id);
+        if (!id) return [];
         const type = str(data.agent_type) || "subagent";
-        const id = str(data.agent_id) ||
-          crypto.randomUUID().slice(0, 8);
         const next = appendSubagent(state.subagents, type, id);
         return [
           ...subagentActivityStatusOps(state),
@@ -1264,6 +1274,10 @@ export interface RunContext {
   // How each background task and cron was judged, on Stop and on a
   // SubagentStop during a background wait; null on other events.
   background: BackgroundDecision[] | null;
+  // How the pane lock went, and how long the hook waited for it; null when
+  // the hook exited before reading the pane.
+  lock: LockResult | null;
+  lock_wait_ms: number | null;
 }
 
 export interface LogRecord {
@@ -1281,6 +1295,8 @@ export interface LogRecord {
   early_exit: EarlyExit;
   stdin_event_mismatch: boolean;
   background: BackgroundDecision[] | null;
+  lock: LockResult | null;
+  lock_wait_ms: number | null;
 }
 
 // Pure, for test. Values in `ops` are intentionally dropped — @pane_prompt and
@@ -1308,6 +1324,8 @@ export function buildLogRecord(
     early_exit: ctx.early_exit,
     stdin_event_mismatch: ctx.stdin_event_mismatch,
     background: ctx.background,
+    lock: ctx.lock,
+    lock_wait_ms: ctx.lock_wait_ms,
   };
 }
 
@@ -1572,7 +1590,10 @@ async function probeCrons(
         : {};
       try {
         const next = new Cron(str(cron.schedule), { paused: true }).nextRun();
-        if (next) out.set(str(cron.id), Math.floor(next.getTime() / 1000));
+        out.set(
+          str(cron.id),
+          next ? Math.floor(next.getTime() / 1000) : Infinity,
+        );
       } catch {
         // An unparsed schedule is counted for the cron horizon.
       }
@@ -1661,7 +1682,11 @@ async function readPaneState(pane: string): Promise<PaneState> {
       `claude-pane-status: tmux show-options failed: ${stderr.trim()}`,
     );
   }
-  const options = parseShowOptions(stdout);
+  return paneStateFrom(stdout);
+}
+
+export function paneStateFrom(showOptionsOutput: string): PaneState {
+  const options = parseShowOptions(showOptionsOutput);
   const get = (key: string) => (options.get(key) ?? "").trim();
   return {
     subagents: get("@pane_subagents"),
@@ -1675,6 +1700,124 @@ async function readPaneState(pane: string): Promise<PaneState> {
     backgroundUntil: get("@pane_background_until"),
     permissionAgents: get("@pane_permission_agents"),
   };
+}
+
+// --- Pane lock ---
+
+// Hooks of parallel subagents run at once, and each reads the options,
+// decides, and writes them back: unlocked, the later write undid the other's.
+// tmux holds the lock as an option `set -o` will not overwrite, so taking it
+// rides on the read and releasing it on the write; a lock file costs calls of
+// its own, and a killed holder of `wait-for -L` keeps it locked for good.
+// No `@pane_` prefix, so nothing that lists the pane's state sees it.
+export const LOCK_KEY = "@claude_pane_status_lock";
+// A holder is done in tens of milliseconds, a few hundred when it probes for
+// a SubagentStop during a background wait (a Stop probes before locking). A
+// holder a waiter has watched this long is stuck or a reused pid, and loses
+// the lock.
+const LOCK_WAIT_MS = 2000;
+// How often a waiter checks whether the holder is still alive.
+const LOCK_STALE_CHECK_MS = 200;
+// Past this a waiter goes ahead unlocked: the lock keeps changing hands, so
+// the pane is busy rather than stuck, and the hook must still end.
+const LOCK_GIVE_UP_MS = 3 * LOCK_WAIT_MS;
+
+export type LockResult = "held" | "timeout" | "unavailable";
+
+export function lockReadArgs(pane: string, token: string): string[] {
+  return [
+    "set",
+    "-p",
+    "-o",
+    "-t",
+    pane,
+    LOCK_KEY,
+    token,
+    ";",
+    "show-options",
+    "-p",
+    "-t",
+    pane,
+  ];
+}
+
+// Releases the lock only while `holder` still holds it: a holder whose lock
+// a waiter broke must not release the next one's.
+export function unlockArgs(pane: string, holder: string): string[] {
+  return [
+    "if-shell",
+    "-t",
+    pane,
+    "-F",
+    `#{==:#{${LOCK_KEY}},${holder}}`,
+    `set -t ${pane} -p -u ${LOCK_KEY}`,
+  ];
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as { code?: string }).code === "EPERM";
+  }
+}
+
+async function lockHolder(pane: string): Promise<string> {
+  const { code, stdout } = await run(
+    "tmux",
+    ["show-options", "-p", "-v", "-t", pane, LOCK_KEY],
+  );
+  const holder = stdout.trim();
+  return code === 0 && /^\d+$/.test(holder) ? holder : "";
+}
+
+async function lockAndReadState(
+  pane: string,
+): Promise<{ state: PaneState; lock: LockResult; waitedMs: number }> {
+  const start = Date.now();
+  let nextCheckMs = LOCK_STALE_CHECK_MS;
+  // The holder this waiter has watched, and since when. Breaking a live lock
+  // on the total wait instead let waiters queued behind one slow holder
+  // break each other's freshly taken locks in turn.
+  let watched = { holder: "", sinceMs: 0 };
+  for (;;) {
+    const { code, stdout, stderr } = await run(
+      "tmux",
+      lockReadArgs(pane, String(process.pid)),
+    );
+    const waitedMs = Date.now() - start;
+    if (code === 0) {
+      return { state: paneStateFrom(stdout), lock: "held", waitedMs };
+    }
+    // A gone pane or a stopped server fails the same call; the plain read
+    // reports it as it always has.
+    if (!stderr.includes("already set")) {
+      return {
+        state: await readPaneState(pane),
+        lock: "unavailable",
+        waitedMs,
+      };
+    }
+    if (waitedMs >= LOCK_GIVE_UP_MS) {
+      return { state: await readPaneState(pane), lock: "timeout", waitedMs };
+    }
+    if (waitedMs >= nextCheckMs) {
+      nextCheckMs = waitedMs + LOCK_STALE_CHECK_MS;
+      const holder = await lockHolder(pane);
+      if (holder !== watched.holder) watched = { holder, sinceMs: waitedMs };
+      // A hook killed while it held the lock (Claude Code's hook timeout)
+      // leaves it set.
+      if (
+        holder &&
+        (!processAlive(Number(holder)) ||
+          waitedMs - watched.sinceMs >= LOCK_WAIT_MS)
+      ) {
+        await tmuxRun(unlockArgs(pane, holder));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 5 + Math.random() * 15));
+  }
 }
 
 /**
@@ -1699,8 +1842,21 @@ export function chainSetArgs(pane: string, ops: Op[]): string[] {
   ]);
 }
 
-async function applyOps(pane: string, ops: Op[]): Promise<ApplyResult[]> {
-  const { code, stderr } = await tmuxRun(chainSetArgs(pane, ops));
+// With `unlock`, the lock is released in the same call; a failed call stops
+// before the release, so the caller releases it on its own then.
+async function applyOps(
+  pane: string,
+  ops: Op[],
+  unlock: boolean,
+): Promise<{ results: ApplyResult[]; released: boolean }> {
+  const args = chainSetArgs(pane, ops);
+  if (unlock) {
+    args.push(
+      ...(args.length ? [";"] : []),
+      ...unlockArgs(pane, String(process.pid)),
+    );
+  }
+  const { code, stderr } = await tmuxRun(args);
   if (code !== 0) {
     console.error(
       `claude-pane-status: tmux set failed (${
@@ -1708,9 +1864,12 @@ async function applyOps(pane: string, ops: Op[]): Promise<ApplyResult[]> {
       }): ${stderr}`,
     );
   }
-  return ops.map((op) =>
-    code === 0 ? { key: op.key, code } : { key: op.key, code, stderr }
-  );
+  return {
+    results: ops.map((op) =>
+      code === 0 ? { key: op.key, code } : { key: op.key, code, stderr }
+    ),
+    released: unlock && code === 0,
+  };
 }
 
 // --- Main ---
@@ -1729,7 +1888,10 @@ async function main(): Promise<void> {
     early_exit: null,
     stdin_event_mismatch: false,
     background: null,
+    lock: null,
+    lock_wait_ms: null,
   };
+  let locked = false;
 
   try {
     if (!ctx.argv_event) {
@@ -1787,27 +1949,41 @@ async function main(): Promise<void> {
       );
     }
 
-    const state = await readPaneState(tmuxPane);
+    // A Stop's ps and lsof do not depend on the pane, so they run before the
+    // lock is taken and keep the other hooks from waiting on them.
+    const stopProbe = ctx.argv_event === "Stop"
+      ? await probeBackground(hookData)
+      : null;
+    const { state, lock, waitedMs } = await lockAndReadState(tmuxPane);
+    locked = lock === "held";
+    ctx.lock = lock;
+    ctx.lock_wait_ms = waitedMs;
     ctx.pre_state = state;
-    const probed = ctx.argv_event === "Stop" ||
-      (ctx.argv_event === "SubagentStop" && inBackgroundWait(state));
-    const probe = probed ? await probeBackground(hookData) : NO_PROBE;
-    if (probed) {
+    const probe = stopProbe ??
+      (ctx.argv_event === "SubagentStop" && inBackgroundWait(state)
+        ? await probeBackground(hookData)
+        : null);
+    if (probe) {
       ctx.background = backgroundDecisions(
         hookData,
         probe,
         Math.floor(Date.now() / 1000),
       );
     }
-    const ops = eventToOps(ctx.argv_event, hookData, state, probe);
+    const ops = eventToOps(ctx.argv_event, hookData, state, probe ?? NO_PROBE);
     ctx.ops = ops;
     if (ops.length === 0) {
       ctx.early_exit = "no-ops";
       return;
     }
 
-    ctx.apply_results.push(...await applyOps(tmuxPane, ops));
+    const { results, released } = await applyOps(tmuxPane, ops, locked);
+    ctx.apply_results.push(...results);
+    if (released) locked = false;
   } finally {
+    if (locked && ctx.tmux_pane) {
+      await tmuxRun(unlockArgs(ctx.tmux_pane, String(process.pid)));
+    }
     await writeLogRecord(buildLogRecord(ctx, new Date(), process.pid));
   }
 }

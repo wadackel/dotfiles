@@ -1,8 +1,12 @@
 import { test } from "bun:test";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { run } from "../../agents/lib/proc.ts";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   appendSubagent,
+  backgroundDecisions,
   backgroundWait,
   buildLogRecord,
   chainSetArgs,
@@ -14,6 +18,7 @@ import {
   extractToolSubject,
   formatElapsed,
   hasSubagent,
+  LOCK_KEY,
   matchShells,
   NO_PROBE,
   type PaneState,
@@ -21,10 +26,12 @@ import {
   parseListeners,
   parseProcRows,
   parseShowOptions,
+  probeBackground,
   removeSubagent,
   type RunContext,
   selfHealOps,
   type ShellProbe,
+  unlockArgs,
 } from "./claude-pane-status.ts";
 import {
   ALL_PANE_OPTIONS_FOR_CLAUDE as ALL_PANE_OPTIONS,
@@ -2511,6 +2518,8 @@ function baseCtx(): RunContext {
     early_exit: null,
     stdin_event_mismatch: false,
     background: null,
+    lock: null,
+    lock_wait_ms: null,
   };
 }
 
@@ -2705,6 +2714,7 @@ test("Phase B.1 fixture: UserPromptSubmit with prompt", () => {
     { kind: "set", key: "@pane_cwd", value: "/repo" },
     { kind: "unset", key: "@pane_background" },
     { kind: "unset", key: "@pane_background_until" },
+    { kind: "unset", key: "@pane_wait_reason" },
     { kind: "set", key: "@pane_status", value: "running" },
     { kind: "set", key: "@pane_started_at", value: "<NORMALIZED>" },
     { kind: "set", key: "@pane_last_activity_at", value: "<NORMALIZED>" },
@@ -3990,3 +4000,236 @@ test("permission wait: the idle prompt does not replace an open dialog", () => {
   );
   assertEquals(ops, []);
 });
+
+// --- Question marks, crons that never fire, SubagentStart without an id ---
+
+test("eventToOps: a question closed by a quote or 。 still waits for the user", () => {
+  for (const last of ['Shall I go on?"', "Shall I go on?'", "続けますか？。"]) {
+    const ops = eventToOps(
+      "Stop",
+      {
+        background_tasks: [{ id: "a1", type: "subagent", status: "running" }],
+        last_assistant_message: last,
+      },
+      stateWith({ status: "running" }),
+    );
+    const reason = ops.find((o) => o.key === "@pane_wait_reason");
+    assertEquals(reason?.kind === "set" ? reason.value : "", "question", last);
+  }
+});
+
+test("probeBackground + backgroundDecisions: a cron that never fires is not counted", async () => {
+  const data = {
+    session_crons: [
+      { id: "feb31", schedule: "0 0 31 2 *" },
+      { id: "past", schedule: "0 0 0 1 1 * 2020" },
+      { id: "broken", schedule: "not a cron" },
+    ],
+  };
+  const probe = await probeBackground(data);
+  assertEquals(probe.cronNextSec.get("feb31"), Infinity);
+  assertEquals(probe.cronNextSec.has("broken"), false);
+  const decisions = backgroundDecisions(data, probe, 100);
+  assertEquals(
+    decisions.map((d) => [d.id, d.counted, d.why]),
+    [
+      ["feb31", false, "never fires"],
+      ["past", false, "never fires"],
+      ["broken", true, "schedule not parsed"],
+    ],
+  );
+  assertEquals(
+    backgroundWait(
+      { session_crons: [data.session_crons[0]] },
+      probe,
+      100,
+    ),
+    null,
+  );
+});
+
+test("eventToOps: SubagentStart without agent_id registers nothing", () => {
+  assertEquals(
+    eventToOps(
+      "SubagentStart",
+      { session_id: "s1", agent_type: "general" },
+      stateWith({ status: "idle" }),
+    ),
+    [],
+  );
+});
+
+// --- idle_prompt raised before a prompt ---
+
+test("eventToOps: idle_prompt on a running pane with fresh activity → no-op", () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  assertEquals(
+    eventToOps(
+      "Notification",
+      { session_id: "s1", notification_type: "idle_prompt" },
+      stateWith({ status: "running", lastActivityAt: String(nowSec) }),
+    ),
+    [],
+  );
+});
+
+test("eventToOps: idle_prompt a minute after a turn ended by Escape → waiting", () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ops = eventToOps(
+    "Notification",
+    { session_id: "s1", notification_type: "idle_prompt" },
+    stateWith({ status: "running", lastActivityAt: String(nowSec - 61) }),
+  );
+  const reason = ops.find((o) => o.key === "@pane_wait_reason");
+  assertEquals(reason?.kind === "set" ? reason.value : "", "idle prompt");
+});
+
+test("eventToOps: UserPromptSubmit clears a wait reason left by idle_prompt", () => {
+  for (
+    const prompt of ["next", "<task-notification>done</task-notification>"]
+  ) {
+    const ops = eventToOps(
+      "UserPromptSubmit",
+      { session_id: "s1", prompt },
+      stateWith({ status: "waiting", waitReason: "idle prompt" }),
+    );
+    assertEquals(
+      ops.find((o) => o.key === "@pane_wait_reason")?.kind,
+      "unset",
+      prompt,
+    );
+  }
+});
+
+// --- Pane lock, against a real tmux ---
+
+const HOOK_SCRIPT = new URL("./claude-pane-status.ts", import.meta.url)
+  .pathname;
+
+async function withHookServer(
+  body: (
+    hook: (event: string, payload: object) => Promise<unknown>,
+    tmux: (...argv: string[]) => ReturnType<typeof run>,
+    pane: string,
+  ) => Promise<void>,
+): Promise<void> {
+  const server = `pane-lock-test-${process.pid}`;
+  const tmux = (...argv: string[]) => run("tmux", ["-L", server, ...argv]);
+  // HOME keeps the hook's log out of the real one.
+  const home = await mkdtemp(join(tmpdir(), "pane-lock-test-"));
+  assertEquals(
+    (await tmux("-f", "/dev/null", "new-session", "-d", "-s", "t")).code,
+    0,
+  );
+  try {
+    const info = (await tmux(
+      "display",
+      "-p",
+      "-t",
+      "t",
+      "#{pane_id} #{socket_path}",
+    )).stdout.trim();
+    const [pane, socket] = info.split(" ");
+    const hook = (event: string, payload: object) =>
+      run(HOOK_SCRIPT, [event], {
+        env: { TMUX_PANE: pane, TMUX: `${socket},1,0`, HOME: home },
+        stdin: JSON.stringify(payload),
+      });
+    await body(hook, tmux, pane);
+  } finally {
+    await tmux("kill-server");
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+test("hooks started at once keep every SubagentStart (real tmux)", async () => {
+  await withHookServer(async (hook, tmux, pane) => {
+    await tmux("set", "-p", "-t", pane, "@pane_status", "running");
+    await Promise.all(
+      ["ag1", "ag2", "ag3", "ag4"].map((id) =>
+        hook("SubagentStart", {
+          session_id: "s1",
+          agent_id: id,
+          agent_type: "general",
+        })
+      ),
+    );
+    const options = parseShowOptions(
+      (await tmux("show-options", "-p", "-t", pane)).stdout,
+    );
+    assertEquals(
+      (options.get("@pane_subagents") ?? "").split("|").sort(),
+      ["general:ag1", "general:ag2", "general:ag3", "general:ag4"],
+    );
+    assertEquals(options.has(LOCK_KEY), false);
+  });
+}, 30_000);
+
+test(
+  "a lock left by a dead hook is broken, and the event still lands (real tmux)",
+  async () => {
+    await withHookServer(async (hook, tmux, pane) => {
+      const dead = await run("sh", ["-c", "echo $$"]);
+      await tmux("set", "-p", "-t", pane, LOCK_KEY, dead.stdout.trim());
+      await tmux("set", "-p", "-t", pane, "@pane_status", "running");
+      await hook("SubagentStart", {
+        session_id: "s1",
+        agent_id: "ag1",
+        agent_type: "general",
+      });
+      const options = parseShowOptions(
+        (await tmux("show-options", "-p", "-t", pane)).stdout,
+      );
+      assertEquals(options.get("@pane_subagents"), "general:ag1");
+      assertEquals(options.has(LOCK_KEY), false);
+    });
+  },
+  30_000,
+);
+
+test(
+  "a lock a live process holds past the wait is broken, and the event still lands (real tmux)",
+  async () => {
+    await withHookServer(async (hook, tmux, pane) => {
+      // The test runner stands in for a stuck holder, or a reused pid.
+      await tmux("set", "-p", "-t", pane, LOCK_KEY, String(process.pid));
+      await tmux("set", "-p", "-t", pane, "@pane_status", "running");
+      await Promise.all(
+        ["ag1", "ag2", "ag3"].map((id) =>
+          hook("SubagentStart", {
+            session_id: "s1",
+            agent_id: id,
+            agent_type: "general",
+          })
+        ),
+      );
+      const options = parseShowOptions(
+        (await tmux("show-options", "-p", "-t", pane)).stdout,
+      );
+      assertEquals(
+        (options.get("@pane_subagents") ?? "").split("|").sort(),
+        ["general:ag1", "general:ag2", "general:ag3"],
+      );
+      assertEquals(options.has(LOCK_KEY), false);
+    });
+  },
+  30_000,
+);
+
+test("unlockArgs leaves a lock another holder took (real tmux)", async () => {
+  await withHookServer(async (_hook, tmux, pane) => {
+    await tmux("set", "-p", "-t", pane, LOCK_KEY, "999");
+    assertEquals((await tmux(...unlockArgs(pane, "123"))).code, 0);
+    assertEquals(
+      (await tmux("show-options", "-p", "-v", "-t", pane, LOCK_KEY)).stdout
+        .trim(),
+      "999",
+    );
+    await tmux(...unlockArgs(pane, "999"));
+    assertEquals(
+      parseShowOptions((await tmux("show-options", "-p", "-t", pane)).stdout)
+        .has(LOCK_KEY),
+      false,
+    );
+  });
+}, 30_000);
