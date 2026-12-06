@@ -476,9 +476,13 @@ export function insideByAncestry(
 
 // tmux expands formats in -s, -n and -c, and takes an argument ending in `;` for
 // a command separator, so a window named `build;` would fail the restore every
-// time it was retried.
+// time it was retried. A run of `#` before `[` is a style that tmux copies as it
+// is, so doubling that run too would add `#`s on every restore.
 export function escapeArg(value: string): string {
-  return value.replaceAll("#", "##").replace(/;$/, "\\;");
+  return value.replace(/#+(?![#[])/g, (run) => run + run).replace(
+    /;$/,
+    "\\;",
+  );
 }
 
 export function resumeCommand(agent: SnapshotAgent): string {

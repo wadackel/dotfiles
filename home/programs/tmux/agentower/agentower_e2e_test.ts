@@ -4531,38 +4531,63 @@ test("S104: floating panes are left out and the splits come back in their layout
   }
 });
 
-test("S105: a name with a backslash comes back as it was", async () => {
+test("S105: a name with a backslash or a style comes back as it was", async () => {
   await setupServer({ cols: 200, rows: 50 });
   try {
     await setupInner();
-    const window = (await innerTmux(
+    const [styled] = await makeDirs(["d#[d]"]);
+    const [session, window] = (await innerTmux(
       [
         "new-session",
         "-d",
         "-s",
-        "se\\ss",
+        "se\\ss#[s]",
         "-n",
-        "a\\b",
+        "a\\b#[b]",
+        "-c",
+        styled,
         "-P",
         "-F",
-        "#{window_id}",
+        "#{session_id} #{window_id}",
       ],
-    )).trim();
-    await innerTmux([
-      "set-option",
-      "-w",
+    )).trim().split(" ");
+    const second = (await innerTmux([
+      "new-window",
+      "-d",
       "-t",
-      window,
-      "automatic-rename",
-      "off",
-    ]);
+      `${session}:`,
+      "-n",
+      "##[b]x",
+      "-P",
+      "-F",
+      "#{window_id}",
+    ])).trim();
+    for (const id of [window, second]) {
+      await innerTmux([
+        "set-option",
+        "-w",
+        "-t",
+        id,
+        "automatic-rename",
+        "off",
+      ]);
+    }
     const names = "#{session_name}|#{window_name}";
     const before = await innerTmux(["list-windows", "-a", "-F", names]);
+    assertEquals(before.trim().split("\n"), [
+      "se\\\\ss#[s]|a\\\\b#[b]",
+      "se\\\\ss#[s]|##[b]x",
+    ]);
+    const paths = await paneList("#{window_name}|#{pane_current_path}");
     await saveAndKillInner();
 
     await restoreFromOuter();
 
     assertEquals(await innerTmux(["list-windows", "-a", "-F", names]), before);
+    assertEquals(
+      await paneList("#{window_name}|#{pane_current_path}"),
+      paths,
+    );
   } finally {
     await teardown();
   }

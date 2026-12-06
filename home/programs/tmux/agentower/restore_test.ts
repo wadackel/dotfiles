@@ -550,6 +550,16 @@ test("escapeArg: doubles # and escapes only a trailing ;", () => {
   assertEquals(escapeArg("mid;dle"), "mid;dle");
   assertEquals(escapeArg("plain"), "plain");
   assertEquals(escapeArg("#;"), "##\\;");
+  assertEquals(escapeArg("a#"), "a##");
+});
+
+test("escapeArg: leaves a run of # before [ as tmux copies it", () => {
+  assertEquals(escapeArg("#[b]x"), "#[b]x");
+  assertEquals(escapeArg("##[b]x"), "##[b]x");
+  assertEquals(escapeArg("###[b]x"), "###[b]x");
+  assertEquals(escapeArg("#[b]#{pid}"), "#[b]##{pid}");
+  assertEquals(escapeArg("##{pid}#[s]"), "####{pid}#[s]");
+  assertEquals(escapeArg("[#]"), "[##]");
 });
 
 test("resumeCommand: one command per agent", () => {
