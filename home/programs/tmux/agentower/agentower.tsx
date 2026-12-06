@@ -563,13 +563,13 @@ export function clampStep(step: number): SelectionResolver {
 
 async function tmuxRun(
   args: string[],
-): Promise<{ stdout: string; code: number }> {
+): Promise<{ stdout: string; stderr: string; code: number }> {
   const { code, stdout, stderr } = await run("tmux", args);
   if (code !== 0) {
     const errText = stderr.trim();
     if (errText) console.error(`tmux ${args[0]} failed: ${errText}`);
   }
-  return { stdout, code };
+  return { stdout, stderr, code };
 }
 
 // `code` is null for a child that died by a signal, the timeout included.
@@ -702,15 +702,27 @@ export async function readTaskProgressForRow(
 
 // Free windows are resolved only on request: each costs a git lookup, and the
 // popup's startup pays for nothing the first frame does not show.
+// `tmuxError` is what a failed `list-panes` printed (no server running, a
+// socket that cannot be reached), null when the list was read: no rows then
+// means no agent panes, which a failed read has not established.
 async function fetchPanes(
   withFree: boolean,
-): Promise<{ rows: PaneRow[]; free: FreeWindow[] | null }> {
-  const { stdout } = await tmuxRun([
+): Promise<
+  { rows: PaneRow[]; free: FreeWindow[] | null; tmuxError: string | null }
+> {
+  const { stdout, stderr, code } = await tmuxRun([
     "list-panes",
     "-a",
     "-F",
     PANE_SNAPSHOT_FORMAT,
   ]);
+  if (code !== 0) {
+    return {
+      rows: [],
+      free: withFree ? [] : null,
+      tmuxError: stderr.trim() || `tmux list-panes exited ${code}`,
+    };
+  }
   const snapshots = stdout.split("\n").flatMap((line) => {
     const snapshot = parsePaneSnapshot(line);
     return snapshot ? [snapshot] : [];
@@ -756,7 +768,7 @@ async function fetchPanes(
       entry.inRepo = await locate(entry.row);
     }),
   ]);
-  return { rows, free };
+  return { rows, free, tmuxError: null };
 }
 
 // The remote a checkout pushes to is read from files rather than through git,
@@ -844,7 +856,9 @@ async function writeAtomic(path: string, text: string): Promise<void> {
 }
 
 // One fetch at a time across every Agentower process. A lock older than a
-// minute belongs to a fetch that died and is taken over.
+// minute belongs to a fetch that died and is taken over, and so does one more
+// than a second ahead of the clock: it was left before the clock was set back,
+// and would otherwise hold every fetch off until the clock caught up.
 async function takeLock(path: string): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -853,7 +867,7 @@ async function takeLock(path: string): Promise<boolean> {
     } catch {
       try {
         const age = Date.now() - (await stat(path)).mtimeMs;
-        if (age < 60_000) return false;
+        if (age > -1000 && age < 60_000) return false;
         await rm(path, { force: true });
       } catch {
         // removed by its owner in the meantime: try again
@@ -956,8 +970,8 @@ function fetchTargets(
 }
 
 // `agentower --fetch-prs`: one GitHub query for every pane's PRs, written to
-// the cache the open Agentower processes read. A failed query keeps the last
-// good result and only moves attemptedAtSec.
+// the cache the open Agentower processes read. A fetch that could not read
+// tmux or GitHub keeps the last good result and only moves attemptedAtSec.
 export async function runPrFetch(): Promise<number> {
   const home = process.env.HOME;
   const dir = prCacheDir();
@@ -968,7 +982,22 @@ export async function runPrFetch(): Promise<number> {
   try {
     const cachePath = `${dir}/pr-status.json`;
     const linksPath = `${dir}/pr-links.json`;
-    const { rows } = await fetchPanes(false);
+    const readPrev = async () =>
+      parsePrCache(await readFile(cachePath, "utf8").catch(() => ""));
+    const keepLast = async (nowSec: number) => {
+      const prev = await readPrev() ?? emptyPrCache();
+      await writeAtomic(
+        cachePath,
+        JSON.stringify({ ...prev, attemptedAtSec: nowSec }),
+      );
+      return 1;
+    };
+    const { rows, tmuxError } = await fetchPanes(false);
+    // Before the transcripts too: with no rows, every session's read offset
+    // would be forgotten.
+    if (tmuxError !== null) {
+      return await keepLast(Math.floor(Date.now() / 1000));
+    }
     const state = parseLinkState(
       await readFile(linksPath, "utf8").catch(() => ""),
     );
@@ -986,8 +1015,6 @@ export async function runPrFetch(): Promise<number> {
     const { query, args } = buildPrQuery(targets);
     let next: PrCache | null = null;
     try {
-      // gh exits non-zero when one PR of many cannot be read, with the rest
-      // of the answer still on stdout.
       const res = await capture("gh", [
         "api",
         "graphql",
@@ -995,27 +1022,24 @@ export async function runPrFetch(): Promise<number> {
         `query=${query}`,
         ...args,
       ], { timeout: 20_000 });
-      next = prCacheFromResponse(
-        JSON.parse(res.stdout),
-        targets,
-        sessionLinks,
-        nowSec,
-      );
+      const response = JSON.parse(res.stdout);
+      // A non-zero exit with the answer's `errors` is a partial answer, which
+      // prCacheFromResponse reads part by part; without them nothing tells
+      // which part to trust.
+      if (res.code === 0 || Array.isArray(response?.errors)) {
+        next = prCacheFromResponse(response, {
+          targets,
+          sessionLinks,
+          nowSec,
+          prev: await readPrev(),
+        });
+      }
     } catch {
       // gh missing, timed out, or answered with no JSON
     }
-    if (!next) {
-      const prev = parsePrCache(
-        await readFile(cachePath, "utf8").catch(() => ""),
-      ) ?? emptyPrCache();
-      await writeAtomic(
-        cachePath,
-        JSON.stringify({ ...prev, attemptedAtSec: nowSec }),
-      );
-      return 1;
-    }
+    if (!next) return await keepLast(nowSec);
     await writeAtomic(cachePath, JSON.stringify(next));
-    return 0;
+    return next.fetchedAtSec === nowSec ? 0 : 1;
   } finally {
     await rm(lock, { force: true });
   }
@@ -1398,7 +1422,9 @@ function App({
   const prSpawnedAt = useRef(0);
   const startPrFetchIfDue = (cache: PrCache | null) => {
     const nowMs = Date.now();
-    if (nowMs - prSpawnedAt.current < 60_000) return;
+    // A negative distance is a clock set back since the last spawn.
+    const sinceSpawn = nowMs - prSpawnedAt.current;
+    if (sinceSpawn >= 0 && sinceSpawn < 60_000) return;
     if (!prFetchDue(cache, Math.floor(nowMs / 1000))) return;
     prSpawnedAt.current = nowMs;
     spawnPrFetch();

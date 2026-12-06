@@ -5267,8 +5267,9 @@ async function prCacheDir(): Promise<string> {
   return join(await sandboxHomePath(), ".cache", "agentower");
 }
 
-// attemptedAtSec in the future keeps every Agentower of the scenario from
-// starting a fetch that would replace the fixture.
+// attemptedAtSec of now keeps every Agentower of the scenario from starting a
+// fetch that would replace the fixture for a minute, longer than a scenario
+// may run. A time in the future would not: it counts as no fetch at all.
 async function writePrCache(
   fetchedAtSec: number,
   sessions: Record<string, number[]>,
@@ -5279,7 +5280,7 @@ async function writePrCache(
   const cache = {
     version: 1,
     fetchedAtSec,
-    attemptedAtSec: Math.floor(Date.now() / 1000) + 3600,
+    attemptedAtSec: Math.floor(Date.now() / 1000),
     branches: {},
     sessions: Object.fromEntries(
       Object.entries(sessions).map(([s, ns]) => [s, ns.map((n) => `o/r#${n}`)]),
