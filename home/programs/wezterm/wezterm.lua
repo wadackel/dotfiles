@@ -452,6 +452,27 @@ local function issue_ref_dir(pane)
   return cwd
 end
 
+-- 開けない理由はクリックした tmux クライアントのステータス行に出す。WezTerm の toast は macOS で WezTerm の通知を
+-- 許可していないと何も表示されないので、tmux の外のペインでだけ使う。サイドバーでは隣の tmux 側に出す
+local function show_issue_ref_error(window, pane, message)
+  local target = pane
+  if is_agentower_sidebar(pane) then
+    for _, p in ipairs(pane:tab():panes()) do
+      if p:pane_id() ~= pane:pane_id() then
+        target = p
+        break
+      end
+    end
+  end
+  local _, is_client = tmux_client_window(target)
+  if is_client then
+    -- -l: メッセージを tmux の書式として展開しない（#3 などの # を文字のまま出す）
+    tmux({ "display-message", "-c", target:get_tty_name(), "-d", "4000", "-l", message })
+    return
+  end
+  window:toast_notification("wezterm", message, nil, 4000)
+end
+
 local function open_issue_ref(window, pane, number)
   local dir, err = issue_ref_dir(pane)
   local slug
@@ -459,7 +480,7 @@ local function open_issue_ref(window, pane, number)
     slug, err = github_issue_slug(dir)
   end
   if slug == nil then
-    window:toast_notification("wezterm", "Cannot open #" .. number .. ": " .. err, nil, 4000)
+    show_issue_ref_error(window, pane, "Cannot open #" .. number .. ": " .. err)
     return
   end
   -- PR の番号でも GitHub が /issues/N から /pull/N へ転送する
