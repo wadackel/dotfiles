@@ -72,6 +72,7 @@ const AUTO_ENTER_GRACE_MS = 500;
 // ---- Pure helpers (extracted to sibling modules for unit testability) ----
 
 import { sanitizeAnsi, truncateAnsiLine } from "./ansi.ts";
+import { linkIssueRefs } from "./issue_links.ts";
 import { stringCells, truncateToCells } from "./cell_width.ts";
 import {
   basename,
@@ -112,6 +113,7 @@ import {
   emptyPrCache,
   type FetchTargets,
   githubSlugFromConfig,
+  issueSlugFromConfig,
   type LinkState,
   parseLinkState,
   parsePrCache,
@@ -813,6 +815,7 @@ async function fetchPanes(
       await readHeadBranch(location.gitDir);
     const remote = await githubRemote(location.commonDir);
     row.repoSlug = remote.slug;
+    row.issueSlug = remote.issueSlug;
     row.defaultBranch = remote.defaultBranch;
     return location.gitDir !== "";
   };
@@ -828,10 +831,13 @@ async function fetchPanes(
 // The remote a checkout pushes to is read from files rather than through git,
 // once per repository until forgetGitLookups, because it sits on the tick and
 // git would read the repository's own config to answer.
-const githubRemoteCache = new Map<
-  string,
-  { slug: string; defaultBranch: string }
->();
+interface GithubRemote {
+  slug: string;
+  issueSlug: string;
+  defaultBranch: string;
+}
+
+const githubRemoteCache = new Map<string, GithubRemote>();
 
 // `f` into the free screen is the documented re-read: it starts the git
 // lookups over, so a long-running dashboard or sidebar catches up there.
@@ -840,10 +846,8 @@ function forgetGitLookups(): void {
   githubRemoteCache.clear();
 }
 
-async function githubRemote(
-  commonDir: string,
-): Promise<{ slug: string; defaultBranch: string }> {
-  if (!commonDir) return { slug: "", defaultBranch: "" };
+async function githubRemote(commonDir: string): Promise<GithubRemote> {
+  if (!commonDir) return { slug: "", issueSlug: "", defaultBranch: "" };
   const cached = githubRemoteCache.get(commonDir);
   if (cached) return cached;
   const read = (path: string) => readFile(path, "utf8").catch(() => "");
@@ -853,6 +857,7 @@ async function githubRemote(
   ]);
   const remote = {
     slug: githubSlugFromConfig(config),
+    issueSlug: issueSlugFromConfig(config),
     defaultBranch: defaultBranchFromOriginHead(originHead),
   };
   githubRemoteCache.set(commonDir, remote);
@@ -1233,14 +1238,19 @@ function notifyJumped(paneId: string): void {
 // keep only the last `maxLines` lines. capture-pane ends every line with a
 // newline, and splitting on it as-is yields one empty element past the pane's
 // last row, which would take the bottom preview row and push the top one out.
+// A bare `#123` is linked to `issueSlug` before the cut, so one cut at the
+// edge still opens its own number.
 export function clampPreview(
   text: string,
   maxCols: number,
   maxLines: number,
+  issueSlug = "",
 ): string {
   const lines = text.replace(/\n$/, "").split("\n");
   const tail = lines.slice(Math.max(0, lines.length - maxLines));
-  return tail.map((line) => truncateAnsiLine(line, maxCols)).join("\n");
+  return tail.map((line) =>
+    truncateAnsiLine(linkIssueRefs(line, issueSlug), maxCols)
+  ).join("\n");
 }
 
 // Shown under the card title so the selected pane's full location is readable
@@ -1261,6 +1271,7 @@ function Preview(
   },
 ) {
   const paneId = row.paneId;
+  const issueSlug = row.issueSlug ?? "";
   const [content, setContent] = useState<string | null>(null);
   useEffect(() => {
     // Reset content the moment the pane changes — without this, a stale capture
@@ -1279,7 +1290,9 @@ function Preview(
     const tick = async () => {
       try {
         const text = await capturePane(paneId);
-        if (!cancelled) setContent(clampPreview(text, innerCols, innerRows));
+        if (!cancelled) {
+          setContent(clampPreview(text, innerCols, innerRows, issueSlug));
+        }
       } catch (e) {
         if (!cancelled) setContent(`(preview failed: ${String(e)})`);
       } finally {
@@ -1291,7 +1304,7 @@ function Preview(
       cancelled = true;
       if (timerId !== undefined) clearTimeout(timerId);
     };
-  }, [paneId, width, height]);
+  }, [paneId, width, height, issueSlug]);
   const { repo, worktree, branch } = locationParts(row);
   const title = [
     { text: repo, color: DOGRUN.fg },

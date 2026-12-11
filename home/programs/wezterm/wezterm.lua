@@ -2,9 +2,11 @@ local wezterm = require("wezterm")
 
 local MO_BIN = "/etc/profiles/per-user/" .. (os.getenv("USER") or "") .. "/bin/mo"
 local TMUX_BIN = "/etc/profiles/per-user/" .. (os.getenv("USER") or "") .. "/bin/tmux"
+local GIT_BIN = "/etc/profiles/per-user/" .. (os.getenv("USER") or "") .. "/bin/git"
 
+-- gsub は置換回数も返すので括弧で 1 つにする。table.insert などの引数に置くと余計な引数になる
 local function trim(value)
-  return (value or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  return ((value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
 local function path_exists(path)
@@ -24,27 +26,35 @@ local function tmux(args)
   return stdout
 end
 
-local function tmux_shared_window_cwd()
-  local client_count = 0
-  local client_session
-  for session in (tmux({ "list-clients", "-F", "#{client_session}" }) or ""):gmatch("[^\r\n]+") do
-    client_count = client_count + 1
-    if client_count > 1 then
-      return nil
+-- WezTerm から見た tmux クライアントのペインの cwd はクライアントを起動した場所のままなので、
+-- クライアントが表示しているウィンドウを tmux に聞く。クライアントはペインの tty で特定する。
+-- tty が一致しないペイン（Agentower のサイドバーなど）は、クライアントが 1 つだけならそれを使う
+local function tmux_client_window(pane)
+  local tty = pane and pane:get_tty_name()
+  local windows = {}
+  for line in (tmux({ "list-clients", "-F", "#{client_tty}\t#{window_id}" }) or ""):gmatch("[^\r\n]+") do
+    local client_tty, window = line:match("^(.-)\t(.+)$")
+    if client_tty then
+      if tty ~= nil and client_tty == tty then
+        return trim(window), true
+      end
+      table.insert(windows, trim(window))
     end
-    client_session = session
   end
-  if client_count ~= 1 or client_session == nil then
-    return nil
+  if #windows == 1 then
+    return windows[1], false
   end
+  return nil, false
+end
 
-  local active_window = trim(tmux({ "display-message", "-t", client_session, "-p", "#{window_id}" }))
-  if active_window == "" then
+-- ウィンドウ内の全ペインが同じディレクトリにいるときだけ、そのディレクトリを返す
+local function window_shared_cwd(window)
+  if window == nil or window == "" then
     return nil
   end
 
   local shared_cwd
-  for cwd in (tmux({ "list-panes", "-t", active_window, "-F", "#{pane_current_path}" }) or ""):gmatch("[^\r\n]+") do
+  for cwd in (tmux({ "list-panes", "-t", window, "-F", "#{pane_current_path}" }) or ""):gmatch("[^\r\n]+") do
     cwd = trim(cwd)
     if cwd == "" or cwd:sub(1, 1) ~= "/" then
       return nil
@@ -57,6 +67,19 @@ local function tmux_shared_window_cwd()
   end
 
   return shared_cwd
+end
+
+local function pane_cwd(pane)
+  local cwd = pane:get_current_working_dir()
+  if not cwd then
+    return nil
+  end
+  -- 新しい WezTerm は Url userdata の file_path を返す。空文字の場合に備え string fallback も保持
+  local cwd_path = (cwd.file_path and cwd.file_path ~= "") and cwd.file_path or tostring(cwd):gsub("^file://[^/]*", "")
+  if cwd_path == "" then
+    return nil
+  end
+  return cwd_path
 end
 
 local function log_mo_error(message)
@@ -109,19 +132,14 @@ local function resolve_target(pane, raw_target)
   end
 
   if target:sub(1, 1) ~= "/" then
-    local cwd = pane:get_current_working_dir()
-    if cwd then
-      -- 新しい WezTerm は Url userdata の file_path を返す。空文字の場合に備え string fallback も保持
-      local cwd_path = (cwd.file_path and cwd.file_path ~= "") and cwd.file_path
-        or tostring(cwd):gsub("^file://[^/]*", "")
-      if cwd_path and cwd_path ~= "" then
-        target = cwd_path:gsub("/$", "") .. "/" .. target
-      end
+    local cwd_path = pane_cwd(pane)
+    if cwd_path then
+      target = cwd_path:gsub("/$", "") .. "/" .. target
     end
   end
 
   if relative_target and not path_exists(target) then
-    local cwd = tmux_shared_window_cwd()
+    local cwd = window_shared_cwd((tmux_client_window(pane)))
     if cwd then
       target = cwd:gsub("/$", "") .. "/" .. relative_target
     end
@@ -377,7 +395,84 @@ wezterm.on("window-config-reloaded", function(window)
   window:toast_notification("wezterm", "Configuration reloaded!", nil, 4000)
 end)
 
+-- git が受け付ける github.com の remote URL から owner/repo を取り出す。github.com 以外は nil
+local function parse_github_remote(url)
+  local path = url:match("^git@github%.com:(.+)$")
+    or url:match("^ssh://git@github%.com/(.+)$")
+    or url:match("^https://github%.com/(.+)$")
+    or url:match("^https://[^@/]+@github%.com/(.+)$")
+  if path == nil then
+    return nil
+  end
+  path = path:gsub("/$", "")
+  path = path:gsub("%.git$", "")
+  local owner, repo = path:match("^([%w_.-]+)/([%w_.-]+)$")
+  if owner == nil then
+    return nil
+  end
+  return owner .. "/" .. repo
+end
+
+-- 裸の #123 が指すリポジトリ。fork から出した PR は upstream 側で番号が振られるので upstream を先に見る。
+-- Agentower の issueSlugFromConfig（pr_status.ts）と同じ規則
+local function github_issue_slug(dir)
+  local in_repo = wezterm.run_child_process({ GIT_BIN, "-C", dir, "rev-parse", "--git-dir" })
+  if not in_repo then
+    return nil, dir .. " is not a git repository"
+  end
+  for _, remote in ipairs({ "upstream", "origin" }) do
+    local success, stdout = wezterm.run_child_process({ GIT_BIN, "-C", dir, "remote", "get-url", remote })
+    local slug = success and parse_github_remote(trim(stdout)) or nil
+    if slug then
+      return slug
+    end
+  end
+  return nil, dir .. " has no github.com remote (upstream or origin)"
+end
+
+-- 裸の #123 をクリックしたペインのディレクトリ。tmux の中なら、そのクライアントが表示しているウィンドウのもの
+local function issue_ref_dir(pane)
+  -- サイドバーの #N は Agentower がリポジトリ付きのリンクを埋め込む。ここに来るのはリポジトリの無い行の #N で、
+  -- サイドバー自身のディレクトリで開くと別のリポジトリになる
+  if is_agentower_sidebar(pane) then
+    return nil, "no repository for this #N in Agentower"
+  end
+  local window, is_client = tmux_client_window(pane)
+  if is_client then
+    local cwd = window_shared_cwd(window)
+    if cwd == nil then
+      return nil, "the panes in this tmux window are in different directories"
+    end
+    return cwd
+  end
+  local cwd = pane_cwd(pane)
+  if cwd == nil then
+    return nil, "no working directory for this pane"
+  end
+  return cwd
+end
+
+local function open_issue_ref(window, pane, number)
+  local dir, err = issue_ref_dir(pane)
+  local slug
+  if dir then
+    slug, err = github_issue_slug(dir)
+  end
+  if slug == nil then
+    window:toast_notification("wezterm", "Cannot open #" .. number .. ": " .. err, nil, 4000)
+    return
+  end
+  -- PR の番号でも GitHub が /issues/N から /pull/N へ転送する
+  wezterm.open_with("https://github.com/" .. slug .. "/issues/" .. number)
+end
+
 wezterm.on("open-uri", function(window, pane, uri)
+  local issue_number = uri:match("^ghref:(%d+)$")
+  if issue_number then
+    open_issue_ref(window, pane, issue_number)
+    return false
+  end
+
   local mo_target = uri:match("^mo:(.+)$")
   if mo_target then
     -- mo: 固有: 末尾の `:line[:col]` ジャンプ指示を除去してからパス解決
@@ -598,6 +693,17 @@ return {
     {
       regex = "\\b\\w+://[\\w.-]+\\S*\\b",
       format = "$0",
+    },
+    -- GitHub の owner/repo#123 は書かれたリポジトリで開く
+    {
+      regex = [[\b([\w.-]+/[\w.-]+)#(\d+)\b]],
+      format = "https://github.com/$1/issues/$2",
+    },
+    -- 裸の #123 は open-uri でクリックした tmux ウィンドウのリポジトリから開く。
+    -- 前が英数字・/・#・& のもの（a#1, owner/repo#1, ##1, &#123;）は対象外。Agentower の ISSUE_REF（issue_links.ts）と同じ
+    {
+      regex = [[(?<![\w/#&])#(\d+)\b]],
+      format = "ghref:$1",
     },
     -- Markdown file paths: abs / rel / ~/ / bare / with :line[:col]
     -- (?!\.\w) で .md.bak 等の誤マッチを除外

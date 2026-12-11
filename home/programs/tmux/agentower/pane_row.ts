@@ -80,6 +80,9 @@ export interface PaneRow {
   // filled by the same lookup.
   repoSlug?: string;
   defaultBranch?: string;
+  // The repository a bare `#123` on this row or in its preview links to
+  // (pr_status.ts issueSlugFromConfig); "" when there is none.
+  issueSlug?: string;
   // Filled by agentower.tsx from the PR cache (pr_status.ts).
   pr?: RowPr | null;
 }

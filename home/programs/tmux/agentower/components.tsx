@@ -34,6 +34,7 @@ import {
   toolSegmentText,
 } from "./format_helpers.ts";
 import { sliceToCells, stringCells, truncateToCells } from "./cell_width.ts";
+import { osc8, pullUrl, truncateLinked } from "./issue_links.ts";
 import {
   type AgentUsage,
   isUsageStale,
@@ -227,6 +228,7 @@ function prPill(
       text: ` #${pr.primary.number}${others} `,
       color: text,
       backgroundColor: fill,
+      href: pullUrl(pr.primary.repo, pr.primary.number),
     },
     { text: PILL_RIGHT, color: fill },
   ];
@@ -240,7 +242,7 @@ const PrPill: React.FC<{ tokens: UsageToken[] }> = ({ tokens }) => (
   <>
     {tokens.map((t, i) => (
       <Text key={i} color={t.color} backgroundColor={t.backgroundColor}>
-        {t.text}
+        {tokenText(t)}
       </Text>
     ))}
   </>
@@ -312,7 +314,11 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
     0,
     listWidth - ROW1_FIXED_OVERHEAD - (pr ? pr.cells + 2 : 0),
   );
-  const renderedSummary = truncateToCells(summary, summaryBudget);
+  const renderedSummary = truncateLinked(
+    summary,
+    summaryBudget,
+    row.issueSlug ?? "",
+  );
   const subagents = parseSubagents(row.subagents);
 
   // Build row-2 segments in priority order (higher priority first). The
@@ -529,9 +535,10 @@ export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
     branch,
     Math.max(0, listWidth - SIDEBAR_ROW_INDENT - rightCells),
   );
-  const summary = truncateToCells(
+  const summary = truncateLinked(
     summaryOf(row),
     Math.max(0, listWidth - SIDEBAR_ROW_INDENT - 1),
+    row.issueSlug ?? "",
   );
   return (
     <Box
@@ -670,6 +677,12 @@ export interface UsageToken {
   text: string;
   color: string;
   backgroundColor?: string;
+  // Drawn as an OSC 8 link to this URL; the cells are still those of `text`.
+  href?: string;
+}
+
+function tokenText(t: UsageToken): string {
+  return t.href ? osc8(t.href, t.text) : t.text;
 }
 
 // Only the percentage and the filled run of the bar escalate, and only past
@@ -969,7 +982,11 @@ export function previewFooterTokens(
     const ci = primary.total > 0 ? ` ${primary.passed}/${primary.total}` : "";
     const tokens: UsageToken[] = [
       { text: mark.icon, color: mark.color },
-      { text: ` #${primary.number}${ci}`, color: DOGRUN.fgDim },
+      {
+        text: ` #${primary.number}${ci}`,
+        color: DOGRUN.fgDim,
+        href: pullUrl(primary.repo, primary.number),
+      },
     ];
     if (others > 0) tokens.push({ text: ` +${others}`, color: DOGRUN.muted });
     if (opts.stale) tokens.push({ text: " stale", color: DOGRUN.muted });
@@ -1098,7 +1115,7 @@ const CardFooter: React.FC<{ tokens: UsageToken[]; width: number }> = (
       <Text color={DOGRUN.dim}>{"╰" + rule + " "}</Text>
       {shown.map((t, i) => (
         <React.Fragment key={i}>
-          <Text color={t.color}>{t.text}</Text>
+          <Text color={t.color}>{tokenText(t)}</Text>
         </React.Fragment>
       ))}
       <Text color={DOGRUN.dim}>{" ─╯"}</Text>

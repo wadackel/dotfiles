@@ -16,11 +16,12 @@ export function parseGithubRemote(url: string): string | null {
   return m ? `${m[1]}/${m[2]}` : null;
 }
 
-// The github.com repository a checkout pushes to, from the text of its common
-// dir's `config`: `origin` when that is on github.com, otherwise the first
-// github.com remote. Read as a file rather than through `git config` because
-// it sits on the tick, and git would read the repository's config anyway.
-export function githubSlugFromConfig(configText: string): string {
+// The github.com remotes in the text of a checkout's common dir `config`, in
+// file order. Read as a file rather than through `git config` because it sits
+// on the tick, and git would read the repository's config anyway.
+function githubRemotesFromConfig(
+  configText: string,
+): { remote: string; slug: string }[] {
   let section = "";
   const urls: { remote: string; slug: string }[] = [];
   for (const raw of configText.split("\n")) {
@@ -40,7 +41,24 @@ export function githubSlugFromConfig(configText: string): string {
     const slug = parseGithubRemote(kv[1]);
     if (slug) urls.push({ remote: section, slug });
   }
+  return urls;
+}
+
+// The github.com repository a checkout pushes to: `origin` when that is on
+// github.com, otherwise the first github.com remote.
+export function githubSlugFromConfig(configText: string): string {
+  const urls = githubRemotesFromConfig(configText);
   return (urls.find((u) => u.remote === "origin") ?? urls[0])?.slug ?? "";
+}
+
+// The repository a bare `#123` in a checkout refers to: `upstream` before
+// `origin`, because a PR opened from a fork is numbered in the upstream. The
+// same rule as the `ghref:` handler in wezterm.lua, so a `#123` opens the same
+// page whether Agentower linked it or WezTerm resolved it.
+export function issueSlugFromConfig(configText: string): string {
+  const urls = githubRemotesFromConfig(configText);
+  return (urls.find((u) => u.remote === "upstream") ??
+    urls.find((u) => u.remote === "origin"))?.slug ?? "";
 }
 
 // `refs/remotes/origin/HEAD` names the default branch once a clone or

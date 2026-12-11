@@ -5,6 +5,7 @@ import {
   defaultBranchFromOriginHead,
   emptyPrCache,
   githubSlugFromConfig,
+  issueSlugFromConfig,
   parseGithubRemote,
   parsePrCache,
   type PrCache,
@@ -107,6 +108,29 @@ test("githubSlugFromConfig: origin wins, otherwise the first github.com remote",
   );
   assertEquals(
     githubSlugFromConfig(`[core]\n\turl = git@github.com:a/b.git\n`),
+    "",
+  );
+});
+
+test("issueSlugFromConfig: upstream before origin, and nothing else", () => {
+  const remote = (name: string, url: string) =>
+    `[remote "${name}"]\n\turl = ${url}\n`;
+  assertEquals(
+    issueSlugFromConfig(
+      remote("origin", "git@github.com:me/fork.git") +
+        remote("upstream", "https://github.com/up/stream.git"),
+    ),
+    "up/stream",
+  );
+  assertEquals(
+    issueSlugFromConfig(
+      remote("upstream", "https://gitlab.com/up/stream.git") +
+        remote("origin", "git@github.com:me/fork.git"),
+    ),
+    "me/fork",
+  );
+  assertEquals(
+    issueSlugFromConfig(remote("gh", "https://github.com/x/y.git")),
     "",
   );
 });

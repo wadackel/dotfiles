@@ -28,13 +28,20 @@ export function sanitizeAnsi(input: string): string {
     .replace(SIMPLE_ESC, "");
 }
 
+// The OSC 8 hyperlink sequences Agentower writes itself (issue_links.ts),
+// ST-terminated; the only OSC truncateAnsiLine lets through.
+export const OSC8_SEQUENCE = /^\x1b\]8;[^\x07\x1b]*\x1b\\/;
+export const OSC8_CLOSE = "\x1b]8;;\x1b\\";
+
 // ANSI-aware line truncation. After sanitizeAnsi, only SGR CSI sequences
-// remain; if a raw .slice(0, N) happens to cut mid-escape, Ink would render
-// a dangling ESC and leak terminal control into the host. This truncator
+// remain, plus the OSC 8 links Agentower adds afterwards; if a raw .slice(0, N)
+// happens to cut mid-escape, Ink would render a dangling ESC and leak terminal
+// control into the host. This truncator
 // counts display cells (East Asian Wide / Fullwidth = 2 cells, via
 // `charCells`) toward the column budget while passing escape sequences
 // through intact. If truncation occurs mid-SGR-span, a reset `\x1b[0m` is
-// appended so no color leaks to the next line.
+// appended so no color leaks to the next line, and a link cut short is closed
+// so it does not run on into the next line.
 //
 // Cell-aware semantics are load-bearing for Agentower's preview: Ink wraps a
 // `<Text>` line whose visual width exceeds the box, which pushes the bottom
@@ -46,6 +53,7 @@ export function truncateAnsiLine(line: string, maxCols: number): string {
   let out = "";
   let used = 0;
   let hasOpenSgr = false;
+  let hasOpenLink = false;
   let i = 0;
   // Past the budget only zero-width code points are still taken, so a combining
   // mark stays with the base character it follows.
@@ -54,6 +62,13 @@ export function truncateAnsiLine(line: string, maxCols: number): string {
     if (ch === "\x1b") {
       if (used >= maxCols) break;
       const rest = line.slice(i);
+      const link = rest.match(OSC8_SEQUENCE);
+      if (link) {
+        out += link[0];
+        hasOpenLink = link[0] !== OSC8_CLOSE;
+        i += link[0].length;
+        continue;
+      }
       const m = rest.match(/^\x1b\[[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]/);
       if (m) {
         out += m[0];
@@ -92,6 +107,7 @@ export function truncateAnsiLine(line: string, maxCols: number): string {
     used += w;
     i += advance;
   }
+  if (hasOpenLink) out += OSC8_CLOSE;
   if (hasOpenSgr) out += "\x1b[0m";
   return out;
 }
