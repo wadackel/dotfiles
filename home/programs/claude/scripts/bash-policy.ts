@@ -712,7 +712,9 @@ if (import.meta.main) {
   if (/\btmux\b/.test(command)) {
     const refusal = await userTmuxRefusal(await getSegments(command));
     if (refusal) {
-      console.error([`[bash-policy] ${refusal}`, `Blocked: ${command}`].join("\n"));
+      console.error(
+        [`[bash-policy] ${refusal}`, `Blocked: ${command}`].join("\n"),
+      );
       process.exit(2);
     }
   }

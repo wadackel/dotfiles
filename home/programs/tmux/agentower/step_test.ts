@@ -35,9 +35,17 @@ test("stepTarget has nowhere to go with no other agent", () => {
 });
 
 test("isFollower picks the sidebar and the dashboard, not the popup", () => {
-  assertEquals(isFollower("/Users/u/.local/share/agentower/agentower --sidebar"), true);
+  assertEquals(
+    isFollower("/Users/u/.local/share/agentower/agentower --sidebar"),
+    true,
+  );
   assertEquals(isFollower("bun /x/agentower-main.ts --dashboard"), true);
   assertEquals(isFollower("/Users/u/.local/share/agentower/agentower"), false);
-  assertEquals(isFollower("/Users/u/.local/share/agentower/agentower --next /dev/ttys0 %1"), false);
+  assertEquals(
+    isFollower(
+      "/Users/u/.local/share/agentower/agentower --next /dev/ttys0 %1",
+    ),
+    false,
+  );
   assertEquals(isFollower("vim --sidebar-notes"), false);
 });

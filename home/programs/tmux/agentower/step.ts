@@ -67,12 +67,13 @@ export async function runStep(argv: string[]): Promise<number> {
     console.error("usage: agentower --next|--prev <client_tty> <pane_id>");
     return 2;
   }
-  const snapshots = (await tmux(["list-panes", "-a", "-F", PANE_SNAPSHOT_FORMAT]))
-    .split("\n")
-    .flatMap((line) => {
-      const snapshot = parsePaneSnapshot(line);
-      return snapshot ? [snapshot] : [];
-    });
+  const snapshots =
+    (await tmux(["list-panes", "-a", "-F", PANE_SNAPSHOT_FORMAT]))
+      .split("\n")
+      .flatMap((line) => {
+        const snapshot = parsePaneSnapshot(line);
+        return snapshot ? [snapshot] : [];
+      });
   let procs = parseProcesses("");
   if (snapshots.some(isStartupCodex)) {
     const ps = await run("ps", ["-A", "-o", "pid=,ppid=,comm="]);
