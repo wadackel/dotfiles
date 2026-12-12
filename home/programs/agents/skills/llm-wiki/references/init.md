@@ -2,7 +2,7 @@
 
 `init <tag>` turns a `clip/*` tag into a genre by creating its tier-2 MOC note and its log file, and linking it from a tier-1 MOC.
 
-There is no `init _root`: the vault, `Home.md`, and the 12 tier-1 MOCs already exist.
+There is no `init _root`: the vault, `Home.md`, and the tier-1 MOCs already exist.
 
 ## Argument
 
@@ -28,7 +28,7 @@ Derive the name from what the tagged articles are actually about, not from a lit
 
 ## Choosing the parent MOC
 
-Read `$VAULT/Home.md` for the 12 tier-1 MOCs, then read the 2–3 plausible candidates to see how each one groups its children. Pick one. When nothing fits, `Engineering` is the fallback for technical genres and `Interests` for everything else.
+Read `$VAULT/Home.md` for the tier-1 MOCs, then read the 2–3 plausible candidates to see how each one groups its children. Pick one. When nothing fits, `Engineering` is the fallback for technical genres and `Interests` for everything else.
 
 ## Files created
 

@@ -60,7 +60,7 @@ Any check failing — including the variable being unset — means asking with `
 | Operation log | `$VAULT/98_Maintenance/logs/<MOC> 操作ログ.md` |
 | Proposals | `$VAULT/98_Maintenance/proposals/<MOC>/` |
 
-A **genre is a MOC note**, not a directory. Genres form two tiers: tier 1 is the 12 MOCs linked from `Home.md`; tier 2 is the MOCs that articles hang off directly, each holding two Bases views and a knowledge map. `init` creates tier-2 MOCs. Four tier-1 MOCs — `Management`, `Career`, `Gadget`, `Design` — also hold an `## Articles` view, because their tag shares their name.
+A **genre is a MOC note**, not a directory. Genres form two tiers: tier 1 is the MOCs linked from `Home.md`; tier 2 is the MOCs that articles hang off directly, each holding two Bases views and a knowledge map. `init` creates tier-2 MOCs. Four tier-1 MOCs — `Management`, `Career`, `Gadget`, `Design` — also hold an `## Articles` view, because their tag shares their name.
 
 Every `clip/*` tag has exactly one MOC, one level after `clip/`, at most three per article. The genres and their one-line definitions live in the `## タグ` section of `$VAULT/02_Notes/ノートの構造整理.md`; judge articles against those definitions. A new genre is a human decision — add its definition there, then run `init`.
 

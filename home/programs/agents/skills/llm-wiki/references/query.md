@@ -21,7 +21,7 @@ Issue every read at the same dependency level in one message. Reading one file p
 
 ## Step 1 — pick genres
 
-Read `$VAULT/Home.md`. It lists the 12 tier-1 MOCs with a line of description each. Narrow to 1–3.
+Read `$VAULT/Home.md`. It lists the tier-1 MOCs with a line of description each. Narrow to 1–3.
 
 When nothing narrows: with a handful of plausible tier-1 MOCs, read them in parallel and stop at their child lists. Otherwise skip to the `Grep` fallback rather than reading everything.
 

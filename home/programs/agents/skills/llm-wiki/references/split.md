@@ -112,7 +112,7 @@ Read the whole note, the sources its moved sections cite (their `## Content` whe
 | `sources` | The sources the moved sections draw on, as titles; whitespace differences (U+2028, runs of spaces) are resolved against the real filename. Each must already be in the original's `sources`. The original keeps them too, since its summary still rests on them |
 | `rewrites` / `sourceRewrites` | `{from, to}` replacements in the new note's moved text / the original's remaining text. Each `from` must occur exactly once |
 | `relatedPages` | Further entries for the new note's `## 関連ページ`. The original is added first automatically |
-| `originalLine` / `backLine` | The one-line descriptions on each side's `## 関連ページ` |
+| `originalLine` / `backLine` | The one-line descriptions on each side's `## 関連ページ`. `originalLine` goes in the original and describes the **new** note (`- [[target]] — originalLine`); `backLine` goes in the new note and describes the **original** (`- [[source]] — backLine`). Swapping them leaves each note describing itself |
 | `map` | Where the new note goes in a knowledge map. `under` defaults to the original; `moc` defaults to the one MOC whose map has a bullet whose first link is `[[under]]`. `false` skips the map and logs to the original's parent MOC |
 | `logNotes` | Extra child lines for the log entry, e.g. a parent MOC that differs from the log's genre |
 
