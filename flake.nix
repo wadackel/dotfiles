@@ -146,6 +146,7 @@
               nixpkgs.config.allowUnfreePredicate =
                 pkg:
                 builtins.elem (nixpkgs.lib.getName pkg) [
+                  "antigravity-cli"
                   "claude-code"
                   "rtk"
                 ];
@@ -179,6 +180,7 @@
               nixpkgs.config.allowUnfreePredicate =
                 pkg:
                 builtins.elem (nixpkgs.lib.getName pkg) [
+                  "antigravity-cli"
                   "claude-code"
                   "rtk"
                 ];

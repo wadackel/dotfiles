@@ -69,6 +69,7 @@
     watchman # File watching service
 
     # AI Coding Agents
+    antigravity-cli # Google Antigravity terminal agent (agy)
     ctx # Search local coding-agent session history (ctxrs/ctx)
   ];
 
