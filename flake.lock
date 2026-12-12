@@ -7,11 +7,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797017325,
-        "narHash": "sha256-JM+O7mrHseyP22XHgWOhN9UqUxocbrT8DMr8Pxsc/M4=",
+        "lastModified": 1797103654,
+        "narHash": "sha256-uVQrNkpuljOdhGQgWuK6k2apZiupv3GT4CYgTyct+iE=",
         "owner": "wadackel",
         "repo": "codex-nix",
-        "rev": "a114890e8677175bd8babe7c4a66bb9442c5f9d8",
+        "rev": "94737429039e48fb75446e35b36398d13655faaf",
         "type": "github"
       },
       "original": {
@@ -67,11 +67,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796844326,
-        "narHash": "sha256-8g46WJB1CXfuuv0v3RIfwnd9FCVdvHrSzvtD5LfhCpo=",
+        "lastModified": 1797103575,
+        "narHash": "sha256-PdArZT8cISZMyJQhlcvnvyAB4ysN6sCN8sk4DFDPjMA=",
         "owner": "wadackel",
         "repo": "mise-nix",
-        "rev": "5cad40c2518f478ffeb3c504e11b505f19faddab",
+        "rev": "4433c252c531764d237a9daf160224c163dead11",
         "type": "github"
       },
       "original": {
