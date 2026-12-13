@@ -23,7 +23,7 @@ Create a well-structured GitHub pull request.
 Parse `$ARGUMENTS` for the following flags (order-independent):
 - `draft` → create the PR as a draft
 - `ja` → write the PR title and body in Japanese. **Only apply when `ja` is explicitly present in `$ARGUMENTS`** — never infer from conversation language or user locale
-- `no-watch` → skip the post-creation CI watch (Post-Creation step 4). `/auto-pr` passes this because it runs `/iterate-pr` right after
+- `no-watch` → skip the post-creation CI watch (Post-Creation step 4). A caller that watches CI itself right after (`/auto-pr`, an autopilot unit) passes it, so the same PR is not watched twice
 
 ## Prerequisites Check
 
@@ -207,13 +207,7 @@ After creating the PR:
    ```bash
    rm /tmp/pr-body-<random>.md
    ```
-4. **Watch CI once** (skip when `no-watch` was passed): run `/iterate-pr report-only`. In Claude Code it runs in a separate context in the background, so do not wait on it: tell the user in one line that CI is being watched, that the classified report will follow when it completes, and that the report only arrives while this session is open. Then end the turn.
-
-   When the report arrives, relay its `VERDICT`, `Failures`, and review lines as they are. Do not fix anything and do not rerun anything:
-   - `NEEDS_FIX` → add "run `/iterate-pr` to enter the fix loop"
-   - `PENDING` → "the checks had not finished; run `/iterate-pr` later"
-   - `NO_CHECKS` → "no check was registered for this PR"
-   - `ALL_PASS` / `BLOCKED` → relay as-is
+4. **Watch CI once** (skip when `no-watch` was passed): run `~/.claude/skills/iterate-pr/scripts/watch-pr.ts <PR URL>` once, in the background in Claude Code, and tell the user in one line that CI is being watched and that its result arrives only while this session is open. When it ends, relay its state and what it lists, and fix and rerun nothing: on anything but a one-line `pass`, add that `/iterate-pr` takes it from there.
 
 ## Error Handling
 

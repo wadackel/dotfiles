@@ -11,18 +11,21 @@ import { randomBytes } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { parseArgs } from "node:util";
-import { run, type RunResult } from "../../../../agents/lib/proc.ts";
+import {
+  type Check,
+  type Clock,
+  failing as failingChecks,
+  type Gh,
+  listChecks,
+  pending,
+  settleChecks,
+  until as untilLimit,
+} from "../../../../agents/lib/pr-checks.ts";
+import { run } from "../../../../agents/lib/proc.ts";
 
-export type Gh = (
-  args: string[],
-  opts?: { cwd?: string },
-) => Promise<RunResult>;
+export type { Gh };
 
-export type Deps = {
-  gh: Gh;
-  sleep: (ms: number) => Promise<void>;
-  now: () => number;
-};
+export type Deps = Clock & { gh: Gh };
 
 export type Options = {
   ledger: string;
@@ -269,7 +272,6 @@ type PrView = {
   mergeCommit: { oid: string } | null;
 };
 
-type Check = { name: string; bucket: string };
 type WorkflowRun = {
   workflowName: string;
   status: string;
@@ -303,87 +305,47 @@ const viewPr = (deps: Deps, repo: string, pr: number) =>
     "state,mergeStateStatus,headRefOid,headRefName,baseRefName,isCrossRepository,author,mergeCommit",
   ]);
 
-// `gh pr checks` exits 8 while checks are pending and 1 when one failed, with the JSON on
-// stdout either way; a PR with no checks gets only a message on stderr.
-async function listChecks(
-  deps: Deps,
-  repo: string,
-  pr: number,
-): Promise<Check[]> {
-  const r = await deps.gh([
-    "pr",
-    "checks",
-    String(pr),
-    "-R",
-    repo,
-    "--json",
-    "name,bucket",
-  ]);
-  if (r.stdout.trim()) return JSON.parse(r.stdout) as Check[];
-  if (/no checks reported/i.test(r.stderr)) return [];
-  throw new Error(`gh pr checks: ${firstLine(r.stderr) || `exit ${r.code}`}`);
-}
+const failing = (checks: Check[]) => failingChecks(checks).map((c) => c.name);
 
-const failing = (checks: Check[]) =>
-  checks.filter((c) => c.bucket === "fail" || c.bucket === "cancel").map((c) =>
-    c.name
-  );
-const pending = (checks: Check[]) =>
-  checks.filter((c) => c.bucket === "pending");
-
-// Polls `probe` until it returns a value or `limit` passes. A probe that throws is tried
-// again, because one failed gh call in a 45-minute wait should not end the wait; the error
-// is thrown only when it is still failing at the limit.
-async function until<T>(
+const until = <T>(
   deps: Deps,
   limit: number,
   probe: () => Promise<T | undefined>,
-): Promise<T | undefined> {
-  const end = deps.now() + limit;
-  for (;;) {
-    let got: T | undefined;
-    let failed: unknown = null;
-    try {
-      got = await probe();
-    } catch (e) {
-      failed = e;
-    }
-    if (got !== undefined) return got;
-    if (deps.now() >= end) {
-      if (failed) throw failed;
-      return undefined;
-    }
-    await deps.sleep(LIMITS.poll);
-  }
-}
+) => untilLimit(deps, limit, probe, LIMITS.poll);
 
 const sameSet = (a: string[], b: string[]) =>
   [...a].sort().join("\n") === [...b].sort().join("\n");
 
-// Waits until the PR's head is `head` and its checks have all finished and stayed the same
-// for a short while, since a workflow that another one starts appears only after the first.
+// Waits until the PR's head is `head` and its checks have all finished. While the PR still
+// shows `previous`, the head `head` was pushed over, the wait goes on, since GitHub lags a
+// push; any other head means someone else pushed, and the wait ends.
 async function settledChecks(
   deps: Deps,
   repo: string,
   pr: number,
   head: string,
-): Promise<Check[] | "none" | "timeout"> {
-  const appeared = await until(deps, LIMITS.checksAppear, async () => {
-    const view = await viewPr(deps, repo, pr);
-    if (!sameSha(head, view.headRefOid)) return undefined;
-    const checks = await listChecks(deps, repo, pr);
-    return checks.length ? checks : undefined;
+  previous?: string,
+): Promise<Check[] | "none" | "timeout" | "moved"> {
+  const settled = await settleChecks(deps, {
+    repo,
+    pr,
+    limits: {
+      appear: LIMITS.checksAppear,
+      finish: LIMITS.checksFinish,
+      settle: LIMITS.checksSettle,
+      poll: LIMITS.poll,
+    },
+    gate: async (phase) => {
+      const view = await viewPr(deps, repo, pr);
+      if (sameSha(head, view.headRefOid)) return "go";
+      const lagging = phase === "appear" && previous !== undefined &&
+        sameSha(previous, view.headRefOid);
+      return lagging ? "wait" : { stop: "moved" };
+    },
   });
-  if (!appeared) return "none";
-  const key = (cs: Check[]) => cs.map((c) => `${c.name}=${c.bucket}`);
-  const finished = await until(deps, LIMITS.checksFinish, async () => {
-    const checks = await listChecks(deps, repo, pr);
-    if (pending(checks).length) return undefined;
-    await deps.sleep(LIMITS.checksSettle);
-    const again = await listChecks(deps, repo, pr);
-    return sameSet(key(again), key(checks)) ? again : undefined;
-  });
-  return finished ?? "timeout";
+  if (settled.kind === "settled") return settled.checks;
+  if (settled.kind === "stopped") return "moved";
+  return settled.kind;
 }
 
 // ---- rebase ------------------------------------------------------------
@@ -437,7 +399,7 @@ async function rebaseInWorktree(
   if (!opts.worktree) {
     throw iterate("no --worktree given for the unit's worktree");
   }
-  if (!(await listChecks(deps, repo, pr)).length) {
+  if (!(await listChecks(deps.gh, repo, pr)).length) {
     throw iterate("the PR has no checks to run on a rebased head");
   }
   const wt = opts.worktree;
@@ -503,8 +465,11 @@ async function rebaseInWorktree(
     } with the same change`,
   );
 
-  const checks = await settledChecks(deps, repo, pr, head);
+  const checks = await settledChecks(deps, repo, pr, head, old);
   if (checks === "none") throw iterate("no checks ran on the rebased head");
+  if (checks === "moved") {
+    throw iterate("the PR's head moved again after the rebased push");
+  }
   if (checks === "timeout") {
     throw iterate("the rebased head's checks did not finish");
   }
@@ -731,11 +696,11 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
       if (view.mergeStateStatus === "DIRTY") {
         await rebase();
       } else {
-        const checks = await listChecks(deps, repo, pr);
+        const checks = await listChecks(deps.gh, repo, pr);
         if (pending(checks).length) {
           const settled = await settledChecks(deps, repo, pr, head);
           samePr(await viewPr(deps, repo, pr), { head, base }, "while waiting");
-          if (settled === "none") {
+          if (settled === "none" || settled === "moved") {
             throw new Stop(
               "refused",
               "the PR's head moved or its checks disappeared while waiting",

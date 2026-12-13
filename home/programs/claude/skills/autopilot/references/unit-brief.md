@@ -32,4 +32,4 @@ Verification Grants:
 
 ## Reading a report
 
-A report missing a label of the `## Report` form in `~/.claude/agents/autopilot-unit.md`, or claiming `DONE` without a PR, without an `ALL_PASS head` (other than `none (NO_CHECKS above the bottom)` or `none (<the Run rule it follows>)`), without `Review: PASS`, or with a `Review head` other than the PR's head, is a gap, not a pass. Ask the unit once with SendMessage for the missing lines; a second miss parks the unit with what is missing.
+A report missing a label of the `## Report` form in `~/.claude/agents/autopilot-unit.md`, or claiming `DONE` without a PR, without an `ALL_PASS head` (other than `none (no checks above the bottom)` or `none (<the Run rule it follows>)`), without `Review: PASS`, or with a `Review head` other than the PR's head, is a gap, not a pass. Ask the unit once with SendMessage for the missing lines; a second miss parks the unit with what is missing.

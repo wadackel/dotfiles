@@ -914,6 +914,8 @@ test("a head or a base that changes during a wait is refused", async () => {
     assertEquals(out.result, "refused");
     assertMatch(out.lines.at(-1)!, /head moved to [0-9a-f]{7} while waiting/);
     assertEquals(merges(sim).length, 0);
+    // The wait ends at the next look, not at its 45-minute limit.
+    assert(lists < 5, `listed the checks ${lists} times`);
   });
   await scenario(nothing, async (sim) => {
     sim.mergeState = "UNKNOWN";

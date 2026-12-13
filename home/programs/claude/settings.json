@@ -38,6 +38,7 @@
       "Bash(*skill-design/scripts/measure-trigger.ts*)",
       "Bash(*comment-metrics*)",
       "Bash(*gdocs-to-md/gdoc-json-to-md.ts*)",
+      "Bash(*iterate-pr/scripts/watch-pr.ts*)",
       "Bash(*llm-wiki/scripts/wiki-doctor.ts*)",
       "Bash(*writing-metrics/baseline-mixing.ts*)",
       "Bash(*writing-metrics/fire-rate.ts*)",
