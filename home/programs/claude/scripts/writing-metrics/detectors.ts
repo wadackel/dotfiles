@@ -519,6 +519,32 @@ export const WORD_PAIRS = [
     coinedRe: /確かめ/g,
     establishedRe: /確認/g,
   },
+  {
+    coined: "欄",
+    established: "フィールド",
+    // 「空欄」「備考欄」のような定着複合語は除外し、UI/スキーマの「〜欄」「の欄」を拾う
+    coinedRe: /(?<!空|備考)欄/g,
+    establishedRe: /フィールド/g,
+  },
+  {
+    coined: "既定",
+    established: "デフォルト",
+    coinedRe: /既定値?/g,
+    establishedRe: /デフォルト/g,
+  },
+  {
+    coined: "窓",
+    established: "ウィンドウ",
+    // 「窓口」「同窓」を除外
+    coinedRe: /(?<!同)窓(?!口)/g,
+    establishedRe: /ウィンドウ/g,
+  },
+  {
+    coined: "道具",
+    established: "ツール",
+    coinedRe: /道具/g,
+    establishedRe: /ツール/g,
+  },
 ] as const;
 
 export interface WordChoiceCount {

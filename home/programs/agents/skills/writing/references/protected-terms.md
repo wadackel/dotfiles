@@ -31,14 +31,14 @@ Japanese:
 | Word | In prose, prefer |
 |---|---|
 | task | タスク / 作業 |
-| gate | 最後のレビュー / レビューを通す（「関門」とは書かない） |
-| step / phase | 手順 / 段階 |
-| baseline | 基準値 / 変更前の状態 |
-| evidence | 確認した結果 / 根拠 |
+| gate | 最終レビュー / レビュー通過（「関門」とは書かない） |
+| step / phase | 手順 / 段階 / ステップ |
+| baseline | 基準値 / 変更前の値 |
+| evidence | 確認結果 / 根拠 |
 | criteria | 条件 / 基準 |
-| deviation | 計画と違う点 |
-| escalation | 利用者に判断を求める / 上の担当に回す |
-| self-audit | 自分で見直す |
+| deviation | 計画との差分 / 逸脱 |
+| escalation | 判断依頼 / エスカレーション |
+| self-audit | 自己レビュー / 見直し |
 | orchestrator | メインセッション |
 
 The right column is a starting point, not a fixed mapping — pick the words the

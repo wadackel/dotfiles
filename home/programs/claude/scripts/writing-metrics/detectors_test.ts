@@ -452,14 +452,18 @@ test("replyKind: 質問・報告・Plan ready・その他を見出しと固定�
 
 // --- 語の選び方 --------------------------------------------------------------
 
-test("wordChoice: ソフトウェアの「版」と「確かめ」を、定着した語と対で数える", () => {
+test("wordChoice: 不自然な言い換えと定着した語を対で数える", () => {
   const text = [
     "前の版では落ちていました。新しいバージョンで直っています。",
     "初版と日本語版、最新版と更新版は数えません。",
     "**確認したこと**",
     "`確かめる` はコードなので数えません。動かして確かめ、ログも確認しました。",
+    "レシピ固有の欄はフィールドに直し、空欄と備考欄は残します。",
+    "既定値ではなくデフォルトを使います。既定の動作も変えます。",
+    "WezTerm の窓はウィンドウに直し、窓口と同窓は数えません。",
+    "この道具はツールと呼びます。",
     "```",
-    "確認 確認",
+    "確認 確認 欄 既定 窓 道具",
     "```",
   ].join("\n");
   assertEquals(wordChoice(text), [
@@ -472,6 +476,30 @@ test("wordChoice: ソフトウェアの「版」と「確かめ」を、定着�
     {
       coined: "確かめ",
       established: "確認",
+      coinedCount: 1,
+      establishedCount: 1,
+    },
+    {
+      coined: "欄",
+      established: "フィールド",
+      coinedCount: 1,
+      establishedCount: 1,
+    },
+    {
+      coined: "既定",
+      established: "デフォルト",
+      coinedCount: 2,
+      establishedCount: 1,
+    },
+    {
+      coined: "窓",
+      established: "ウィンドウ",
+      coinedCount: 1,
+      establishedCount: 1,
+    },
+    {
+      coined: "道具",
+      established: "ツール",
       coinedCount: 1,
       establishedCount: 1,
     },
