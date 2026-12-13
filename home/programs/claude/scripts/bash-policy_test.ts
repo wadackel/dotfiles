@@ -4,33 +4,11 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../../agents/lib/proc.ts";
-import { loadRules } from "./bash-policy.ts";
-
-test("loadRules: parses rules from a YAML file", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "tmp-"));
-  const path = `${dir}/bash-policy.yaml`;
-  await writeFile(
-    path,
-    'rules:\n  - pattern: "git -C *"\n    message: "no git -C"\n',
-  );
-  const rules = await loadRules(path);
-  assertEquals(rules.length, 1);
-  assertEquals(rules[0].pattern, "git -C *");
-  assertEquals(rules[0].message, "no git -C");
-  await rm(dir, { recursive: true });
-});
-
-test("loadRules: returns [] on missing file", async () => {
-  const rules = await loadRules("/nonexistent/bash-policy.yaml");
-  assertEquals(rules, []);
-});
 
 // --- Entry-point integration ---
 //
-// Spawn bash-policy.ts as a subprocess and feed PreToolUse JSON via stdin. The
-// hook loads the global and the project bash-policy.yaml and blocks (exit 2)
-// any command whose segment matches a rule pattern; unrelated commands exit 0.
-// The global file ships empty, so a rule under test lives in a temp project.
+// Spawn bash-policy.ts as a subprocess and feed PreToolUse JSON via stdin: exit 2
+// refuses the command with the reason on stderr, exit 0 with no output lets it run.
 
 const HOOK_SCRIPT = join(import.meta.dirname, "bash-policy.ts");
 
@@ -38,29 +16,13 @@ async function invokeHook(hookInput: {
   tool_name: string;
   tool_input: { command: string };
   cwd?: string;
+  session_id?: string;
 }): Promise<{ code: number; stderr: string }> {
   const { code, stderr } = await run(HOOK_SCRIPT, [], {
     stdin: JSON.stringify(hookInput),
   });
   return { code, stderr };
 }
-
-async function withProjectRules(
-  yaml: string,
-  body: (dir: string) => Promise<void>,
-): Promise<void> {
-  const dir = await mkdtemp(join(tmpdir(), "bash-policy-project-"));
-  try {
-    await mkdir(join(dir, ".claude"));
-    await writeFile(join(dir, ".claude", "bash-policy.yaml"), yaml);
-    await body(dir);
-  } finally {
-    await rm(dir, { recursive: true });
-  }
-}
-
-const RENOVATE_RULES =
-  'rules:\n  - pattern: "git push *renovate/*"\n    message: "use stop-updating"\n';
 
 test("entry point: `git -C` passes (exit 0)", async () => {
   const { code, stderr } = await invokeHook({
@@ -91,52 +53,23 @@ test("entry point: non-Bash tool is ignored (exit 0)", async () => {
   assertEquals(code, 0);
 });
 
-for (
-  const command of [
-    "git push origin renovate/foo",
-    "git push -f origin HEAD:renovate/foo",
-    "git push renovate/foo",
-    "git -C /tmp push origin renovate/foo",
-    "git -c a=b push origin renovate/foo",
-  ]
-) {
-  test(`entry point: a push rule blocks \`${command}\` (exit 2)`, async () => {
-    await withProjectRules(RENOVATE_RULES, async (dir) => {
-      const { code, stderr } = await invokeHook({
-        tool_name: "Bash",
-        tool_input: { command },
-        cwd: dir,
-      });
-      assertEquals(code, 2, `expected exit 2, got ${code}. stderr=${stderr}`);
-      assertStringIncludes(stderr, "stop-updating");
-    });
-  });
-}
-
-test("entry point: a project rule matches through git -C (exit 2)", async () => {
-  await withProjectRules(
-    'rules:\n  - pattern: "git switch -c *"\n    message: "no branches"\n',
-    async (dir) => {
-      const { code, stderr } = await invokeHook({
-        tool_name: "Bash",
-        tool_input: { command: "git -C . switch -c foo" },
-        cwd: dir,
-      });
-      assertEquals(code, 2, `expected exit 2, got ${code}. stderr=${stderr}`);
-      assertStringIncludes(stderr, "no branches");
-    },
-  );
-});
-
-test("entry point: reading a renovate branch is not a push (exit 0)", async () => {
-  await withProjectRules(RENOVATE_RULES, async (dir) => {
+test("entry point: creating a PR or an Issue passes with no output (exit 0)", async () => {
+  for (
+    const command of [
+      'gh pr create --title "T" --body-file /tmp/b.md',
+      'gh issue create -R o/r --title "T" --body "B"',
+      "gh pr edit 12 --body-file /tmp/b.md",
+    ]
+  ) {
     const { code, stderr } = await invokeHook({
       tool_name: "Bash",
-      tool_input: { command: "git log --oneline renovate/foo" },
-      cwd: dir,
+      tool_input: { command },
+      cwd: "/tmp",
+      session_id: `bash-policy-test-${crypto.randomUUID()}`,
     });
-    assertEquals(code, 0, `expected exit 0, got ${code}. stderr=${stderr}`);
-  });
+    assertEquals(code, 0, `${command}: stderr=${stderr}`);
+    assertEquals(stderr, "");
+  }
 });
 
 // --- breaker-reviewer: a few commands that leave its worktree are refused for it alone ---
@@ -498,164 +431,6 @@ test("exploratory-session: a git alias that expands to push is refused", async (
     },
   );
   assertEquals(code, 2, stderr);
-});
-
-// --- Deliverable hint ---
-
-test("publishesText: creating a PR or an Issue, or editing its text, publishes", async () => {
-  const { publishesText } = await import("./bash-policy.ts");
-  const { getSegments } = await import("./shell-utils.ts");
-  const cases: [string, boolean][] = [
-    ["gh pr create --title x --body-file /tmp/b.md", true],
-    ["gh issue create -t bug -b body", true],
-    ["gh -R owner/repo pr create --fill", true],
-    ["gh pr edit 12 --body-file /tmp/b.md", true],
-    ["gh issue edit 3 --title=new", true],
-    ["env GH_PROMPT_DISABLED=1 gh pr create -F /tmp/b.md", true],
-    ['bash -c "gh issue create -t x -b y"', true],
-    ["gh issue edit 3 --add-label bug", false],
-    ["gh pr view 12", false],
-    ["gh pr list --state open", false],
-    ["git commit -m 'gh pr create'", false],
-    ["URL=$(gh pr create --title x --body-file /tmp/b.md)", true],
-    ["url=$(gh issue create -t a -b b) && echo $url", true],
-    ["gh pr new --title x --body-file /tmp/b.md", true],
-    ["gh issue new -t x -b y", true],
-    ["gh pr edit 12 -tNewTitle", true],
-    ["gh issue edit 3 -F/tmp/b.md", true],
-    ['gh pr create --title "Add --dry-run option" --body-file /tmp/b.md', true],
-    ["gh pr create --help", false],
-    ["gh issue create -h", false],
-    ["gh pr create --title x --body y --dry-run", false],
-    ["gh help pr create", false],
-    ['gh search issues "pr create fails"', false],
-    ['gh release create v1 --notes "issue create"', false],
-  ];
-  for (const [command, expected] of cases) {
-    assertEquals(
-      await publishesText(await getSegments(command), command),
-      expected,
-      command,
-    );
-  }
-});
-
-test("takeDeliverableHint: once per session and subagent, never without a session", async () => {
-  const { takeDeliverableHint } = await import("./bash-policy.ts");
-  const dir = await mkdtemp(join(tmpdir(), "deliverable-hint-"));
-  try {
-    assertEquals(takeDeliverableHint({ session_id: "s1" }, dir), true);
-    assertEquals(takeDeliverableHint({ session_id: "s1" }, dir), false);
-    assertEquals(
-      takeDeliverableHint({ session_id: "s1", agent_id: "a1" }, dir),
-      true,
-    );
-    assertEquals(takeDeliverableHint({ session_id: "s2" }, dir), true);
-    assertEquals(takeDeliverableHint({}, dir), false);
-  } finally {
-    await rm(dir, { recursive: true });
-  }
-});
-
-test("entry point: the first PR creation of a session is held back with the hint, the retry passes", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "deliverable-hint-entry-"));
-  try {
-    const call = () =>
-      run(HOOK_SCRIPT, [], {
-        stdin: JSON.stringify({
-          tool_name: "Bash",
-          tool_input: {
-            command: "gh pr create --title x --body-file /tmp/b.md",
-          },
-          session_id: "entry-session",
-        }),
-        env: { TMPDIR: dir },
-      });
-    const first = await call();
-    assertEquals(first.code, 2, first.stderr);
-    assertStringIncludes(first.stderr, "Load the writing skill");
-    const second = await call();
-    assertEquals(second.code, 0, second.stderr);
-  } finally {
-    await rm(dir, { recursive: true });
-  }
-});
-
-test("alreadyRevised: a transcript that loaded the writing skill counts as revised", async () => {
-  const { alreadyRevised } = await import("./bash-policy.ts");
-  const dir = await mkdtemp(join(tmpdir(), "deliverable-transcript-"));
-  try {
-    const loaded = join(dir, "loaded.jsonl");
-    await writeFile(
-      loaded,
-      '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"writing"}}]}}\n',
-    );
-    const other = join(dir, "other.jsonl");
-    await writeFile(
-      other,
-      '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"create-pr"}}]}}\n{"type":"user","message":{"content":[{"type":"tool_result","content":"return t.includes(\'\\"input\\":{\\"skill\\":\\"writing\\"\'); <command-name>/writing</command-name>"}]}}\n',
-    );
-    assertEquals(await alreadyRevised(loaded), true);
-    assertEquals(await alreadyRevised(other), false);
-    assertEquals(await alreadyRevised(join(dir, "missing.jsonl")), false);
-    assertEquals(await alreadyRevised(undefined), false);
-  } finally {
-    await rm(dir, { recursive: true });
-  }
-});
-
-test("entry point: a project rule that refuses the command shows its own reason before the hint", async () => {
-  await withProjectRules(
-    'rules:\n  - pattern: "gh pr create*"\n    message: "PROJECT RULE"\n',
-    async (dir) => {
-      const tmp = await mkdtemp(join(tmpdir(), "deliverable-rule-"));
-      try {
-        const { code, stderr } = await run(HOOK_SCRIPT, [], {
-          stdin: JSON.stringify({
-            tool_name: "Bash",
-            tool_input: { command: "gh pr create -t x -b y" },
-            session_id: "rule-session",
-            cwd: dir,
-          }),
-          env: { TMPDIR: tmp },
-        });
-        assertEquals(code, 2, stderr);
-        assertStringIncludes(stderr, "PROJECT RULE");
-      } finally {
-        await rm(tmp, { recursive: true });
-      }
-    },
-  );
-});
-
-test("entry point: CLAUDE_DELIVERABLE_HINT_SKIP=1 lets the first PR creation through", async () => {
-  const tmp = await mkdtemp(join(tmpdir(), "deliverable-skip-"));
-  try {
-    const { code, stderr } = await run(HOOK_SCRIPT, [], {
-      stdin: JSON.stringify({
-        tool_name: "Bash",
-        tool_input: { command: "gh pr create -t x -b y" },
-        session_id: "skip-session",
-      }),
-      env: { TMPDIR: tmp, CLAUDE_DELIVERABLE_HINT_SKIP: "1" },
-    });
-    assertEquals(code, 0, stderr);
-  } finally {
-    await rm(tmp, { recursive: true });
-  }
-});
-
-test("ownTranscript: a subagent reads its own transcript beside the session's", async () => {
-  const { ownTranscript } = await import("./bash-policy.ts");
-  assertEquals(
-    ownTranscript({ transcript_path: "/p/s1.jsonl" }),
-    "/p/s1.jsonl",
-  );
-  assertEquals(
-    ownTranscript({ transcript_path: "/p/s1.jsonl", agent_id: "a7" }),
-    "/p/s1/subagents/agent-a7.jsonl",
-  );
-  assertEquals(ownTranscript({ agent_id: "a7" }), undefined);
 });
 
 // --- tmux on the user's server, every session ---

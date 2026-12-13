@@ -1,6 +1,6 @@
 ---
 name: create-pr
-description: Creates a GitHub pull request following project conventions. Use when the user asks to create a PR, submit changes for review, or open a pull request. Handles commit analysis, branch management, and PR creation using the gh CLI tool.
+description: Opens a GitHub pull request, or edits its title or body, following the repository's PR templates and CONTRIBUTING rules. Use when the user asks to create, open, or update a PR.
 argument-hint: "[draft] [ja] [no-watch]"
 ---
 
@@ -101,16 +101,27 @@ Before creating the PR:
 
 ## Create the Pull Request
 
-### PR Body Format
+### The repository's rules
 
-First, check if a PR template exists in the repository:
+GitHub applies none of these and enforces none: `gh pr create` with `--body`, `--body-file` or `--fill`, and the REST API, publish the body as given, with no template (checked 2026-12-13 on a test repository). Reading and following them is this skill's job.
 
-```bash
-cat .github/pull_request_template.md 2>/dev/null || echo "NO_TEMPLATE"
-```
+1. **The repository's own procedure** in `AGENTS.md` or `CLAUDE.md` (a changeset to add, a script that opens the PR, a title format, a language) wins over everything below that it covers. The writing step below still applies to the text an agent writes, whichever way the PR is opened.
+2. **CONTRIBUTING.md**: read it once, from `.github/`, the root or `docs/` of the repository; without one, from the account's `.github` repository (`gh api repos/<owner>/.github/contents/CONTRIBUTING.md`, also under `.github/` and `docs/` there). Follow what it says about PRs.
+3. **Templates**: ask GitHub, not the checkout, because it resolves every location (root, `docs/`, `.github/`, a `PULL_REQUEST_TEMPLATE/` directory), any case of the file name, and the account's `.github` default for a repository with none of its own. Only the default branch counts. For the repository the PR targets:
 
-- **If a template exists**: Read and fill in its sections based on the gathered context. Follow the template structure strictly.
-- **If no template exists**: Use the following default format:
+   ```bash
+   gh api graphql -f query='query($o:String!,$n:String!){repository(owner:$o,name:$n){pullRequestTemplates{filename body}}}' -f o=<owner> -f n=<repo>
+   ```
+
+   With several, pick the one that fits the change by its name and content, and name the one picked in the report; GitHub never picks one by itself. Ask the user only when a person is in the conversation and the choice is a real toss-up.
+
+When a template is used, keep its structure, because a reader takes what it shows as a claim:
+
+- Keep every heading, in order. A section with nothing to say gets `N/A`.
+- Tick a checklist item only when this work did it and it was checked; leave the others unticked and in place.
+- Keep HTML comments: bots read some of them as markers.
+
+Without a template, use the default format:
 
 ```markdown
 ## Summary
@@ -168,7 +179,7 @@ Write the PR body to a temporary file using the **Write** tool:
 
 - File path: `/tmp/pr-body-<random>.md` (use a short random suffix, e.g. 6 alphanumeric chars, to avoid conflicts across parallel sessions)
 
-Before creating the PR, load the **writing** skill and revise the title and the body file with it: it removes conversation residue, checks the body against the diff, and fixes the wording for a reader who never saw the conversation.
+Before creating the PR, load the **writing** skill and revise the title and the body file with it: it removes conversation residue, checks the body against the diff, and fixes the wording for a reader who never saw the conversation. Tell it which lines came from a template (headings, checklist item text, HTML comments): it revises only the text written for this PR and leaves those as they are. A body a tool generates (a release PR, a changeset PR) is not revised.
 
 Then create the PR referencing the file:
 
@@ -177,6 +188,10 @@ gh pr create --title "PR_TITLE" --body-file /tmp/pr-body-<random>.md --base <bas
 ```
 
 - If `draft` was passed in `$ARGUMENTS`, add the `--draft` flag
+
+## Changing an existing PR
+
+To rewrite an existing PR's title or body (`gh pr edit --title`, `--body-file`), start from its current body (`gh pr view <number> --json body -q .body` into a file), change only what needs changing, and revise only the changed text with the **writing** skill before `gh pr edit`. The template's structure stays as above. A pushed change that makes an attached image stale is under Images.
 
 ## Post-Creation
 

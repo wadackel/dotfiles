@@ -37,7 +37,7 @@ Say how things are only from what was read or run in this session, and mark the 
 
 The implementing agent reads what you write; the user rarely reads it again. So the user's review happens in the conversation: before writing, say briefly what will be recorded as decided and what stays undecided, and let them correct it. Everything in that summary is something the user has already decided or chosen to leave open; nothing in it is new to them. Nothing in the written text asks the user anything.
 
-Write where the implementer reads. For a feature in an existing repository that is a GitHub Issue; when the project keeps a spec document, update it rather than starting a second one. Creating or editing an Issue, commenting on one, committing or pushing, and writing to any document outside the working tree all publish what you wrote, so do each only when the user has said to. Agreeing with the summary settles what it says, not where it goes.
+Write where the implementer reads. For a feature in an existing repository that is a GitHub Issue, filed or edited with the create-issue skill; when the project keeps a spec document, update it rather than starting a second one. Creating or editing an Issue, commenting on one, committing or pushing, and writing to any document outside the working tree all publish what you wrote, so do each only when the user has said to. Agreeing with the summary settles what it says, not where it goes.
 
 Record what to build, not how:
 
@@ -49,6 +49,6 @@ Record what to build, not how:
 
 File paths, step-by-step changes, lists of callers, and test names stay out. The implementer reads the code again anyway, and a recorded procedure goes stale and pulls the implementer toward it.
 
-Do not add a review pass over the draft. Holes are found during the conversation, where the user can decide them; a separate reviewer after the draft costs time and tokens for findings that arrive too late to discuss. Wording is another matter: before filing, revise the text with the writing skill, which changes how the decisions read and leaves the decisions alone.
+Do not add a review pass over the draft. Holes are found during the conversation, where the user can decide them; a separate reviewer after the draft costs time and tokens for findings that arrive too late to discuss. Wording is another matter: the text is revised with the writing skill before it is published (create-issue does this for an Issue), which changes how the decisions read and leaves the decisions alone.
 
 When the feature will not fit one pull request, say where it can be cut and whether each part can be run and checked without the others. How the parts are run (one per session with human review, or several at once) is for the repository's instructions and the user.

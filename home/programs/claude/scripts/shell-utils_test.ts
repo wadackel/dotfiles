@@ -3,52 +3,15 @@ import { assertEquals, assertMatch, assertNotMatch } from "@std/assert";
 import {
   getSegments,
   getSegmentsFallback,
-  globToRegex,
   parseCommand,
   stripHeredocs,
 } from "./shell-utils.ts";
 
-// ===== globToRegex =====
-
-test("globToRegex: wildcard suffix matches", () => {
-  assertMatch("git -C /tmp status", globToRegex("git -C *"));
-});
-
-test("globToRegex: wildcard suffix does not match unrelated command", () => {
-  assertNotMatch("git status", globToRegex("git -C *"));
-});
-
-test("globToRegex: exact match without wildcards", () => {
-  assertMatch("git", globToRegex("git"));
-  assertNotMatch("git status", globToRegex("git"));
-});
-
-test("globToRegex: prefix wildcard", () => {
-  assertMatch("npm run build", globToRegex("* run *"));
-  assertMatch("pnpm run test", globToRegex("* run *"));
-  assertNotMatch("npm install", globToRegex("* run *"));
-});
-
-test("globToRegex: dot in pattern is literal, not regex wildcard", () => {
-  assertMatch("a.b", globToRegex("a.b"));
-  assertNotMatch("a-b", globToRegex("a.b"));
-});
-
-test("globToRegex: npx pattern", () => {
-  assertMatch("npx tsc --watch", globToRegex("npx *"));
-  assertMatch("npx create-react-app my-app", globToRegex("npx *"));
-  assertNotMatch("pnpm exec tsc", globToRegex("npx *"));
-});
-
-test("globToRegex: wildcard matches newlines (multiline segment)", () => {
-  // Heredoc-stripped segments may contain embedded newlines
-  const segment = "gh pr create --title Test --body \"$(cat <<'HEREDOC'\n)\"";
-  assertMatch(segment, globToRegex("gh pr create * <<*"));
-  assertNotMatch(
-    "gh pr create --title Test --body-file /tmp/body.md",
-    globToRegex("gh pr create * <<*"),
-  );
-});
+// The segment tests check what a glob over a whole segment would see.
+function globToRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("^" + escaped.replace(/\*/g, "[\\s\\S]*") + "$");
+}
 
 // ===== getSegments =====
 
@@ -205,22 +168,6 @@ test("integration: git -C inside for loop is caught", async () => {
     'for d in */; do git -C "$d" status; done',
   );
   assertEquals(segments.some((s) => globToRegex("git -C *").test(s)), true);
-});
-
-// ===== Rule.exclude =====
-
-test("exclude: npx scaffdog is not blocked when excluded", () => {
-  const pattern = globToRegex("npx *");
-  const exclude = globToRegex("npx scaffdog *");
-  const segment = "npx scaffdog generate component";
-  assertEquals(pattern.test(segment) && !exclude.test(segment), false);
-});
-
-test("exclude: npx tsc is still blocked when not in exclude list", () => {
-  const pattern = globToRegex("npx *");
-  const exclude = globToRegex("npx scaffdog *");
-  const segment = "npx tsc --noEmit";
-  assertEquals(pattern.test(segment) && !exclude.test(segment), true);
 });
 
 // ===== Heredoc handling =====

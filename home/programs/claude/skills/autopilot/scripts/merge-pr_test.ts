@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, type RunResult } from "../../../../agents/lib/proc.ts";
 import {
-  bashPolicy,
   changeOf,
   type Deps,
   findUnitsRow,
@@ -234,7 +233,6 @@ function fakeDeps(sim: Sim): Deps {
     sleep: async (ms) => {
       t += ms;
     },
-    policy: async () => null,
     gh: async (args) => {
       sim.calls.push(args);
       const [a, b] = args;
@@ -684,33 +682,6 @@ test("a merge whose response was lost is found merged and recorded", () =>
     assertEquals(await cellOf(sim, "State"), "done");
   }));
 
-test(
-  "a repository's bash-policy rule against the merge refuses it",
-  () =>
-    scenario(nothing, async (sim) => {
-      await mkdir(join(sim.repo, ".claude"));
-      await writeFile(
-        join(sim.repo, ".claude", "bash-policy.yaml"),
-        'rules:\n  - pattern: "gh pr merge *"\n    message: "merge by hand in this repository"\n',
-      );
-      const out = await mergePr(opts(sim), {
-        ...fakeDeps(sim),
-        policy: bashPolicy,
-      });
-      assertEquals(out.result, "refused");
-      assertMatch(
-        out.lines.join("\n"),
-        /bash-policy refuses `gh pr merge 8 .*merge by hand in this repository/,
-      );
-      assertEquals(merges(sim).length, 0);
-      assertEquals(
-        await bashPolicy("git push origin HEAD:refs/heads/feat", sim.wt),
-        null,
-      );
-    }),
-  20_000,
-);
-
 test("a failed run or a page still to check leaves the row merged", async () => {
   await scenario(nothing, async (sim) => {
     sim.runs = [{
@@ -836,19 +807,35 @@ test(
   "a stack's bottom merges with gh stack merge, checked right before in the repository it acts on",
   async () => {
     const stack = { stack: true, ownBranch: false, worktree: undefined };
+    // The last `pr view` before the merge is the re-read right before it: count the
+    // views a clean run makes before merging, then move the head just before that one.
+    let viewsBeforeMerge = 0;
     await scenario(nothing, async (sim) => {
-      const out = await mergePr(opts(sim, stack), fakeDeps(sim));
+      const deps = fakeDeps(sim);
+      const gh = deps.gh;
+      let merged = false;
+      deps.gh = (args, o) => {
+        if (args[1] === "merge") merged = true;
+        if (!merged && args[0] === "pr" && args[1] === "view") {
+          viewsBeforeMerge++;
+        }
+        return gh(args, o);
+      };
+      const out = await mergePr(opts(sim, stack), deps);
       assertEquals(out.result, "done", out.lines.join("\n"));
       assertEquals(merges(sim), [["stack", "merge", "8", "--yes", "--squash"]]);
     });
     await scenario(nothing, async (sim) => {
       const deps = fakeDeps(sim);
-      let asked = 0;
-      deps.policy = async (command) => {
-        if (command.startsWith("gh stack merge") && ++asked === 2) {
+      const gh = deps.gh;
+      let views = 0;
+      deps.gh = async (args, o) => {
+        if (
+          args[0] === "pr" && args[1] === "view" && ++views === viewsBeforeMerge
+        ) {
           await pushAsSomeoneElse(sim);
         }
-        return null;
+        return gh(args, o);
       };
       const out = await mergePr(opts(sim, stack), deps);
       assertEquals(out.result, "refused");
@@ -956,22 +943,6 @@ test("--delete-branch on a branch this run did not create is refused", () =>
       /--delete-branch: the PR was opened by renovate\[bot\]/,
     );
     assertEquals(merges(sim).length, 0);
-  }));
-
-test("a merge the repository forbids is refused before a rebase pushes anything", () =>
-  scenario(baseMoved, async (sim) => {
-    sim.mergeState = "DIRTY";
-    const asked: string[] = [];
-    const deps = fakeDeps(sim);
-    deps.policy = async (command) => {
-      asked.push(command);
-      return command.startsWith("gh pr merge") ? "merge by hand" : null;
-    };
-    const out = await mergePr(opts(sim), deps);
-    assertEquals(out.result, "refused");
-    assertEquals(asked.length, 1);
-    assertEquals(await feat(sim), sim.startHead);
-    assertEquals(await git(sim.wt, "rev-parse", "HEAD"), sim.startHead);
   }));
 
 // ---- the command itself ------------------------------------------------

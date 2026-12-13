@@ -1,50 +1,23 @@
 #!/usr/bin/env -S bun --no-env-file --no-install --config=/dev/null
 
-// PreToolUse hook: declarative bash command guard.
-// Reads rules from YAML config files (global + project-level) and blocks
-// commands where any segment matches a defined glob pattern.
-//
-// Config files: bash-policy.yaml
-//   - Global: same directory as this script (~/.claude/scripts/bash-policy.yaml)
-//   - Project: .claude/bash-policy.yaml (searched upward from cwd)
-//
-// YAML format:
-//   rules:
-//     - pattern: "git push *renovate/*"
-//       message: "This push closes the Renovate PR; add the stop-updating label and push from a terminal"
+// PreToolUse hook on Bash: refuses what auto mode lets through but must not run.
+// - breaker-reviewer (agent_type in the input): no tmux outside a private socket, no
+//   launchctl, curl or wget. exploratory-session: no tmux outside its sandbox, no
+//   launchctl, no GitHub writes through gh, no git push or git worktree add.
+// - In every session, a tmux command that ends or changes what the user sees on their
+//   own tmux server.
+// Exit 2 with the reason on stderr refuses the call; exit 0 with no output lets it run.
 
-import { closeSync, mkdirSync, openSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { text } from "node:stream/consumers";
-import { parse } from "@std/yaml";
 import { run } from "../../agents/lib/proc.ts";
-import {
-  getSegments,
-  globToRegex,
-  stripGitGlobalFlags,
-  stripHeredocs,
-} from "./shell-utils.ts";
-
-export interface Rule {
-  pattern: string;
-  message: string;
-  exclude?: string[];
-}
-
-interface Config {
-  rules?: Rule[];
-}
+import { getSegments, stripHeredocs } from "./shell-utils.ts";
 
 interface HookInput {
   tool_name: string;
   tool_input: { command: string };
   cwd?: string;
-  session_id?: string;
-  transcript_path?: string;
-  /** Set on a tool call made inside a subagent; absent for the main session. */
-  agent_id?: string;
   agent_type?: string;
 }
 
@@ -745,157 +718,6 @@ async function refusalIn(
   return null;
 }
 
-/** Load and parse YAML config. Returns empty array on missing file or parse error. */
-export async function loadRules(path: string): Promise<Rule[]> {
-  try {
-    const content = await readFile(path, "utf8");
-    const config = parse(content) as Config;
-    return config?.rules ?? [];
-  } catch {
-    return [];
-  }
-}
-
-/** Walk up from cwd to find .claude/bash-policy.yaml */
-export async function findProjectConfig(cwd: string): Promise<string | null> {
-  let dir = cwd;
-  while (true) {
-    const candidate = join(dir, ".claude", "bash-policy.yaml");
-    try {
-      await stat(candidate);
-      return candidate;
-    } catch {
-      const parent = dirname(dir);
-      if (parent === dir) return null;
-      dir = parent;
-    }
-  }
-}
-
-/** The first rule whose pattern matches the segment as written or with git's global flags stripped. */
-export function matchRule(rules: Rule[], segment: string): Rule | null {
-  const forms = [segment, stripGitGlobalFlags(segment)];
-  for (const rule of rules) {
-    const regex = globToRegex(rule.pattern);
-    const excludeRegexes = (rule.exclude ?? []).map(globToRegex);
-    if (!forms.some((f) => regex.test(f))) continue;
-    if (forms.some((f) => excludeRegexes.some((er) => er.test(f)))) continue;
-    return rule;
-  }
-  return null;
-}
-
-// --- Deliverable hint ---
-
-// The writing skill's description fired on 4 of 24 requests to draft a PR or an
-// Issue, because the model runs git or reads files before it looks at the skill
-// listing, and half of the PRs and Issues created here came from sessions that never
-// loaded create-pr. Publishing is the moment every route shares, so the first such
-// command of a session (or of a subagent) is held back once with a pointer to the skill.
-export const DELIVERABLE_HINT = [
-  "[bash-policy] This command publishes the title or body of a PR or an Issue.",
-  "Load the writing skill and revise that text with it (the --body-file in place, or the --title and --body values), then run the command again.",
-  "If the user gave this exact text to publish, run the command again unchanged. This check stops only the first such command of a session; the next one runs.",
-].join("\n");
-
-// pflag accepts a short flag's value attached (`-tTitle`, `-F/tmp/b.md`).
-const TEXT_FLAGS =
-  /^(--title|--body|--body-file|--fill|--fill-first|--fill-verbose)(=|$)|^-[tbF]/;
-// gh's own options that take a value come before the command group.
-const GH_VALUE_OPTIONS = new Set(["-R", "--repo", "--hostname"]);
-
-/** gh's command group and verb, skipping gh's own options (`gh -R o/r pr create`). */
-function ghCommand(args: string[]): [string, string, string[]] {
-  const positional: number[] = [];
-  for (let i = 0; i < args.length && positional.length < 2; i++) {
-    if (GH_VALUE_OPTIONS.has(args[i])) i++;
-    else if (!args[i].startsWith("-")) positional.push(i);
-  }
-  const [g, v] = positional;
-  return [
-    args[g] ?? "",
-    args[v] ?? "",
-    v === undefined ? [] : args.slice(v + 1),
-  ];
-}
-
-// The segments lose their quotes (`--title "Add --dry-run"` becomes three words), so
-// the flags that publish nothing are looked for in the command with quoted text removed.
-const NO_PUBLISH = /(^|\s)(--help|-h|--dry-run)(?=\s|=|$)/;
-function withoutQuoted(command: string): string {
-  return command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""');
-}
-
-export function publishesText(
-  segments: string[],
-  command = "",
-): Promise<boolean> {
-  // Looking up the flags first is common, and it must not use up the one hint.
-  if (NO_PUBLISH.test(withoutQuoted(command))) return Promise.resolve(false);
-  return refusalIn(segments, (head, words) => {
-    if (head !== "gh") return null;
-    const [group, verb, rest] = ghCommand(words.slice(1));
-    if (group !== "pr" && group !== "issue") return null;
-    if (verb === "create" || verb === "new") return "publishes";
-    if (verb === "edit" && rest.some((w) => TEXT_FLAGS.test(w))) {
-      return "publishes";
-    }
-    return null;
-  }).then((hit) => hit !== null);
-}
-
-// create-pr and spec revise with the writing skill before they publish; holding their
-// command back as well would only cost a turn, so a transcript that already shows the
-// skill being called counts as revised. Only the tool call's own JSON is matched: in a
-// tool result the same text has its quotes escaped, so reading this file does not count.
-export async function alreadyRevised(
-  transcriptPath: string | undefined,
-): Promise<boolean> {
-  if (!transcriptPath) return false;
-  try {
-    const info = await stat(transcriptPath);
-    if (!info.isFile() || info.size > 64_000_000) return false;
-    const t = await readFile(transcriptPath, "utf8");
-    return t.includes('"input":{"skill":"writing"');
-  } catch {
-    return false;
-  }
-}
-
-// A subagent's hook input names the session's transcript; its own calls are kept
-// beside it under subagents/, so that is the file that shows whether it ran the skill.
-export function ownTranscript(
-  input: Pick<HookInput, "transcript_path" | "agent_id">,
-): string | undefined {
-  const t = input.transcript_path;
-  if (!t || !input.agent_id) return t;
-  return join(
-    t.replace(/\.jsonl$/, ""),
-    "subagents",
-    `agent-${input.agent_id}.jsonl`,
-  );
-}
-
-// A subagent's hook input carries its parent's session_id, so the key adds agent_id;
-// "wx" creates the marker exclusively, so two commands at once are held back only once.
-export function takeDeliverableHint(
-  input: Pick<HookInput, "session_id" | "agent_id">,
-  markerDir = join(tmpdir(), "claude-deliverable-hint"),
-): boolean {
-  if (!input.session_id) return false;
-  const key = `${input.session_id}-${input.agent_id ?? "main"}`.replace(
-    /[^\w-]/g,
-    "_",
-  );
-  try {
-    mkdirSync(markerDir, { recursive: true });
-    closeSync(openSync(join(markerDir, key), "wx"));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 // --- Entry point ---
 
 if (import.meta.main) {
@@ -905,20 +727,6 @@ if (import.meta.main) {
 
   const command = input.tool_input.command;
   const cwd = input.cwd ?? process.cwd();
-
-  // Load global config (co-located with this script)
-  const globalRules = await loadRules(
-    join(import.meta.dirname, "bash-policy.yaml"),
-  );
-
-  // Load project config (walk up from cwd)
-  const projectConfigPath = await findProjectConfig(cwd);
-  const projectRules = projectConfigPath
-    ? await loadRules(projectConfigPath)
-    : [];
-
-  // Project rules checked first, then global
-  const rules = [...projectRules, ...globalRules];
 
   const agentRefusal = input.agent_type === "breaker-reviewer"
     ? async () => breakerRefusal(await getSegments(command))
@@ -946,37 +754,5 @@ if (import.meta.main) {
       );
       process.exit(2);
     }
-  }
-
-  // Parsing costs more than the rest of this hook, and with no rules most commands
-  // used to skip it; only a command that names gh can publish.
-  const namesGh = /\bgh\b/.test(command);
-  if (rules.length === 0 && !namesGh) process.exit(0);
-
-  const segments = await getSegments(command);
-  if (segments.length === 0) process.exit(0);
-
-  for (const segment of segments) {
-    const rule = matchRule(rules, segment);
-    if (!rule) continue;
-    console.error(
-      [
-        `[bash-policy] Pattern matched: "${rule.pattern}"`,
-        rule.message,
-        `Blocked: ${command}`,
-      ].join("\n"),
-    );
-    process.exit(2);
-  }
-
-  // After the rules, so a command a rule refuses shows the rule's reason first.
-  if (
-    namesGh && process.env.CLAUDE_DELIVERABLE_HINT_SKIP !== "1" &&
-    await publishesText(segments, command) &&
-    // The marker first, so the transcript is read at most once a session.
-    takeDeliverableHint(input) && !(await alreadyRevised(ownTranscript(input)))
-  ) {
-    console.error([DELIVERABLE_HINT, `Blocked once: ${command}`].join("\n"));
-    process.exit(2);
   }
 }

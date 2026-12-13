@@ -10,7 +10,6 @@
 import { randomBytes } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { run, type RunResult } from "../../../../agents/lib/proc.ts";
 
@@ -21,8 +20,6 @@ export type Gh = (
 
 export type Deps = {
   gh: Gh;
-  /** The refusal message bash-policy gives `command` run in `cwd`, or null when it passes. */
-  policy: (command: string, cwd: string) => Promise<string | null>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
 };
@@ -389,17 +386,6 @@ async function settledChecks(
   return finished ?? "timeout";
 }
 
-async function allowedBy(
-  deps: Deps,
-  command: string,
-  cwd: string,
-): Promise<void> {
-  const refusal = await deps.policy(command, cwd);
-  if (refusal) {
-    throw new Stop("refused", `bash-policy refuses \`${command}\`: ${refusal}`);
-  }
-}
-
 // ---- rebase ------------------------------------------------------------
 
 // Why the PR's branch is not one this run created, or null when it is. Both the rebase and
@@ -474,15 +460,6 @@ async function rebaseInWorktree(
     `HEAD:refs/heads/${view.headRefName}`,
   ];
   const base = `origin/${view.baseRefName}`;
-  for (
-    const args of [
-      ["rebase", "--quiet", base],
-      ["reset", "--quiet", "--hard", old],
-      pushArgs,
-    ]
-  ) {
-    await allowedBy(deps, `git ${args.join(" ")}`, wt);
-  }
 
   await gitOut(wt, ["fetch", "--quiet", "origin", view.baseRefName]);
   const forkPoint = await gitOut(wt, ["merge-base", old, base]);
@@ -606,7 +583,6 @@ async function mergeOnce(
   expected: Expected,
 ) {
   const args = mergeArgs(opts, repo, pr, expected.head);
-  await allowedBy(deps, `gh ${args.join(" ")}`, opts.cwd);
   if (opts.stack) {
     // `gh stack merge` takes no head to pin and no -R, so read the PR once more right
     // before, and check that the directory it runs in is the repository read.
@@ -741,12 +717,6 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
           throw new Stop("refused", `--delete-branch: ${foreign}`);
         }
       }
-      // Asked before a rebase too, so a merge the repository forbids pushes nothing first.
-      await allowedBy(
-        deps,
-        `gh ${mergeArgs(opts, repo, pr, head).join(" ")}`,
-        opts.cwd,
-      );
       let pinned = head;
       const rebase = async () => {
         pinned = await rebaseInWorktree(deps, {
@@ -882,33 +852,6 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
 // ---- cli ---------------------------------------------------------------
 
 const EXIT = { done: 0, merged: 1, refused: 2, iterate: 3, error: 4 } as const;
-const BUN_FLAGS = ["--no-env-file", "--no-install", "--config=/dev/null"];
-const BASH_POLICY = join(
-  import.meta.dirname,
-  "../../../scripts/bash-policy.ts",
-);
-
-// The push and the merge run as children of this script, where no PreToolUse hook sees
-// them, so each goes through bash-policy as the Bash call it stands for.
-export async function bashPolicy(command: string, cwd: string) {
-  const r = await run(process.execPath, [...BUN_FLAGS, BASH_POLICY], {
-    cwd,
-    stdin: JSON.stringify({
-      hook_event_name: "PreToolUse",
-      session_id: "autopilot-merge-pr",
-      tool_name: "Bash",
-      tool_input: { command },
-      cwd,
-    }),
-  });
-  if (r.code === 0) return null;
-  if (r.code === 2) {
-    return r.stderr.trim().split("\n").map((l) => l.trim()).filter(Boolean)
-      .join(" ") || "refused";
-  }
-  throw new Error(`bash-policy exited ${r.code}: ${firstLine(r.stderr)}`);
-}
-
 const USAGE =
   "usage: merge-pr.ts --ledger <path> --unit <#> --method squash|merge|rebase [--own-branch --worktree <path>] [--stack] [--delete-branch] [--surface] [--base <branch>] [--repo <owner/name>]";
 
@@ -947,7 +890,6 @@ async function main() {
   }
   const deps: Deps = {
     gh: (args, o) => run("gh", args, { cwd: o?.cwd }),
-    policy: bashPolicy,
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
   };

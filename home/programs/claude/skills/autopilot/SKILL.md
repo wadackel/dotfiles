@@ -69,7 +69,7 @@ Pass `--own-branch` with `--worktree`, and `--delete-branch`, only for a branch 
 
 - refuses unless the row reads as `ledger.md` says (`Review` `PASS at <sha>`, a `Check` that ends in `CLEAR` or the second check) and that sha and the `ALL_PASS head` equal the PR's head, since a review or a verdict for an older head does not count; it also refuses when the head moves while it waits or the PR targets another base, waits for pending checks, and refuses failing ones;
 - rebases a PR that conflicts with the base after another lane merged (`DIRTY`) or is refused as out of date, in the unit's worktree, only with `--own-branch`, when the row's `Branch` is the PR's branch and the PR was opened by the account `gh` runs as, and when it is not a stack layer, has checks, and the worktree is clean at the PR's head; it keeps the rebase only when the change from the base is the one reviewed, then pushes it, waits for its checks, and writes the new head into the row. A PR merely behind is not rebased, because a rebase restarts CI;
-- asks `bash-policy.ts` about its rebase, its push, and its merge as the Bash calls they stand for, before the first of them runs, since no hook sees a script's own commands, and refuses what it blocks; `--delete-branch` on a branch it cannot show to be this run's is refused the same way;
+- refuses `--delete-branch` on a branch it cannot show to be this run's;
 - merges with the PR's head pinned, writes the merge commit into `Verified by`, waits for the workflow runs on the merge commit, and sets `State` to `done`, or to `merged` when a run failed or `--surface` was given.
 
 It ends with `RESULT:` and what to act on:
