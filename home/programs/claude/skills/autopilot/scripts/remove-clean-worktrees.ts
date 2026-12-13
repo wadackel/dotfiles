@@ -12,7 +12,7 @@ export type Outcome =
 
 type Entry = { path: string; locked: string | null };
 
-const IN_PROGRESS = [
+export const IN_PROGRESS = [
   "rebase-merge",
   "rebase-apply",
   "MERGE_HEAD",
@@ -24,11 +24,11 @@ const IN_PROGRESS = [
 
 const git = (cwd: string, args: string[]) => run("git", ["-C", cwd, ...args]);
 
-const firstLine = (text: string) => text.trim().split("\n")[0] ?? "";
+export const firstLine = (text: string) => text.trim().split("\n")[0] ?? "";
 
 // From `git worktree list --porcelain -z`: without -z, git quotes a path or a lock reason
 // that holds special characters.
-function parseWorktreeList(porcelain: string): Entry[] {
+export function parseWorktreeList(porcelain: string): Entry[] {
   const entries: Entry[] = [];
   for (const block of porcelain.split("\0\0")) {
     const lines = block.split("\0").filter(Boolean);

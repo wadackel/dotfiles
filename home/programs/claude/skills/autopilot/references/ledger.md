@@ -52,7 +52,7 @@ Advisor: <agent id>
 
 ## Notes
 
-- <unit #>: <a closing-check finding left after the second check, a worktree that could not be removed, or something found outside the units>
+- <unit #>: <a closing-check finding left after the second check, a worktree or a cache folder that could not be removed, or something found outside the units>
 
 ## Advisor log
 

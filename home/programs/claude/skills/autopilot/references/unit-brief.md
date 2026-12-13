@@ -12,7 +12,7 @@ This unit: <what it delivers, and the done criteria it serves, quoted from the l
 Depends on: <unit numbers with their merged PR or branch, or none>
 Start: <base branch and sha; for a stack layer, the parent layer's branch>
 Lane: <k>
-Setup: you run in a fresh worktree with nothing installed; first run <the repository's dependency install command, or "nothing to install">, then <a command that points this worktree's build output at lane k's cache, which units of lane k reuse one after another (for Cargo, only when `git check-ignore -q target` succeeds, so the link stays out of commits and `git worktree remove`: mkdir -p ~/.cache/autopilot/<repo>/lane-<k>/target && ln -s ~/.cache/autopilot/<repo>/lane-<k>/target target), or "no build cache">
+Setup: you run in a fresh worktree with nothing installed; first run <the repository's dependency install command, or "nothing to install">, then <a command that points this worktree's build output at lane k's cache, which units of lane k reuse one after another and the run removes at its end; <run> is the ledger's file name without `.autopilot.md` (for Cargo, only when `git check-ignore -q target` succeeds, so the link stays out of commits and `git worktree remove`: mkdir -p ~/.cache/autopilot/<run>/lane-<k>/target && ln -s ~/.cache/autopilot/<run>/lane-<k>/target target), or "no build cache">
 Ledger (read only, never edit; read its Run rules before your review and your report, and the rows of the units you depend on): <ledger path>
 Do file: ~/.claude/plans/<the ledger's basename without .autopilot.md>-u<n>.do.md
 Scratch: /tmp/autopilot-<the ledger's YYYYMMDDTHHmm>-u<n>
