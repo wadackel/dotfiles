@@ -23,12 +23,17 @@ let
     }
   ];
 
-  # The terminal sandbox of auto mode cannot exec anything under /nix/store
-  # (the login shell included), so every command failed there and came back as
-  # a prompt. always-proceed runs commands outside the sandbox without asking;
-  # a PreToolUse hook that only sets BypassSandbox is treated as a deny on
-  # 1.5.21, which rules out keeping auto mode's own review.
-  settings.toolPermission = "always-proceed";
+  settings = {
+    # The terminal sandbox of auto mode cannot exec anything under /nix/store
+    # (the login shell included), so every command failed there and came back as
+    # a prompt. always-proceed runs commands outside the sandbox without asking;
+    # a PreToolUse hook that only sets BypassSandbox is treated as a deny on
+    # 1.5.21, which rules out keeping auto mode's own review.
+    toolPermission = "always-proceed";
+    altScreenMode = "always";
+    showTips = false;
+    useG1Credits = true;
+  };
 
   # Mirrors the Bash/Edit/Read deny list in ../claude/settings.json. A plain
   # command rule matches word by word, so `rm -rf /opt` misses `rm -rf /opt/x`.
