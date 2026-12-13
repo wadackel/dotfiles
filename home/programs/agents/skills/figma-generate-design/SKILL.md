@@ -3,9 +3,7 @@ name: figma-generate-design
 description: "Use this skill alongside figma-use when the task involves translating an application page, view, or multi-section layout into Figma. Triggers: 'write to Figma', 'create in Figma from code', 'push page to Figma', 'take this app/page and build it in Figma', 'create a screen', 'build a landing page in Figma', 'update the Figma screen to match code', 'convert this modal/dialog/drawer/panel to Figma'. This is the preferred workflow skill whenever the user wants to build or update a full page, modal, dialog, drawer, sidebar, panel, form, dashboard, list, table, card, header, message preview, or other composed product UI in Figma from code or a description—even when the user calls that composed UI a component. Discovers design system components, variables, and styles from Code Connect files, existing screens, and library search, then imports them and assembles views incrementally section-by-section using design system tokens instead of hardcoded values."
 disable-model-invocation: false
 ---
-
 # Build / Update Screens and Views from Design System
-
 **Hard deliverable gate:** Code-to-design output must recreate the UI as editable text, components, icons, and hierarchy.
 Treat any screenshot or flattened rendering of the complete UI only as a visual reference: never upload or import it into the deliverable, including as the wrapper fill or a child node, even if it exists in the repository or appears more pixel-accurate. Before completion, inspect the result; if the UI is not primarily represented by editable layers, rebuild it semantically or report failure.
 
@@ -13,17 +11,11 @@ Use this skill to create or update **screens, views, and multi-section UI contai
 
 **MANDATORY**: You MUST also load [figma-use](../figma-use/SKILL.md) before any `use_figma` call. That skill contains critical rules (color ranges, font loading, etc.) that apply to every script you write.
 
+When available, call `create_session` with `fileKey` and `description` before file reads or edits (create the file first if needed), then pass the returned `sessionId` unchanged to every call that accepts it, including follow-ups and work across files.
+
 **Always include `figma-generate-design` in the comma-separated `skillNames` parameter when calling `use_figma` as part of this skill. If this skill was loaded via an MCP resource, you MUST prefix the name with `resource:` (e.g. `resource:figma-generate-design`).** This is a logging parameter — it does not affect execution.
-
-## HTML-to-Figma Exceptions
-
-Use `html_to_figma` for initial creation in these cases:
-
-- The input is an existing raw or static HTML document. Pass it directly to `html_to_figma`.
-- The prompt asks to create a new design and there is no rendered UI implementation to reproduce. Create a self-contained HTML document and pass it to `html_to_figma`.
-
-If `html_to_figma` is unavailable, follow the existing workflow below.
-
+## Image and vector assets
+Reuse suitable source, captured, or library assets. For new imagery, call `generate_image`. For a new editable icon, logo, or illustration, call `generate_vector_illustration` before authoring SVG paths. Use the returned node in the layout.
 ## Skill Boundaries
 
 - Use this skill when the deliverable is a **composed Figma view** (new or updated) — including a form, dashboard, list, table, card, header, panel, dialog, message preview, or other multi-section container — built from design system component instances. This applies even when the user calls the composed view a component.
@@ -59,8 +51,8 @@ For non-web apps (iOS, Android, etc.) or when updating existing screens, use the
 
 > **Required invariants:**
 >
-> - Complete Code Connect discovery and select the target library before mutating the deliverable. Discovery-only imports and temporary instances are allowed; remove temporary instances immediately.
-> - Apply each selected asset where it is imported. If an import fails, try the next applicable exact result before building a manual fallback.
+> - Resolve required library assets in Step 2 before constructing the deliverable. Discovery-only imports may use verified keys. Remove temporary instances immediately.
+> - Apply each selected asset where it is imported. If a verified import fails, try another verified match if available. Report a section as incomplete when a required asset remains unresolved.
 
 ### Step 1: Understand the Deliverable
 
@@ -89,29 +81,43 @@ For each component you need (e.g., Button, Card, Input), search for its Code Con
 
 From each matching Code Connect file, extract the Figma component URL. Parse `fileKey` and `nodeId` from the URL (convert hyphens to colons: `123-456` → `123:456`). Then resolve component keys via `use_figma`:
 
-**Example:** Code Connect file contains `// url=https://figma.com/design/ABC123/File?node-id=609-35535`. Parse `fileKey` = `ABC123`, `nodeId` = `609:35535`. Run `use_figma` against the **library file** (fileKey `ABC123`, not the target file) to resolve the key:
+**Example:** Code Connect file contains `// url=https://figma.com/design/ABC123/File?node-id=609-35535`. Parse `fileKey` = `ABC123`, `nodeId` = `609:35535`. Run this read-only `use_figma` script in the **source file** `ABC123`:
 
 ```js
 const node = await figma.getNodeByIdAsync("609:35535");
-const set = node?.parent?.type === "COMPONENT_SET" ? node.parent : node;
-if (set?.type === "COMPONENT_SET") {
-  return { assetType: "component_set", componentSetKey: set.key };
+if (node?.type !== "COMPONENT" && node?.type !== "COMPONENT_SET") {
+  return { status: "invalidMapping" };
 }
-if (set?.type === "COMPONENT") {
-  return { assetType: "component", componentKey: set.key };
+const asset = node.parent?.type === "COMPONENT_SET" ? node.parent : node;
+const status = await asset.getPublishStatusAsync();
+if (status !== "CURRENT" && status !== "CHANGED") {
+  return { status, name: asset.name };
 }
-throw new Error("Expected a component or component set");
+return asset.type === "COMPONENT_SET"
+  ? { status, assetType: "component_set", componentSetKey: asset.key }
+  : { status, assetType: "component", componentKey: asset.key };
 ```
 
-Batch multiple lookups in a single call. Use the returned keys with either `importComponentByKeyAsync()` or `importComponentSetByKeyAsync()` depending on each item's `assetType` in Step 4.
-
-Mark resolved components and continue with unresolved ones.
+Batch lookups by source file. `CURRENT` and `CHANGED` both have a published version. Use the corresponding key and importer when the mapping identifies the intended asset. An `UNPUBLISHED` node can still have a `.key`. Keep the mapping and include the unresolved dependency in scoped library search. If the node is gone or identifies the wrong design, flag the mapping for repair and search for the intended asset.
 
 **2a-ii — REQUIRED: Select the library scope, then search and inspect the whole view.** Call `get_libraries`. If the user names one or more libraries, use their exact keys whether they appear in `libraries_added_to_file` or `libraries_available_to_add`. Otherwise search across all libraries in `libraries_added_to_file` together. Pass the selected keys in `includeLibraryKeys` on every search. Only when unresolved gaps have no suitable match, add specifically relevant libraries from `libraries_available_to_add` and retry those unresolved queries; do not broaden to unrelated available libraries. In the first batched `search_design_system` call, include one component query for the requested view or flow alongside queries for unresolved items already known from source or Code Connect inspection. Name the whole-view query by purpose and container (for example, `billing settings drawer`). Inspect the strongest candidate. If it covers two or more requested sections, select it as a foundation; otherwise continue without a whole-view composite.
 
-**2a-iii — Inspect existing screens.** Check if the target file already contains screens using the same design system. One read-only `use_figma` call inventories an existing frame — its component keys, bound variables, and text/effect styles — in a single authoritative pass. Run it once here and reuse the result in 2b and 2c rather than re-walking the frame:
+**2a-iii — Inspect existing screens.** Use one read-only `use_figma` call in the destination to inventory the components, bound variables, and text/effect styles on a representative frame. This records what the screen references. Use the same inventory in 2b and 2c.
 
 ```js
+async function describeVariable(id) {
+  const variable = await figma.variables.getVariableByIdAsync(id);
+  if (!variable) return null;
+  const collection = variable.remote
+    ? await figma.variables.getVariableCollectionByIdAsync(variable.variableCollectionId)
+    : null;
+  return {
+    name: variable.name, id: variable.id, key: variable.key,
+    type: variable.resolvedType, remote: variable.remote,
+    collectionKey: collection?.key, collectionName: collection?.name,
+  };
+}
+
 const frame = figma.currentPage.findOne(n => n.name === "Existing Screen");
 const components = new Map();
 const styles = { text: new Map(), effect: new Map() };
@@ -120,11 +126,14 @@ const variableIds = new Set();
 // boundVariables and style ids can sit on any scene node, so walk them all.
 for (const node of frame?.findAll(() => true) ?? []) {
   if (node.type === "INSTANCE") {
-    const mc = node.mainComponent;
+    const mc = await node.getMainComponentAsync();
     const cs = mc?.parent?.type === "COMPONENT_SET" ? mc.parent : null;
-    const key = cs ? cs.key : mc?.key;
-    if (key && !components.has(key)) {
-      components.set(key, { name: cs ? cs.name : mc.name, key, isSet: !!cs, sampleVariant: mc.name });
+    const asset = cs ?? mc;
+    if (asset && !components.has(asset.id)) {
+      components.set(asset.id, {
+        name: asset.name, id: asset.id, key: asset.key, remote: asset.remote,
+        isSet: !!cs, sampleVariant: mc.name,
+      });
     }
   }
   for (const b of Object.values(node.boundVariables ?? {}).flat()) {
@@ -133,23 +142,29 @@ for (const node of frame?.findAll(() => true) ?? []) {
   for (const [prop, bucket] of [["textStyleId", "text"], ["effectStyleId", "effect"]]) {
     if (prop in node && typeof node[prop] === "string" && node[prop]) {
       const s = await figma.getStyleByIdAsync(node[prop]);
-      if (s) styles[bucket].set(s.id, { name: s.name, id: s.id, key: s.key });
+      if (s) styles[bucket].set(s.id, { name: s.name, id: s.id, key: s.key, type: s.type, remote: s.remote });
     }
   }
 }
-const vars = await Promise.all([...variableIds].map(id => figma.variables.getVariableByIdAsync(id)));
+const variables = await Promise.all([...variableIds].map(describeVariable));
 
 return {
   components: [...components.values()],
-  variables: vars.filter(Boolean).map(v => ({ name: v.name, id: v.id, key: v.key, type: v.resolvedType, remote: v.remote })),
+  variables: variables.filter(Boolean),
   textStyles: [...styles.text.values()],
   effectStyles: [...styles.effect.values()],
 };
 ```
 
-Match `components` against your unresolved components; Code Connect keys from 2a-i stay authoritative. Mark any newly resolved.
+Prefer a valid Code Connect mapping for the same dependency. Reuse matching local components, variables, and styles by destination ID. Existing remote references can stay in place. For new construction, verify the remote assets you need in 2a-iv.
 
 **2a-iv — Search only the gaps needed for construction.** After Code Connect, whole-view discovery, and existing-screen inspection, search for unresolved components and tokens the design still needs. Batch independent one-intent entries, keep `includeLibraryKeys` restricted to the selected library scope, and carry selected keys into the build. Do not delay construction to exhaustively search every unresolved role.
+
+For each required remote candidate from inventory, reuse a matching published result from an earlier search for this destination and library scope, or include it in the next batch with the destination `fileKey` and selected `includeLibraryKeys`. Check the returned `libraryKey` and asset type, plus the variable collection and value type for variables. An exact key match in the intended scope confirms the reference. If the key differs, require evidence of the replacement, such as a current published Code Connect mapping or an explicit migration note. A shared name alone is insufficient.
+
+For new instances of remote components, use the verified key to import the definition. Pass `componentKey` to `figma.importComponentByKeyAsync()` or `componentSetKey` to `figma.importComponentSetByKeyAsync()`. Use the returned component or the intended variant from the returned set.
+
+If a section requires a specific library asset you cannot verify, tell the user before the first construction call and leave that section unbuilt. The importer still checks availability at execution time.
 
 ```
 // Step 1: Discover available libraries
@@ -187,7 +202,7 @@ Component Map:
 
 #### 2b: Discover variables (colors, spacing, radii)
 
-**Inspect existing screens first.** Reuse `variables` from the 2a-iii inventory; if that step was skipped, run the inventory here when an existing screen is available. For unresolved variables, use `search_design_system` with `queries` entries whose `entity` is `"variable"`.
+**Inspect existing screens first.** Use the 2a-iii variable inventory and resolve required remote candidates in 2a-iv with `entity: "variable"`.
 
 > **WARNING: Two different variable discovery methods — do not confuse them.**
 >
@@ -204,15 +219,15 @@ Component Map:
 
 If initial searches return empty, try shorter fragments or different naming conventions — libraries vary widely ("grey" vs "gray", "spacing" vs "space", "color/bg" vs "background").
 
-For library variables (remote = true), import them by key with `figma.variables.importVariableByKeyAsync(key)`. For local variables, use `figma.variables.getVariableByIdAsync(id)` directly.
+Use `figma.variables.getVariableByIdAsync(id)` for a variable already available by ID. If you need to import a library variable, pass the verified key to `figma.variables.importVariableByKeyAsync(key)`.
 
 See [variable-patterns.md](../figma-use/references/variable-patterns.md) for binding patterns.
 
 #### 2c: Discover styles (text styles, effect styles)
 
-Reuse `textStyles` and `effectStyles` from the inventory in 2a-iii or 2b. If no inventory exists, inspect an available screen with the same script. Before hardcoding an unresolved reusable fill/stroke, typography, or effect role, issue a focused `search_design_system` entry with `entity: "style"`, such as "surface", "border", "heading", "body", "shadow", or "elevation". Batch independent entries, but do not exhaustively search roles covered by a selected component or existing-screen style. Search for any styles still missing.
+Use `textStyles` and `effectStyles` from the 2a-iii inventory and resolve required remote candidates in 2a-iv. Before hardcoding an unresolved reusable fill/stroke, typography, or effect role, issue a focused `search_design_system` entry with `entity: "style"`, such as "surface", "border", "heading", "body", "shadow", or "elevation". Batch independent entries and skip roles already covered by selected assets.
 
-Import library styles with `figma.importStyleByKeyAsync(key)`, then apply with `node.textStyleId = style.id` or `node.effectStyleId = style.id`.
+Use the destination ID for a style already available by ID. If you need to import a library style, pass the verified key to `figma.importStyleByKeyAsync(verifiedKey)`. Apply the style ID through `textStyleId` or `effectStyleId`.
 
 See [text-style-patterns.md](../figma-use/references/text-style-patterns.md) and [effect-style-patterns.md](../figma-use/references/effect-style-patterns.md) for details.
 
@@ -342,7 +357,8 @@ See [references/componentization.md](references/componentization.md) for the bui
 
 #### Icons: import the SVG, never reconstruct from rotated primitives
 
-Icons are the **main exception to the build-manually-vs-import split above.** If the design system exposes an icon as a component, instance it (a single INSTANCE_SWAP property, not a variant per icon). Otherwise — most commonly when **grabbing an icon from the codebase to place or replace it in Figma** — import the icon's **SVG source directly** as a vector node. This is the primary, default path for icons; do not redraw them.
+Icons are the **main exception to the build-manually-vs-import split above.** If the design system exposes an icon as a component, instance it (a single INSTANCE_SWAP property, not a variant per icon). Otherwise — most commonly when **grabbing an icon from the codebase to place or replace it in Figma** — import the icon's **SVG source directly** as a vector node. Use this import workflow when the SVG source exists.
+If the icon is described in words and needs new artwork, call `generate_vector_illustration` with the requested geometry and style. Use `use_figma` to size or refine the result.
 
 1. **Get the SVG from the codebase.** Read the icon's source — inline `<svg>`, the imported `.svg` asset, or the icon-library entry — and pass that exact SVG string. Prefer the codebase's own SVG over hand-authoring one.
 2. **Import with `figma.createNodeFromSvg(svgString)`**, which returns a `FrameNode` of editable vector paths. The SVG string **must** include a `viewBox` plus explicit `width`/`height` (e.g. `<svg width="24" height="24" viewBox="0 0 24 24" ...>`). Without `width`/`height` it falls back to the `viewBox` size, which is often smaller than the slot — the usual cause of "the icon didn't size properly."
@@ -377,7 +393,7 @@ Inspect the composition screenshot for:
 - Truncated content from layout sizing bugs
 - Wrong component variants (e.g., Neutral vs Primary button)
 - **Wrong font family** — text rendered in a different typeface than the product uses (e.g. Inter where the product is SF Pro). The script ran without error, so this is invisible at a glance; assert it explicitly (see "Assert the font family is correct" below)
-- **Blank image placeholders** — if images are missing, transfer them from the `generate_figma_design` capture before considering `generate_image` to generate placeholders (see "Transfer images from the generate_figma_design capture" below)
+- **Blank image placeholders** — if images are missing, transfer them from the `generate_figma_design` capture before considering `generate_image` or `generate_vector_illustration` to generate placeholders (see "Transfer images from the generate_figma_design capture" below)
 
 #### Assert the font family is correct
 
@@ -406,11 +422,11 @@ If you ran `generate_figma_design` in parallel, transfer only discrete content a
    ```
 4. Delete the `generate_figma_design` capture output after all images are transferred.
 
-#### Generating placeholder images
+#### Generating placeholder images and vectors
 
-Reuse available source, captured, or library images first. If placeholders remain, tell the user how many images need to be generated using the Figma `generate_image` tool. Ask permission, noting that this tool uses Figma AI credits. After consent, call `generate_image` with the requisite params.
+Reuse existing assets if possible. If not, choose between `generate_image` and `generate_vector_illustration`. Then inform the user that Figma AI credits were used.
 
-If Figma AI is unavailable or its AI credit limit is reached, confirm with the user if alternative image generation tools can be used. Upload only these alternative-provider images with `upload_assets`.
+If Figma AI is unavailable or its credit limit is reached, ask before using an alternative image-generation provider. Upload only these alternative-provider images with `upload_assets`.
 
 ### Step 6: Updating an Existing View
 
@@ -455,7 +471,7 @@ For detailed API patterns and gotchas, load these from the [figma-use](../figma-
 
 ## Error Recovery
 
-Follow [figma-use error recovery](../figma-use/SKILL.md#7-error-recovery--self-correction):
+Follow [figma-use error recovery](../figma-use/references/validation-and-recovery.md#error-recovery-after-failed-use_figma):
 
 - If `safeToRetryWithoutCanvasRead` is `true`, fix the error and retry.
 - If `false`, read the canvas, determine what changed, then make changes.

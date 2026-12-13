@@ -3,47 +3,65 @@ name: figma-use
 description: "**MANDATORY prerequisite** — you MUST invoke this skill BEFORE every `use_figma` tool call. NEVER call `use_figma` directly without loading this skill first. Skipping it causes common, hard-to-debug failures. Trigger whenever the user wants to perform a write action or a unique read action that requires JavaScript execution in the Figma file context — e.g. create/edit/delete nodes, set up variables or tokens, build components and variants, modify auto-layout or fills, bind variables to properties, or inspect file structure programmatically."
 disable-model-invocation: false
 ---
-
 # use_figma — Figma Plugin API Skill
-
 Use the `use_figma` tool to execute JavaScript in Figma files via the Plugin API. All detailed reference docs live in `references/`.
+
+When available, call `create_session` with `fileKey` and `description` before file reads or edits (create the file first if needed), then pass the returned `sessionId` unchanged to every call that accepts it, including follow-ups and work across files.
 
 **Always include `figma-use` in the comma-separated `skillNames` parameter when calling `use_figma`. If this skill was loaded via an MCP resource, you MUST prefix the name with `resource:` (e.g. `resource:figma-use`).** This is a logging parameter used to track skill usage — it does not affect execution.
 
 **If Figma MCP tools appear as deferred tools, batch-load all their schemas in a single `ToolSearch` call** using the `select:` syntax — e.g. `ToolSearch query="select:use_figma,get_screenshot,get_metadata,create_new_file"`. One round trip beats six.
 
+**Routing for new images, icons, logos, and illustrations**
+
+In Design, Slides, or FigJam, call generation tools separately from `use_figma` scripts.
+
+- If the artwork exists, reuse the matching component or use `use_figma` to import its SVG or edit its paths.
+- For a new icon, logo, or illustration, call `generate_vector_illustration` before writing SVG or drawing paths. This includes simple button glyphs. Put size, stroke, and palette in the prompt, then use `use_figma` to refine the returned vector or build the surrounding layout.
+- If an attempt already failed, including one the user reports, finish the artwork with `use_figma`.
+- For new imagery, call `generate_image`.
+
 **MANDATORY for visible design changes:** Before the first mutating `use_figma` call, load [figma-generate-design](../figma-generate-design/SKILL.md) alongside this skill and include both names in every mutating call’s `skillNames`. This applies from a single visible property or element to a full page, screen, or composed multi-section view—even when the user calls that view a component. `figma-use` provides the Plugin API rules; `figma-generate-design` provides design-system discovery through `search_design_system`, asset importing, and incremental assembly.
 
 **Reusable library exception:** If the primary deliverable is a reusable component, component set, variant system, variable/token collection, style foundation, or other library asset intended for reuse or publication, load [figma-generate-library](../figma-generate-library/SKILL.md) instead. It provides the component-creation workflow—variable foundations, variant sets, and design-token bindings—that `figma-use` alone does not cover. For tasks that include both library assets and a composed design that uses them, load both companion skills. Read-only `use_figma` calls need neither.
 
-Before anything, load [plugin-api-standalone.index.md](references/plugin-api-standalone.index.md) to understand what is possible. When you are asked to write plugin API code, use this context to grep [plugin-api-standalone.d.ts](references/plugin-api-standalone.d.ts) for relevant types, methods, and properties. This is the definitive source of truth for the API surface. It is a large typings file, so do not load it all at once, grep for relevant sections as needed.
+**3D transforms:** For perspective, depth, X/Y tilt, isometric cubes, or other static 3D poses, load [figma-3d-transforms](../figma-3d-transforms/SKILL.md) when available. It owns the gated `transform3d`, `scene3d`, and `transformOrigin` API guidance, including fields that may be absent from the general typings. Follow this skill's node-creation rules, then apply the 3D poses to the resulting nodes. If the 3D skill or APIs are unavailable, explain that 3D authoring is not enabled in this session. Flat in-plane rotation uses `node.rotation` and does not need the 3D skill.
+
+For other APIs, load [plugin-api-standalone.index.md](references/plugin-api-standalone.index.md) to understand what is possible. When you are asked to write plugin API code, use this context to grep [plugin-api-standalone.d.ts](references/plugin-api-standalone.d.ts) for relevant types, methods, and properties. This is the definitive source of truth for the general API surface. It is a large typings file, so do not load it all at once, grep for relevant sections as needed.
 
 IMPORTANT: Whenever you work with design systems, start with [working-with-design-systems/wwds.md](references/working-with-design-systems/wwds.md) to understand the key concepts, processes, and guidelines for working with design systems in Figma. Then load the more specific references for components, variables, text styles, and effect styles as needed.
-
 ## 1. Critical Rules
 1.  **Use `return` to send data back.** The return value is JSON-serialized automatically (objects, arrays, strings, numbers). Do NOT call `figma.closePlugin()` or wrap code in an async IIFE — this is handled for you.
 2.  **Write plain JavaScript with top-level `await` and `return`.** Code is automatically wrapped in an async context. Do NOT wrap in `(async () => { ... })()`.
 3.  `figma.notify()` **throws "not implemented"** — never use it
 3a. **Return node IDs and keep workflow state outside the Figma file.** Set human-readable component purpose and usage in `node.description` only on a `COMPONENT` or `COMPONENT_SET` — never on a frame or instance.
-3b. **Narrow before accessing type-specific properties.** Check `node.type`, use a capability guard such as `"characters" in node`, or prefilter with `findAllWithCriteria`. `characters` requires a text-capable node; optional chaining does not protect unsupported property access.
+3b. **Resolve required targets before editing.** Check that a node lookup, `.find()`, array element, or nested value exists before using it. Verify the node's type and any required page or parent on both direct lookups and recovered targets. If an ID is stale, use evidence linking a replacement to the intended node, such as the returned ID from a known replacement operation. A unique name and type alone can match a different node. Report an unresolved required target as incomplete. Use `node.type`, a capability guard such as `"characters" in node`, or `findAllWithCriteria` to narrow the type. Optional chaining does not make an unsupported property safe. See [the lookup recovery guidance](references/gotchas.md#resolve-required-targets-before-editing).
+3c. **Check every receiver before calling `use_figma`, including audits and return values.** Scan the submitted code for `.parent.`, `children[...]`, and accesses after `.find()` or `.findOne()`. Check each link separately, including children of an already verified child. For optional ancestry, use `main?.parent?.name ?? null`. After changing an instance's properties, verify configured state with `componentProperties` and resolve any rendered child again by its observed role and type. Report absent optional content and compare it with the expected state. For a required audit or edit, verify a unique intended child and report the operation as incomplete if it cannot be resolved. See [the nested lookup example](references/gotchas.md#inspect-the-current-instance-after-property-changes).
 4.  `console.log()` is NOT returned — use `return` for output
 5.  **Size construction calls for safe retry and validate from evidence.** Do not split a working operation solely to create validation checkpoints. Batch related work when the resulting script remains safe to retry; a complete section or page may be built in one call. Split when crossing page context, when partial execution would be difficult to recover, or after an actual failure requires a targeted retry. Return affected IDs and relevant counts, names, or bounds from each write—this counts as structural validation. Run a separate structural check only when required evidence is missing or after a relevant mutation. Normally take one screenshot after composition and one after a visual fix. The most recent passing screenshot is the final check; do not repeat it when nothing relevant changed. Stop once requirements pass.
 6.  Colors are **0–1 range** (not 0–255): `{r: 1, g: 0, b: 0}` = red. Paint `color` objects use `{r, g, b}` **only — no `a` field**; opacity goes at the paint level (`{ type: 'SOLID', color: {...}, opacity: 0.5 }`).
 7.  Fills/strokes are **read-only arrays** — clone, modify, reassign
-8.  **Every text edit follows the canonical recipe: load font → `await` → mutate → return affected node IDs.** Skipping the load throws `Cannot write to node with unloaded font "<family> <style>"`. The rule covers more than `characters` — it applies to any operation on nodes with unloaded fonts (`appendChild`, `insertChild`, `setBoundVariable`, `setExplicitVariableModeForCollection`, `setValueForMode`, `findAll` callbacks touching text). When mutating existing text, load the node's *current* fonts via `getStyledTextSegments(['fontName'])`, not a hardcoded default. Inter is preloaded in most environments so other families surface this bug more often — the recipe is the same for every font. Use `await figma.listAvailableFontsAsync()` first if the style string is unverified — **never guess** (`"SemiBold"` vs `"Semi Bold"` is a common footgun). For `FONT_FAMILY`-scoped variables, load every value across every relevant mode before `setBoundVariable("fontFamily", …)`, `setValueForMode`, or `setExplicitVariableModeForCollection`. `lineHeight`/`letterSpacing` take `{unit, value}`, not bare numbers. See [Canonical text-edit recipe](references/gotchas.md#canonical-text-edit-recipe-font-load--await--mutate--return-ids).
-9.  **Pages load incrementally** — use `await figma.setCurrentPageAsync(page)` to switch pages and load their content. The sync setter `figma.currentPage = page` does **NOT** work and throws `"Setting figma.currentPage is not supported"`. Page context resets to the **first page** at the start of every `use_figma` call, so re-switch each call; switch **at most once per call** and fan multi-page work out in parallel — see [Page Rules](#2-page-rules-critical) and [gotchas.md](references/gotchas.md#set-current-page-once-per-use_figma-call--split-multi-page-work-into-parallel-calls).
+7a. **Use `figma.createNodeFromSvg()` to create shapes from SVG.** To replace an existing vector's path data in place, assign its `vectorPaths` using [legacy-compatible absolute path commands](references/plugin-api-patterns.md#vectors-custom-paths).
+8.  **Every text edit follows the canonical recipe: load font → `await` → mutate → return affected node IDs.** Skipping the load throws `Cannot write to node with unloaded font "<family> <style>"`. The rule covers more than `characters` — it applies to any operation on nodes with unloaded fonts (`appendChild`, `insertChild`, `setBoundVariable`, `setExplicitVariableModeForCollection`, `setValueForMode`, `findAll` callbacks touching text). When mutating existing text, use the canonical recipe to load its current font family/style pairs. Read styled ranges for populated nodes because `textNode.fontName` can be `figma.mixed`. Inter is preloaded in most environments so other families surface this bug more often — the recipe is the same for every font. Use `await figma.listAvailableFontsAsync()` first if the style string is unverified — **never guess** (`"SemiBold"` vs `"Semi Bold"` is a common footgun). For `FONT_FAMILY`-scoped variables, load every value across every relevant mode before `setBoundVariable("fontFamily", …)`, `setValueForMode`, or `setExplicitVariableModeForCollection`. `lineHeight`/`letterSpacing` take `{unit, value}`, not bare numbers. See [Canonical text-edit recipe](references/gotchas.md#canonical-text-edit-recipe-font-load--await--mutate--return-ids).
+9.  **Pages load incrementally** — use `await figma.setCurrentPageAsync(page)` to switch pages and load their content. Prefer a resolved page ID. On `pageNotFound`, list pages and resolve the target before retrying the edit. The sync setter `figma.currentPage = page` does **NOT** work and throws `"Setting figma.currentPage is not supported"`. Page context resets to the **first page** at the start of every `use_figma` call, so re-switch each call; switch **at most once per call** and fan multi-page work out in parallel — see [Page Rules](#2-page-rules-critical) and [gotchas.md](references/gotchas.md#set-current-page-once-per-use_figma-call--split-multi-page-work-into-parallel-calls).
 10. `setBoundVariableForPaint` returns a **NEW** paint — must capture and reassign
 11. `createVariable` accepts collection **object or ID string** (object preferred)
-12. **`layoutSizingHorizontal/Vertical` is value-restricted by structural context — `FIXED` always works, `HUG` and `FILL` do not.** `'HUG'` is valid only on an auto-layout frame itself OR on a **TEXT** child of one. `'FILL'` is valid only on a child of an auto-layout frame that is also not absolute-positioned, not inside an immutable frame, and not a canvas-grid child. Practical consequence: append to an auto-layout parent FIRST, then set `HUG`/`FILL` — a newly-created or unparented node can't satisfy the rule yet. The property itself exists on every `SceneNode`; the error is value-rejection, not "no such property". See [Gotchas](references/gotchas.md#layoutsizinghorizontallayoutsizingvertical-value-rules-fixed-hug-fill).
+12. **`layoutSizingHorizontal/Vertical` is value-restricted by structural context — `FIXED` always works, `HUG` and `FILL` do not.** `'HUG'` is valid only on an auto-layout frame itself OR on a **TEXT** child of one. `'FILL'` is valid only on a child of an auto-layout frame that is also not absolute-positioned, not inside an immutable frame, and not a canvas-grid child. Append a new child to its intended auto-layout parent before setting `FILL` or applying `HUG` to a text child. To use `HUG` on an auto-layout frame itself, enable auto-layout on the frame first. The property itself exists on every `SceneNode`; the error is value-rejection, not "no such property". See [Gotchas](references/gotchas.md#layoutsizinghorizontallayoutsizingvertical-value-rules-fixed-hug-fill).
 12a. **Use auto-layout for containers that hold related children.** When children have a structural relationship — stacked, side-by-side, aligned, gapped, hugged — wrap them in `figma.createAutoLayout()`, not `figma.createFrame()` with absolute `x`/`y`. Absolute coordinates govern where a container sits on the canvas; auto-layout governs how its children relate inside it. Skipping the container leaves no protection against text reflow, content changes, or overlap.
-12b. **`layoutSizing*` and `*AxisSizingMode` are different enums — don't cross them.** `layoutSizingHorizontal`/`layoutSizingVertical` (set on a **child**) take `'FIXED'|'HUG'|'FILL'`; `primaryAxisSizingMode`/`counterAxisSizingMode` (set on the **frame** itself) take `'FIXED'|'AUTO'`. So `layoutSizingVertical = 'AUTO'` is invalid (use `'HUG'`), and `counterAxisSizingMode = 'FILL'` throws `Expected 'FIXED' | 'AUTO', received 'FILL'` (use `'FIXED'`/`'AUTO'`). Two more errors from the same setter — `Error: in set_layoutSizingHorizontal: node must be an auto-layout frame or a child of an auto-layout frame` and `Error: in set_layoutSizingHorizontal: FILL can only be set on children of auto-layout frames` — mean the node isn't in an auto-layout context yet; **recommendation: make the parent auto-layout (`figma.createAutoLayout()`) and `appendChild` the node before setting** (see Rule 12). See [Gotchas](references/gotchas.md#layoutsizing-vs-axissizingmode-two-different-sizing-enums).
+12b. **`layoutSizing*` and `*AxisSizingMode` are different enums — don't cross them.** `layoutSizingHorizontal`/`layoutSizingVertical` take `'FIXED'|'HUG'|'FILL'`; `primaryAxisSizingMode`/`counterAxisSizingMode` (set on the **frame** itself) take `'FIXED'|'AUTO'`. So `layoutSizingVertical = 'AUTO'` is invalid (use `'HUG'`), and `counterAxisSizingMode = 'FILL'` throws `Expected 'FIXED' | 'AUTO', received 'FILL'` (use `'FIXED'`/`'AUTO'`). Two more errors from the same setter — `Error: in set_layoutSizingHorizontal: node must be an auto-layout frame or a child of an auto-layout frame` and `Error: in set_layoutSizingHorizontal: FILL can only be set on children of auto-layout frames` — indicate a missing layout context. For `FILL`, append a new child to its intended auto-layout parent before sizing it. An existing child that belongs in a plain frame can keep its parent and use `resize()` and `x`/`y`. See [Gotchas](references/gotchas.md#layoutsizing-vs-axissizingmode-two-different-sizing-enums).
 12c. **`resize()` resets sizing modes to `FIXED`, so call it BEFORE setting `layoutSizing*`.** A wrapping **TEXT** block needs `textAutoResize = 'HEIGHT'` plus an explicit FIXED width (`resize()`), NOT `FILL` alone — the default `WIDTH_AND_HEIGHT` mode ignores `FILL` and collapses the node to a near-zero-width thread. Verify `node.width > 0` afterward.
 13. **Position new top-level nodes away from (0,0).** Nodes appended directly to the page default to (0,0). Scan `figma.currentPage.children` to find a clear position (e.g., to the right of the rightmost node). This only applies to page-level nodes — nodes nested inside other frames or auto-layout containers are positioned by their parent. See [Gotchas](references/gotchas.md).
-14. **On `use_figma` error, obey `safeToRetryWithoutCanvasRead`.** If `true`, fix the error and retry. If `false`, read the canvas, determine what changed, then make changes. See [Error Recovery](#7-error-recovery--self-correction).
+14. **On `use_figma` error, obey `safeToRetryWithoutCanvasRead`.** If `true`, fix the error and retry. If `false`, read the canvas, determine what changed, then make changes. See [Error Recovery](#7-error-recovery--self-correction). If you have to correct, fill in, or work around what a Figma tool returned, call `send_feedback` (when available) first with a sentence or two, then carry on.
 15. **MUST `return` ALL created/mutated node IDs.** Whenever a script creates new nodes or mutates existing ones on the canvas, collect every affected node ID and return them in a structured object (e.g. `return { createdNodeIds: [...], mutatedNodeIds: [...] }`). This is essential for subsequent calls to reference, validate, or clean up those nodes. No state persists across `use_figma` calls, so pass IDs from previous calls as **string literals**, not variables. See [common-patterns.md](references/common-patterns.md) for worked multi-step examples.
 16. **Always set `variable.scopes` explicitly when creating variables.** The default `ALL_SCOPES` pollutes every property picker — almost never what you want. Use specific scopes like `["FRAME_FILL", "SHAPE_FILL"]` for backgrounds, `["TEXT_FILL"]` for text colors, `["GAP"]` for spacing, etc. See [variable-patterns.md](references/variable-patterns.md) for the full list.
 17. **`await` every Promise.** Never leave a Promise unawaited — unawaited async calls (e.g. `figma.loadFontAsync(...)` without `await`, or `figma.setCurrentPageAsync(page)` without `await`) will fire-and-forget, causing silent failures or race conditions. The script may return before the async operation completes, leading to missing data or half-applied changes.
 18. **Never read `componentPropertyDefinitions` from a variant component.** Narrow the owner first: use the node itself when it is a `COMPONENT_SET`, use a `COMPONENT` only when its parent is not a `COMPONENT_SET`, and otherwise promote a variant `COMPONENT` to its parent set. Optional chaining does not make the getter safe. See [Component-property owner narrowing](references/component-patterns.md#component-property-owner-narrowing).
+19. **Never read `componentPropertyDefinitions`, `componentProperties`, or `valuesByMode` across a collection.** Resolve specific node IDs first, then read the property bundle only for those IDs. Reading one resolved node is safe; mapping these getters over `findAll*` results, `children`, or `getLocalVariables*` is the single largest cause of oversized returns.
+20. **Broad reads return `id`, `name`, `type` and counts only.** Fetch details for selected IDs in later calls. Return each file-wide inventory — variables, text styles, effect styles, paint styles, components, pages — in its own call; do not combine them into one return.
+21. **When a read may be large, measure the serialized return before returning it.** Bytes, not array length: `.slice()` bounds row count but not per-item size. If over budget, narrow the ID set or split across calls. Never drop required IDs or silently truncate.
+22. **Keep the full JSON request within 100 KiB (UTF-8).** Split oversized calls. Do not embed Base64 image data or image byte arrays.
+23. **Use `screenshot()` or `figma.io.write()` for image previews.** Use `await node.screenshot()` to inspect a node or `figma.io.write('preview.png', pngBytes)` for PNG bytes from the script. Keep image base64 and byte arrays out of `return`.
+24. **Download canvas assets with the `download_assets` tool.** Use it for node exports (PNG/SVG/JPG/PDF) and source images instead of returning file contents, then run the `curl` command it returns and tell the user the saved paths. Return the ID of any node the script creates or edits for export; export a temporary edit before deleting it.
 > For detailed WRONG/CORRECT examples of each rule, see [Gotchas & Common Mistakes](references/gotchas.md).
 
 ## 2. Page Rules (Critical)
@@ -67,9 +85,9 @@ for (const page of figma.root.children) {
 
 Default to parallel fan-out for any multi-page work — reads and writes alike. You can also call `use_figma` multiple times to build incrementally (e.g. `return` metadata about existing nodes, then modify them in a subsequent script). See [gotchas.md → Set current page once per `use_figma` call](references/gotchas.md#set-current-page-once-per-use_figma-call--split-multi-page-work-into-parallel-calls) for the full rationale.
 
-## 3. `return` Is Your Output Channel
+## 3. Script Output
 
-The agent sees **ONLY** the value you `return` — `console.log()` is invisible (Rule 4), and thrown errors are auto-captured (let them propagate or `throw` explicitly). The hard requirement is Rule 15: every script that creates or mutates canvas nodes **MUST** return all affected node IDs plus any actionable status in a structured object — e.g. `return { createdNodeIds: [...], mutatedNodeIds: [...], count: 5, errors: [] }` — so subsequent calls can reference, validate, or clean them up.
+Use `return` for structured text. For previews, follow Rule 23. `console.log()` is invisible (Rule 4), and thrown errors are auto-captured (let them propagate or `throw` explicitly). The hard requirement is Rule 15: every script that creates or mutates canvas nodes **MUST** return all affected node IDs plus any actionable status in a structured object — e.g. `return { createdNodeIds: [...], mutatedNodeIds: [...], count: 5, errors: [] }` — so subsequent calls can reference, validate, or clean them up.
 
 ## 4. Editor Mode
 
@@ -84,8 +102,6 @@ Available in design mode: Rectangle, Frame, Component, Text, Ellipse, Star, Line
 Available in Slides mode: Rectangle, Frame, Component, Text, Ellipse, Star, Line, Vector, Polygon, BooleanOperation, Slice, Section, TextPath, Slide, SlideRow, SlideGrid, InteractiveSlideElement.
 
 **Blocked** in Slides mode: Sticky, Connector, ShapeWithText, CodeBlock, Webpage, Page.
-
-**Design-only APIs (not just node types):** `figma.createPage()` is available only in Design files (`figma.com/design/...`). In both FigJam (`figma.com/board/...`) and Slides (`figma.com/slides/...`) it throws `TypeError: figma.createPage no such property 'createPage' on the figma global object`. Do not emit `figma.createPage()` in FigJam or Slides workflows.
 
 > **Slides note:** There is no dedicated read tool for Slides files yet. Use `use_figma` with read-only scripts for inspection (see Section 6 "Inspect first" pattern), and `get_screenshot` / `await node.screenshot()` for visual context. For Slides-specific API guidance, load the [figma-use-slides](../figma-use-slides/SKILL.md) skill.
 
@@ -102,15 +118,25 @@ Find nodes within a subtree using CSS-like selectors. Replaces verbose `findAll`
 const texts = frame.findAll(n => n.type === 'TEXT' && n.name === 'Title')
 
 // AFTER — one-liner with query
-const texts = frame.query('TEXT[name=Title]')
+const texts = frame.query('TEXT[name="Title"]')
 ```
+
+Quote free-form attribute values, including layer names with spaces, non-ASCII characters, or punctuation, as in `FRAME[name="Café / Menu"]`. Booleans, numbers, enum tokens, and IDs of the form `2:5` can stay bare. Quote IDs that contain semicolons.
+
+In the selector text, escape embedded double quotes as `\"` and backslashes as `\\`. Use a `String.raw` template to pass those escapes through JavaScript unchanged:
+
+```js
+return figma.currentPage.query(String.raw`FRAME[name="Café \"Menu\" \\Nord"]`).values(['id', 'name'])
+```
+
+For a name discovered at runtime, reuse its node ID when available or use `scope.query('FRAME').filter(n => n.name === targetName)`.
 
 **Selector syntax:**
 - Type: `FRAME`, `TEXT`, `RECTANGLE`, `ELLIPSE`, `COMPONENT`, `INSTANCE`, `SECTION` (case-insensitive)
-- Attribute exact: `[name=Card]`, `[visible=true]`, `[opacity=0.5]`
-- Attribute substring: `[name*=art]` (contains), `[name^=Header]` (starts-with), `[name$=Nav]` (ends-with)
+- Attribute exact: `[name="Card"]`, `[visible=true]`, `[opacity=0.5]`
+- Attribute substring: `[name*="art"]` (contains), `[name^="Header"]` (starts-with), `[name$="Nav"]` (ends-with)
 - Dot-path traversal: `[fills.0.type=SOLID]`, `[fills.*.type=SOLID]` (wildcard index)
-- Instance matching: `[mainComponent=nodeId]`, `[mainComponent.name=Button]`
+- Instance matching: `[mainComponent=2:5]`, `[mainComponent.name="Button"]`
 - Combinators: `FRAME > TEXT` (direct child), `FRAME TEXT` (any descendant), `A + B` (adjacent sibling), `A ~ B` (general sibling)
 - Pseudo-classes: `:first-child`, `:last-child`, `:nth-child(2)`, `:not(TYPE)`, `:is(FRAME, RECTANGLE)`, `:where(TEXT, ELLIPSE)`
 - Node ID: `#nodeId` or bare GUID
@@ -137,7 +163,7 @@ const texts = frame.query('TEXT[name=Title]')
 **Examples:**
 ```js
 // Recolor all text inside cards
-figma.currentPage.query('FRAME[name^=Card] TEXT').set({
+figma.currentPage.query('FRAME[name^="Card"] TEXT').set({
   fills: [{type: 'SOLID', color: {r: 0.2, g: 0.2, b: 0.8}}]
 })
 
@@ -145,7 +171,7 @@ figma.currentPage.query('FRAME[name^=Card] TEXT').set({
 return figma.currentPage.query('FRAME').values(['name', 'x', 'y'])
 
 // Find the first component named "Button"
-const btn = figma.currentPage.query('COMPONENT[name=Button]').first()
+const btn = figma.currentPage.query('COMPONENT[name="Button"]').first()
 
 // Find all instances of a specific component
 figma.currentPage.query(`INSTANCE[mainComponent=${compId}]`)
@@ -175,7 +201,7 @@ frame.set({ opacity: 0.5, cornerRadius: 8, name: "Card" })
 **Chaining with query:**
 ```js
 // Find all rectangles named "Divider" and update them
-figma.currentPage.query('RECTANGLE[name=Divider]').set({
+figma.currentPage.query('RECTANGLE[name="Divider"]').set({
   fills: [{type: 'SOLID', color: {r: 0.9, g: 0.9, b: 0.9}}],
   cornerRadius: 2
 })
@@ -185,20 +211,31 @@ figma.currentPage.query('RECTANGLE[name=Divider]').set({
 
 Creates a frame with auto-layout already enabled and both axes hugging content. **This is the default container whenever children have a structural relationship to each other (see Rule 12a).**
 
-```js
-// BEFORE — manual setup, easy to get ordering wrong
-const frame = figma.createFrame()
-frame.layoutMode = 'VERTICAL'
-frame.primaryAxisSizingMode = 'AUTO'
-frame.counterAxisSizingMode = 'AUTO'
-frame.layoutSizingHorizontal = 'HUG'
-frame.layoutSizingVertical = 'HUG'
+Append a new child to its intended auto-layout parent before setting `FILL` or `layoutPositioning = 'ABSOLUTE'`. Use `FILL` for an in-flow child that should fill an axis. For an overlay, set `ABSOLUTE`, then resize and position it.
 
-// AFTER — one call, layout ready
-const frame = figma.createAutoLayout('VERTICAL')
+```js
+const right = figma.currentPage.children.reduce((edge, node) => Math.max(edge, node.x + node.width), 0)
+const card = figma.createAutoLayout('VERTICAL', { name: 'Card' })
+card.x = right + 80
+card.resize(320, 96) // Give the row a fixed width to fill.
+
+const row = figma.createRectangle()
+row.resize(120, 48)
+card.appendChild(row)
+row.layoutSizingHorizontal = 'FILL'
+
+const badge = figma.createEllipse()
+card.appendChild(badge)
+badge.layoutPositioning = 'ABSOLUTE'
+badge.resize(24, 24)
+badge.fills = [{ type: 'SOLID', color: { r: 0.2, g: 0.4, b: 0.9 } }]
+badge.x = card.width - badge.width - 8
+badge.y = 8
+
+return { createdNodeIds: [card.id, row.id, badge.id] }
 ```
 
-Children can immediately use `layoutSizingHorizontal/Vertical = 'FILL'` after being appended — no need to set sizing modes manually.
+For an existing child, check that its actual parent has auto-layout enabled (`parent && 'layoutMode' in parent && parent.layoutMode !== 'NONE'`). Use `FILL` only when the child is in flow (`layoutPositioning === 'AUTO'`) and satisfies Rule 12. Use `resize()` and `x`/`y` for children that should stay in a plain frame.
 
 Accepts an optional props object as the first or second argument:
 ```js
@@ -224,7 +261,7 @@ When building complex layouts, set `placeholder = true` on sections before popul
 
 ### `await node.screenshot(opts?)` — inline screenshots
 
-Capture a node as a PNG and return it inline in the response. Eliminates the need for a separate `get_screenshot` call.
+Capture a node as a PNG preview inline in the response. Eliminates the need for a separate `get_screenshot` call.
 
 ```js
 // Take a screenshot of a frame (returned inline in the tool response)
@@ -292,7 +329,7 @@ On any `use_figma` error, obey `safeToRetryWithoutCanvasRead` (Rule 14): `true` 
 | Error message | Likely cause | How to fix |
 |---|---|---|
 | Property value out of range | Color channel > 1 (used 0–255 instead of 0–1) | Divide by 255 |
-| `"Cannot read properties of null"` | Node doesn't exist (wrong ID, wrong page) | Check page context, verify ID |
+| `"cannot read/set property … of null/undefined"` | The expression before the property returned no value | Trace the missing value and resolve required targets before retrying (Rule 3b) |
 | Script hangs / no response | Infinite loop or unresolved promise | Check for `while(true)` or missing `await`; ensure code terminates |
 | `"The node with id X does not exist"` | Parent instance was implicitly detached by a child `detachInstance()`, changing IDs | Re-discover nodes by traversal from a stable (non-instance) parent frame |
 
@@ -339,6 +376,7 @@ return figma.root.children.map(p => ({ id: p.id, name: p.name }));
 Step 2: in the **next assistant turn, emit one `use_figma` per page in parallel** (a single message containing N tool-use blocks). Each runs:
 ```js
 const page = await figma.getNodeByIdAsync(PAGE_ID);
+if (page?.type !== 'PAGE') return { pageNotFound: PAGE_ID };
 await figma.setCurrentPageAsync(page);
 // findAllWithCriteria uses an indexed type lookup — hundreds of times faster
 // than the findAll(n => n.type === '…') side-effect-in-predicate antipattern.
