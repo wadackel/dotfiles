@@ -19,9 +19,9 @@ export type UserLabel = "" | "review" | "parked" | "feedback" | "pending";
 
 // Agents whose sessions Agentower surfaces. PaneRow.agent stays `string` because
 // `@pane_agent` is read verbatim from tmux and may legitimately be empty or any
-// other value (a non-claude / non-opencode / non-codex pane). isLivePaneCommand applies the
+// other value (a pane running none of the agents below). isLivePaneCommand applies the
 // allowlist; PaneRow.agent is not narrowed at the parser layer.
-export type Agent = "claude" | "opencode" | "codex";
+export type Agent = "claude" | "opencode" | "codex" | "agy";
 
 // Per-agent allowlist of `pane_current_command` values that mark a *live* AI
 // session pane (vs a stale pane whose AI process has exited and dropped back to
@@ -37,6 +37,8 @@ export function isLivePaneCommand(agent: string, cmd: string): boolean {
         cmd === "opencode";
     case "codex":
       return cmd === ".codex-wrapped" || cmd === "codex";
+    case "agy":
+      return cmd === "agy";
     default:
       return false;
   }

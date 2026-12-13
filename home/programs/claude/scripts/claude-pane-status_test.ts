@@ -9,7 +9,6 @@ import {
   backgroundDecisions,
   backgroundWait,
   buildLogRecord,
-  chainSetArgs,
   commandKey,
   count,
   CRON_HORIZON_SECONDS,
@@ -35,6 +34,7 @@ import {
 } from "./claude-pane-status.ts";
 import {
   ALL_PANE_OPTIONS_FOR_CLAUDE as ALL_PANE_OPTIONS,
+  chainSetArgs,
   maskPrompt,
   type Op,
 } from "../../tmux/shared/pane-shared.ts";

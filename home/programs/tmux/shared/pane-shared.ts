@@ -1,6 +1,6 @@
 // Shared contract + pure helpers + transition builders for the agent-status
-// SSOT system. Imported by claude-pane-status.ts, codex-pane-status.ts and
-// opencode/plugin_logic.ts; the last one runs inside opencode's own Bun and
+// SSOT system. Imported by claude-pane-status.ts, codex-pane-status.ts,
+// agy-pane-status.ts and opencode/plugin_logic.ts; the last one runs inside opencode's own Bun and
 // reaches this file through the symlink published next to the plugin.
 //
 // Web-standard API ONLY. Do NOT add Deno.* / Bun.* / node:* — this file holds
@@ -110,6 +110,22 @@ export const ALL_PANE_OPTIONS_FOR_OPENCODE = [
   "@pane_wait_reason",
   "@pane_current_tool",
   "@pane_last_tool",
+  "@pane_last_activity_at",
+] as const satisfies readonly PaneOptionKey[];
+
+export const ALL_PANE_OPTIONS_FOR_AGY = [
+  "@pane_agent",
+  "@pane_status",
+  "@pane_session_id",
+  "@pane_started_at",
+  "@pane_cwd",
+  "@pane_prompt",
+  "@pane_wait_reason",
+  "@pane_current_tool",
+  "@pane_current_tool_subject",
+  "@pane_last_tool",
+  "@pane_last_tool_subject",
+  "@pane_last_tool_error",
   "@pane_last_activity_at",
 ] as const satisfies readonly PaneOptionKey[];
 
@@ -296,4 +312,26 @@ export function toolStartOps(args: ToolStartArgs): Op[] {
     ops.push({ kind: "unset", key: "@pane_current_tool_subject" });
   }
   return ops;
+}
+
+/**
+ * All ops as one tmux invocation. tmux ends a command at an argv element that
+ * ends in `;`, so the separator is its own element and a value ending in `;`
+ * (a prompt, a tool subject) has it escaped; unescaped, the old per-op `set`
+ * silently dropped that character.
+ */
+export function chainSetArgs(pane: string, ops: Op[]): string[] {
+  return ops.flatMap((op, i) => [
+    ...(i === 0 ? [] : [";"]),
+    ...(op.kind === "set"
+      ? [
+        "set",
+        "-t",
+        pane,
+        "-p",
+        op.key,
+        op.value.endsWith(";") ? `${op.value.slice(0, -1)}\\;` : op.value,
+      ]
+      : ["set", "-t", pane, "-p", "-u", op.key]),
+  ]);
 }

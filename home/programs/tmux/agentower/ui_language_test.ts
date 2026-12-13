@@ -12,6 +12,7 @@ const WRITERS = [
   "../../claude/scripts/claude-pane-status.ts",
   "../../codex/scripts/codex-pane-status.ts",
   "../../opencode/plugin_logic.ts",
+  "../../antigravity/scripts/agy-pane-status.ts",
 ];
 const JAPANESE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 

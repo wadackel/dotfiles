@@ -687,6 +687,10 @@ test("resumeCommand: one command per agent", () => {
     resumeCommand({ ...agent, kind: "opencode" }),
     "opencode --session abc-1",
   );
+  assertEquals(
+    resumeCommand({ ...agent, kind: "agy" }),
+    "agy --conversation abc-1",
+  );
 });
 
 function listSnapshot(): Snapshot {

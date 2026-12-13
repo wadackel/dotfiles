@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   AGENTOWER_OWNED_KEYS,
+  ALL_PANE_OPTIONS_FOR_AGY,
   ALL_PANE_OPTIONS_FOR_CLAUDE,
   ALL_PANE_OPTIONS_FOR_CODEX,
   ALL_PANE_OPTIONS_FOR_OPENCODE,
@@ -45,6 +46,7 @@ test("TMUX_FORMAT keys ⊆ union of all writer ALL_PANE_OPTIONS (or Agentower-ow
     ...ALL_PANE_OPTIONS_FOR_CLAUDE,
     ...ALL_PANE_OPTIONS_FOR_CODEX,
     ...ALL_PANE_OPTIONS_FOR_OPENCODE,
+    ...ALL_PANE_OPTIONS_FOR_AGY,
   ]);
   const agentowerOwned = new Set<string>(AGENTOWER_OWNED_KEYS);
   for (const key of tmuxFormatKeys()) {
@@ -61,6 +63,7 @@ test("AGENTOWER_OWNED_KEYS members are absent from all writer ALL_PANE_OPTIONS",
     ...ALL_PANE_OPTIONS_FOR_CLAUDE,
     ...ALL_PANE_OPTIONS_FOR_CODEX,
     ...ALL_PANE_OPTIONS_FOR_OPENCODE,
+    ...ALL_PANE_OPTIONS_FOR_AGY,
   ]);
   for (const key of AGENTOWER_OWNED_KEYS) {
     if (allWriter.has(key)) {

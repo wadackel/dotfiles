@@ -1,19 +1,20 @@
 // Embedded-agent detection for tmux pane-status writers.
 //
-// When a Claude / Codex / opencode hook fires, the writer must skip pane writes
+// When a Claude / Codex / opencode / agy hook fires, the writer must skip pane writes
 // if the firing process is itself running under a different agent's process tree
 // (e.g. `codex exec` run from a Claude session). Without this gate the
 // embedded session's lifecycle hooks overwrite @pane_* options that belong to
 // the outer agent, and Agentower shows the wrong status.
 //
 // Detection: walk the process ancestry via `ps -p PID -o ppid=,comm=` and count
-// occurrences of known agent CLIs (`claude`, `codex`, `opencode`). The hook's
+// occurrences of known agent CLIs (`claude`, `codex`, `opencode`, `agy`). The hook's
 // own agent CLI is always one ancestor; a second match means we are embedded.
 
 export const AGENT_NAMES: ReadonlySet<string> = new Set([
   "claude",
   "codex",
   "opencode",
+  "agy",
 ]);
 
 export interface PsRow {

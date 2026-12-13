@@ -23,6 +23,7 @@
     "home/programs/claude/skills/autopilot/scripts/*.ts",
     "home/programs/claude/skills/exploratory-testing/scripts/*.ts",
     "home/programs/codex/scripts/*.ts",
+    "home/programs/antigravity/scripts/*.ts",
     "home/programs/opencode/plugin_logic*.ts",
     "home/programs/opencode/scripts/*.ts",
     ".claude/skills/agentower-verify/*.ts",

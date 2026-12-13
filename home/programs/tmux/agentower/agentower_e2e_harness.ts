@@ -41,7 +41,7 @@ const POLL_INTERVAL_MS = 50;
 
 // Per-test-run scratch directory holding compiled stubs used by
 // createClaudePane({ liveCommand: true }). One stub per agent (claude,
-// opencode, codex) so each pane's `pane_current_command` surfaces the value
+// opencode, codex, agy) so each pane's `pane_current_command` surfaces the value
 // `isLivePaneCommand` expects. Darwin SIP/AMFI blocks executing copies of
 // Apple-signed binaries (e.g. /bin/sleep → SIGKILL 137) and symlinks resolve
 // to the real basename at execve time, so compiling a 3-line C stub with
@@ -53,11 +53,13 @@ const LIVE_BIN_PATHS: Record<string, string> = {
   claude: `${LIVE_BIN_DIR}/.claude-wrapped`,
   opencode: `${LIVE_BIN_DIR}/.opencode-wrapp`,
   "codex": `${LIVE_BIN_DIR}/.codex-wrapped`,
+  agy: `${LIVE_BIN_DIR}/agy`,
 };
 const LIVE_BIN_BASENAMES: Record<string, string> = {
   claude: ".claude-wrapped",
   opencode: ".opencode-wrapp",
   "codex": ".codex-wrapped",
+  agy: "agy",
 };
 const LIVE_BIN_SOURCE = `#include <stdlib.h>
 #include <unistd.h>

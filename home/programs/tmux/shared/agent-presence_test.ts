@@ -13,10 +13,22 @@ function makeGetRow(
   return (pid) => Promise.resolve(chain[pid] ?? null);
 }
 
-test("AGENT_NAMES contains all three managed agents", () => {
+test("AGENT_NAMES contains every managed agent", () => {
   assert(AGENT_NAMES.has("claude"));
   assert(AGENT_NAMES.has("codex"));
   assert(AGENT_NAMES.has("opencode"));
+  assert(AGENT_NAMES.has("agy"));
+});
+
+test("isEmbedded: agy started from a Claude pane -> true", async () => {
+  const chain: Record<number, PsRow> = {
+    100: { ppid: 200, comm: "bun" },
+    200: { ppid: 300, comm: "agy" },
+    300: { ppid: 400, comm: "zsh" },
+    400: { ppid: 500, comm: "claude" },
+    500: { ppid: 1, comm: "zsh" },
+  };
+  assertEquals(await isEmbedded(100, makeGetRow(chain)), true);
 });
 
 test("isEmbedded: top-level codex (single agent in ancestry) -> false", async () => {

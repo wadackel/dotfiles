@@ -724,6 +724,13 @@ test("isLivePaneCommand: accepts live codex entry points", () => {
   assertEquals(isLivePaneCommand("codex", "codex"), true);
 });
 
+test("isLivePaneCommand: accepts the agy binary only", () => {
+  assertEquals(isLivePaneCommand("agy", "agy"), true);
+  assertEquals(isLivePaneCommand("agy", "zsh"), false);
+  assertEquals(isLivePaneCommand("claude", "agy"), false);
+  assertEquals(isLivePaneCommand("agy", ".claude-wrapped"), false);
+});
+
 test("isLivePaneCommand: cross-agent rejection", () => {
   // claude pane running opencode binary or vice versa is not a live session
   assertEquals(isLivePaneCommand("claude", ".opencode-wrapp"), false);

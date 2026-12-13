@@ -21,6 +21,7 @@ import {
 } from "../../tmux/shared/agent-presence.ts";
 import {
   ALL_PANE_OPTIONS_FOR_CLAUDE,
+  chainSetArgs,
   formatToolError,
   maskPrompt,
   type Op,
@@ -1818,28 +1819,6 @@ async function lockAndReadState(
     }
     await new Promise((r) => setTimeout(r, 5 + Math.random() * 15));
   }
-}
-
-/**
- * All ops as one tmux invocation. tmux ends a command at an argv element that
- * ends in `;`, so the separator is its own element and a value ending in `;`
- * (a prompt, a tool subject) has it escaped; unescaped, the old per-op `set`
- * silently dropped that character.
- */
-export function chainSetArgs(pane: string, ops: Op[]): string[] {
-  return ops.flatMap((op, i) => [
-    ...(i === 0 ? [] : [";"]),
-    ...(op.kind === "set"
-      ? [
-        "set",
-        "-t",
-        pane,
-        "-p",
-        op.key,
-        op.value.endsWith(";") ? `${op.value.slice(0, -1)}\\;` : op.value,
-      ]
-      : ["set", "-t", pane, "-p", "-u", op.key]),
-  ]);
 }
 
 // With `unlock`, the lock is released in the same call; a failed call stops

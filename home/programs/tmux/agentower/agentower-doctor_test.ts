@@ -43,6 +43,15 @@ test("detectAgentCommand: codex binary and path detected", () => {
   assertEquals(detectAgentCommand("/Users/u/.nix-profile/bin/codex"), "codex");
 });
 
+test("detectAgentCommand: agy binary and path detected", () => {
+  assertEquals(detectAgentCommand("agy"), "agy");
+  assertEquals(
+    detectAgentCommand("/etc/profiles/per-user/u/bin/agy -c"),
+    "agy",
+  );
+  assertEquals(detectAgentCommand("/usr/bin/agyish"), null);
+});
+
 test("detectAgentCommand: unrelated binary names rejected", () => {
   assertEquals(detectAgentCommand("zsh"), null);
   assertEquals(detectAgentCommand("/bin/bash -l"), null);

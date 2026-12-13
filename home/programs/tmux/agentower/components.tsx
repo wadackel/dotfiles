@@ -1192,7 +1192,7 @@ export function emptyMessage(opts: {
   if (opts.agents === 0) {
     return {
       title: "No agents",
-      detail: "Start claude, codex or opencode in a tmux pane",
+      detail: "Start claude, codex, opencode or agy in a tmux pane",
     };
   }
   return {

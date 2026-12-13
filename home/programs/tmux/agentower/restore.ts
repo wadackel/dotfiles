@@ -39,6 +39,7 @@ const AGENT_KINDS = [
   "claude",
   "codex",
   "opencode",
+  "agy",
 ] as const satisfies readonly Agent[];
 const USER_LABELS = Object.keys(USER_LABEL_META) as [UserLabel, ...UserLabel[]];
 
@@ -586,6 +587,8 @@ export function resumeCommand(agent: SnapshotAgent): string {
       return `codex resume ${agent.sessionId}`;
     case "opencode":
       return `opencode --session ${agent.sessionId}`;
+    case "agy":
+      return `agy --conversation ${agent.sessionId}`;
     default: {
       const unreachable: never = agent.kind;
       throw new Error(`unknown agent: ${unreachable}`);

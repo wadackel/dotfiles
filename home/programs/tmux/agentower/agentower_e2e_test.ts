@@ -1433,6 +1433,34 @@ test("S27: codex pane visible in Agentower", async () => {
   }
 });
 
+test("S27b: agy pane visible in Agentower, its exited pane dropped", async () => {
+  await setupServer();
+  try {
+    await createClaudePane({
+      agent: "agy",
+      status: "running",
+      prompt: "agy-marker-S27b",
+    });
+    await createClaudePane({
+      agent: "agy",
+      status: "idle",
+      prompt: "stale-agy-marker-S27b",
+      liveCommand: false,
+    });
+    const agentower = await spawnAgentower();
+    const out = await captureOutput(agentower);
+    assertStringIncludes(out, "agy-marker-S27b");
+    assertFalse(
+      out.includes("stale-agy-marker-S27b"),
+      `exited agy pane appeared in Agentower:\n${out}`,
+    );
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
 test("S28: claude+opencode+codex mixed list renders all agent columns", async () => {
   await setupServer();
   try {
@@ -3665,7 +3693,7 @@ test("S80: an empty list centres its message and keeps the hint bar", async () =
     assertEquals(title > 10 && title < 28, true, out);
     assertEquals(
       lines[title + 1].trim(),
-      "Start claude, codex or opencode in a tmux pane",
+      "Start claude, codex, opencode or agy in a tmux pane",
       out,
     );
     // 39 is the middle of the 78-cell list column at 130 columns.
