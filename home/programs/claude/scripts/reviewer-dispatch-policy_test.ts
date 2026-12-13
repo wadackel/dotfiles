@@ -1,6 +1,6 @@
 import { test } from "bun:test";
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { run } from "../../agents/lib/proc.ts";
 import {
@@ -9,6 +9,7 @@ import {
   GUARDED,
   hasVerdictRule,
   isReviewerAgent,
+  SHELL_RESTRICTED,
 } from "./reviewer-dispatch-policy.ts";
 
 const SCRIPT = join(import.meta.dirname, "reviewer-dispatch-policy.ts");
@@ -251,4 +252,41 @@ test("breaker-reviewer needs the verdict rule and the workspace sentence, not th
   assertEquals(noWorkspace.code, 2);
   assertStringIncludes(noWorkspace.stderr, "workspace sentence");
   assertEquals((await dispatch(`${RULE}\n${WORKSPACE}`)).code, 0);
+});
+
+test("a named dispatch to an agent bash-policy restricts is refused", async () => {
+  for (const subagent_type of ["exploratory-session", "breaker-reviewer"]) {
+    const { code, stderr } = await runHook({
+      tool_name: "Agent",
+      tool_input: { subagent_type, name: "explore-c1", prompt: RULE },
+    });
+    assertEquals(code, 2, subagent_type);
+    assertStringIncludes(stderr, "without `name`");
+  }
+});
+
+test("an unnamed exploratory-session and a named other agent pass", async () => {
+  const unnamed = await runHook({
+    tool_name: "Agent",
+    tool_input: { subagent_type: "exploratory-session", prompt: "charter" },
+  });
+  assertEquals(unnamed.code, 0);
+  const named = await runHook({
+    tool_name: "Agent",
+    tool_input: { subagent_type: "Explore", name: "scan", prompt: "find x" },
+  });
+  assertEquals(named.code, 0);
+});
+
+test("every agent bash-policy restricts by agent_type is in SHELL_RESTRICTED", async () => {
+  const source = await readFile(
+    join(import.meta.dirname, "bash-policy.ts"),
+    "utf8",
+  );
+  const restricted = [...source.matchAll(/input\.agent_type === "([^"]+)"/g)]
+    .map((m) => m[1]);
+  assertEquals(restricted.length > 0, true);
+  for (const agent of restricted) {
+    assertEquals(SHELL_RESTRICTED.has(agent!), true, agent);
+  }
 });

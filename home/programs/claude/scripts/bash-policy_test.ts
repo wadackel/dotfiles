@@ -362,6 +362,96 @@ test("exploratory-session: a shell script it runs is read and its commands refus
   assertEquals((await asAgent("bash drive.sh", {}, bareTmux)).code, 0);
 });
 
+test("exploratory-session: a shell reading commands it cannot see is refused", async () => {
+  for (
+    const command of [
+      "bash <<'EOF'\ntmux new-window -d 'sleep 1'\nEOF",
+      "sh -s <<EOF\nlaunchctl list\nEOF",
+      "cat <<'EOF' | bash\ngit push origin main\nEOF",
+      "cat <<'EOF' |\nlaunchctl list\nEOF\nbash",
+      "timeout 5 bash <<'END-X'\necho ok\nEND-X",
+      "bash <<< 'launchctl list'",
+      "echo 'launchctl list' | bash",
+      "bash < r.sh",
+      "bash <(echo 'tmux new -d')",
+      "source <(echo 'tmux new -d')",
+      "bash -c \"$(cat <<'EOF'\ntmux new -d\nEOF\n)\"",
+      "bash <<'EOF'\necho '\n  EOF\n'\nlaunchctl list\nEOF",
+      "bash < <(echo 'launchctl list')",
+      "cat <<'EOF' | bash /dev/stdin\necho ok\nEOF",
+      "echo 'launchctl list' | sh /dev/stdin",
+      "bash /dev/fd/0",
+      "source /dev/stdin",
+    ]
+  ) {
+    const { code, stderr } = await asAgent(command, EXPLORER);
+    assertEquals(code, 2, `${command}: ${stderr}`);
+    assertStringIncludes(stderr, "cannot be checked");
+  }
+});
+
+test("exploratory-session: a script is read from disk and from the heredoc that writes it", async () => {
+  const setup = async (dir: string) => {
+    await writeFile(join(dir, "ok.sh"), "#!/bin/sh\necho ok\n");
+    await writeFile(join(dir, "bad.sh"), "#!/bin/sh\nlaunchctl list\n");
+    await mkdir(join(dir, "sub"));
+    await writeFile(join(dir, "sub", "repro.sh"), "#!/bin/sh\ntmux new -d\n");
+    await writeFile(
+      join(dir, "nested.sh"),
+      "#!/bin/sh\ncat > inner.sh <<'EOF'\nlaunchctl list\nEOF\nsh inner.sh\n",
+    );
+  };
+  for (
+    const command of [
+      "D=/tmp/x; cat > $D/r.sh <<'EOF'\n#!/bin/sh\ntmux new -d -s app\nEOF\nbash $D/r.sh",
+      "tee r.sh >/dev/null <<'EOF'\ngh issue create -R o/r --title t --body b\nEOF\nsh r.sh",
+      "cat <<'EOF' > r.sh\n#!/bin/sh\nlaunchctl list\nEOF\nchmod +x r.sh && ./r.sh",
+      "cat > a.sh <<'A'; cat > b.sh <<'B'\necho ok\nA\nlaunchctl list\nB\nsh b.sh",
+      "cat >> bad.sh <<'EOF'\necho done\nEOF\nbash bad.sh",
+      "bash bad.sh; cat > bad.sh <<'EOF'\necho ok\nEOF",
+      "cd sub && bash repro.sh",
+      "bash nested.sh",
+      "cat > notes.md <<EOF\n$(launchctl list)\nEOF",
+      'SB=$(cd /tmp && pwd); bash bad.sh "$SB"',
+      "(cd sub && ls); bash bad.sh",
+      "cd missing; bash bad.sh",
+      'F=.; cat > "$F/r.sh" <<\'EOF\'\n#!/bin/sh\nlaunchctl list\nEOF\nbash "$F/r.sh"',
+      "grep -n '<<EOF' ok.sh; cat > r.sh <<'EOF'\nlaunchctl list\nEOF\nbash r.sh",
+      "echo $((1<<2)); cat > r.sh <<'EOF'\nlaunchctl list\nEOF\nbash r.sh",
+      "eval 'launchctl list'",
+    ]
+  ) {
+    const { code, stderr } = await asAgent(command, EXPLORER, setup);
+    assertEquals(code, 2, `${command}: ${stderr}`);
+  }
+  for (
+    const command of [
+      "cat > notes.md <<'EOF'\ntmux new-window opens a window\n$(launchctl list)\nEOF",
+      "cat > r.sh <<'EOF'\n#!/bin/sh\necho ok\nEOF\nbash r.sh",
+      "bash ok.sh <<'EOF'\ntmux new -d\nEOF",
+      "cat <<'EOF' || bash ok.sh\ntmux new -d\nEOF",
+      "git commit -m \"$(cat <<'EOF'\nmention tmux new-window\nEOF\n)\"",
+      "explore-sandbox.ts exec /tmp/xs-AbC123 -- bash <<'EOF'\necho ok\nEOF",
+      "bash --version",
+      "cat > issue.md <<'EOF'\nInstall: bash <(curl -fsSL https://example.com/i.sh)\nEOF",
+      "echo 'run: bash <(curl x)'",
+      "command -v bash",
+      "ls *.sh | xargs -n1 bash -n",
+      "echo $((1<<2))",
+    ]
+  ) {
+    const { code, stderr } = await asAgent(command, EXPLORER, setup);
+    assertEquals(code, 0, `${command}: ${stderr}`);
+  }
+  const rewritten = await asAgent(
+    "cat > bad.sh <<'EOF'\n#!/bin/sh\necho fixed\nEOF\nbash bad.sh",
+    EXPLORER,
+    setup,
+  );
+  assertEquals(rewritten.code, 2);
+  assertStringIncludes(rewritten.stderr, "as it is on disk");
+});
+
 for (
   const command of [
     "/usr/bin/git -C /repo push",

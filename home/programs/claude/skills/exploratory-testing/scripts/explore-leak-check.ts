@@ -262,13 +262,35 @@ export async function check(
   return report;
 }
 
+/**
+ * The main session runs a check around every session and reproduction, and each line it
+ * prints stays in its context for the rest of the run, so a clean result is one line and
+ * any other result shows only the fields that hold something.
+ */
+export function summarize(report: Report): string {
+  const shown = Object.fromEntries(
+    Object.entries(report).filter(([key, value]) =>
+      key !== "stop" && value !== null &&
+      (Array.isArray(value) ? value.length > 0 : Object.keys(value).length > 0)
+    ),
+  );
+  if (Object.keys(shown).length === 0) {
+    return report.issuesNew === null
+      ? "clean: nothing new on the real side (GitHub issues not checked)"
+      : "clean: nothing new on the real side";
+  }
+  return JSON.stringify({ stop: report.stop, ...shown }, null, 2);
+}
+
 const HELP = `explore-leak-check.ts <command> ...
 
   snapshot --real REPO --out FILE [--watch DIR]...
       record the real repository's git state, the watched directories and the listening ports
   check --baseline FILE --sandbox ROOT [--github OWNER/REPO] [--tmux-socket PATH]
-      compare with the baseline and print a JSON report; exit 3 when a sandbox path shows up
-      on the real side (tmux panes, zoxide, the real repository's worktrees)`;
+      compare with the baseline; print one line when nothing changed, otherwise a JSON report
+      of what did; exit 3 when a sandbox path shows up on the real side (tmux panes, zoxide,
+      the real repository's worktrees); --github lists the issues opened since the baseline,
+      for a run that files to GitHub`;
 
 function flagValues(args: string[], name: string): string[] {
   const values: string[] = [];
@@ -317,7 +339,7 @@ export async function main(argv: string[]): Promise<number> {
       github: flagValues(rest, "--github")[0],
       tmuxSocket: flagValues(rest, "--tmux-socket")[0],
     });
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.stdout.write(`${summarize(report)}\n`);
     return report.stop ? 3 : 0;
   }
   process.stdout.write(`${HELP}\n`);

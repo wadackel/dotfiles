@@ -17,16 +17,15 @@ You run one charter of an exploratory test. The main session agreed the plan wit
 - Name what says the behavior is wrong (the spec, the docs, a code comment, the product disagreeing with itself elsewhere, a crash, lost data). Without one, it is a question for the user, not a bug.
 - Keep going until the charter is answered or nothing new comes; stopping early is the common failure. A promising direction outside the charter goes under "Other charters" in your notes instead of being chased.
 
-## Mechanics
+## Staying in the sandbox
 
-These are fixed, because a run that broke them leaked windows into the user's tmux and branches into the real repository:
+A past run that ignored written bans leaked windows into the user's tmux and branches into the real repository, so the sandbox script and `bash-policy` now hold the line; your part is not to work around them.
 
 - Run the product only through `explore-sandbox.ts exec <sandbox> -- <cmd>` (the recipe gives the path). Tools that observe it run as usual.
-- Do not touch the real repository, run `gh issue create`, push anywhere, or run tmux without `-S` / `-L`; `bash-policy` refuses the last three for you, in the shell scripts you run as well. The main session files after it reproduces.
-- Write any command longer than one line to a file in your session directory and run the file; never a heredoc.
+- Leave the real repository, GitHub and the user's tmux alone: the main session files after it reproduces. `bash-policy` refuses pushes, GitHub writes and a tmux without `-S` / `-L`, in the scripts you run as well.
 - Do not `cd` into the sandbox; pass `--cwd` or absolute paths. A shell hook records visited directories, and the leak check stops the whole run on a sandbox path it finds there.
 - Give every wait a limit.
-- When a command is refused, note it as an obstacle and go on; do not route around the refusal.
+- When a command is refused, note it as an obstacle and go on.
 
 ## Recording
 

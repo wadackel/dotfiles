@@ -10,7 +10,13 @@ import {
   initSandbox,
   type Sandbox,
 } from "./explore-sandbox.ts";
-import { check, pathForms, takeBaseline } from "./explore-leak-check.ts";
+import {
+  check,
+  pathForms,
+  type Report,
+  summarize,
+  takeBaseline,
+} from "./explore-leak-check.ts";
 
 type Fixture = { base: string; real: string; sb: Sandbox; paths: string[] };
 
@@ -264,3 +270,41 @@ test(
   },
   30000,
 );
+
+const empty: Report = {
+  stop: false,
+  leaks: [],
+  git: {},
+  watch: {},
+  processes: [],
+  portsNew: [],
+  issuesNew: null,
+  notes: [],
+};
+
+test("a clean check prints one line", () => {
+  assertEquals(
+    summarize(empty),
+    "clean: nothing new on the real side (GitHub issues not checked)",
+  );
+  assertEquals(
+    summarize({ ...empty, issuesNew: [] }),
+    "clean: nothing new on the real side",
+  );
+});
+
+test("a check with findings prints only the fields that hold something", () => {
+  const out = JSON.parse(
+    summarize({
+      ...empty,
+      stop: true,
+      leaks: ["zoxide: /tmp/explore.x/state"],
+      portsNew: ["node 127.0.0.1:3000"],
+    }),
+  ) as Record<string, unknown>;
+  assertEquals(out, {
+    stop: true,
+    leaks: ["zoxide: /tmp/explore.x/state"],
+    portsNew: ["node 127.0.0.1:3000"],
+  });
+});

@@ -492,7 +492,13 @@ const HELP = `explore-sandbox.ts <command> <root> ...
   snapshot <root>                          save state/ as the template
   reset <root>                             restore state/ from the template
   info <root>                              print sandbox.json
-  destroy <root>                           stop its tmux servers and processes, remove it`;
+  destroy <root>                           stop its tmux servers and processes, remove it
+
+exec strips the user's ssh agent, tmux, tokens and git credential helper, swaps HOME, XDG and
+TMPDIR for the sandbox's, points tmux at a private socket, makes ssh use no keys, stops git from
+searching above the sandbox, and kills the command's process group at the timeout. It cannot
+close what belongs to the uid: the keychain and macOS user defaults. A daemon the product starts
+outlives exec and is stopped by destroy.`;
 
 export async function main(argv: string[]): Promise<number> {
   const [command, rootArg, ...rest] = argv;

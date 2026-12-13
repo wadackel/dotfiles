@@ -24,6 +24,7 @@ import {
   getSegments,
   globToRegex,
   stripGitGlobalFlags,
+  stripHeredocs,
 } from "./shell-utils.ts";
 
 export interface Rule {
@@ -261,8 +262,12 @@ type Decide = (
   words: string[],
 ) => string | null | Promise<string | null>;
 
-/** Where an explorer's command runs, so a script it starts can be found and read. */
-type Follow = { cwd: string; depth: number };
+/**
+ * Where an explorer's command runs, so a script it starts can be found and read. A `cd`
+ * adds a directory rather than replacing one: in a subshell, a command substitution or
+ * on failure it does not move the command that follows.
+ */
+type Follow = { cwds: string[]; depth: number; written: Map<string, string[]> };
 
 /**
  * The /do review's breaker runs commands in a throwaway worktree. These are the ones
@@ -381,7 +386,7 @@ async function gitRefusal(
   const value = alias?.code === 0 ? alias.stdout.trim() : "";
   if (!value) return null;
   if (value.startsWith("!")) {
-    return explorerRefusal(await getSegments(value.slice(1)), cwd);
+    return explorerCommandRefusal(value.slice(1), cwd);
   }
   return gitRefusal(["git", ...value.split(/\s+/)], cwd);
 }
@@ -416,27 +421,188 @@ function sandboxedRefusal(words: string[]): string | null {
   return null;
 }
 
-/** The script a command runs: `sh file`, `source file`, `. file`, or a path to a shell script. */
-async function scriptOf(
+/**
+ * A shell reads these from stdin or from a file descriptor, where this hook cannot see
+ * them. Reading a heredoc's body instead missed nested heredocs, early terminators and
+ * here-strings, and past explorer sessions never fed a shell this way, so they are refused.
+ */
+const UNREADABLE_SCRIPT =
+  "a shell reading its commands from a heredoc, a here-string, a pipe, a redirect or a process substitution cannot be checked; write them to a script file and run that";
+const RUNTIME_SCRIPT =
+  "a shell -c whose script comes from a command substitution cannot be checked; write the script to a file and run that";
+const PROCESS_SUBSTITUTION =
+  /(?:^|[\s;&|(])(?:\S*\/)?(?:(?:ba|z|da)?sh|source|\.)\s+(?:-\S+\s+)*(?:<\s*)?<\(/m;
+const STDIN_PATH = /^(-|\/dev\/stdin|\/dev\/fd\/\d+)$/;
+const HEREDOC_OP =
+  /(?<!<)<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s'"<>;|&()]+))/g;
+
+/** True when a shell given these words reads its commands from stdin. */
+function readsStdin(words: string[]): boolean {
+  const rest = words.slice(1);
+  if (rest.some((w) => SHELL_C.test(w))) return false;
+  if (rest.includes("-s")) return true;
+  if (rest.includes("--version") || rest.includes("--help")) return false;
+  const script = rest.find((w) => !w.startsWith("-") || w === "-");
+  return script === undefined || STDIN_PATH.test(unquote(script));
+}
+
+/** True when a wrapper hands the shell its arguments (`xargs`) or only looks it up (`command -v`). */
+function shellGetsArguments(all: string[], words: string[]): boolean {
+  const wrappers = all.slice(0, all.length - words.length).map(basenameOf);
+  return wrappers.some((w, i) =>
+    w === "xargs" || (w === "command" && /^-[vV]$/.test(wrappers[i + 1] ?? ""))
+  );
+}
+
+/** True when `<<` at the end of `prefix` is inside quotes or arithmetic, so not a heredoc. */
+function hidden(prefix: string): boolean {
+  const bare = prefix.replace(/\\./g, "");
+  const tail = bare.slice(bare.lastIndexOf("$(") + 1);
+  let quote: string | null = null;
+  for (const c of tail) {
+    if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === "'" || c === '"') quote = c;
+  }
+  const opened = bare.match(/\$\(\(/g)?.length ?? 0;
+  const closed = bare.match(/\)\)/g)?.length ?? 0;
+  return quote !== null || opened > closed;
+}
+
+/** The words of the last command in `text`, wrappers and redirections removed. */
+function lastCommandWords(text: string): string[] {
+  const last = text.split(/&&|\|\||[;|(`]/).at(-1) ?? "";
+  return unwrap(
+    last
+      .replace(/\d*>&\d+/g, "")
+      .replace(/\d*>>?\s*\S+/g, "")
+      .replace(/\d*<\s*\S+/g, "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean),
+  );
+}
+
+function stdinShell(words: string[]): boolean {
+  return SHELLS.has(basenameOf(words[0] ?? "")) && readsStdin(words);
+}
+
+type Heredoc = {
+  feedsShell: boolean;
+  body: string;
+  quoted: boolean;
+  target?: string;
+};
+
+/**
+ * The heredocs and here-strings of a command, bodies taken in the order bash reads them,
+ * each with whether a shell runs it and the file it writes (`cat > f <<EOF`, `tee f <<EOF`).
+ */
+function heredocsOf(text: string): Heredoc[] {
+  const lines = text.split("\n");
+  const found: Heredoc[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    for (const m of line.matchAll(/<<<\s*/g)) {
+      if (hidden(line.slice(0, m.index))) continue;
+      const words = lastCommandWords(line.slice(0, m.index));
+      if (stdinShell(words)) {
+        found.push({ feedsShell: true, body: "", quoted: true });
+      }
+    }
+    const ops = [...line.matchAll(HEREDOC_OP)].filter((m) =>
+      !hidden(line.slice(0, m.index))
+    );
+    let next = i + 1;
+    const open: Heredoc[] = [];
+    let pipedOnward = false;
+    ops.forEach((m, k) => {
+      const before = line.slice(0, m.index);
+      const after = line.slice(
+        m.index! + m[0].length,
+        ops[k + 1]?.index ?? line.length,
+      );
+      const own = after.split(/&&|\|\||[;|)`]/)[0] ?? "";
+      const words = lastCommandWords(`${before} ${own}`);
+      const pipe = after.match(/(?<!\|)\|(?!\|)([^;&|]*)/);
+      if (pipe && !pipe[1].trim()) pipedOnward = true;
+      const delimiter = m[2] ?? m[3] ?? m[4];
+      let end = next;
+      while (
+        end < lines.length &&
+        (m[1] === "-" ? lines[end].replace(/^\t+/, "") : lines[end]) !==
+          delimiter
+      ) end++;
+      const lastBefore = before.split(/&&|\|\||[;|(`]/).at(-1) ?? "";
+      const target = lastBefore.match(/\bcat\s+>>?\s*([^\s;&|]+)\s*$/)?.[1] ??
+        lastBefore.match(
+          /\btee\s+(?:-a\s+)?([^\s;&|]+)(?:\s+>\s*\/dev\/null)?\s*$/,
+        )?.[1] ??
+        (basenameOf(words[0] ?? "") === "cat"
+          ? own.match(/^\s*>>?\s*([^\s;&|]+)/)?.[1]
+          : undefined);
+      const heredoc: Heredoc = {
+        feedsShell: stdinShell(words) ||
+          (pipe !== null && stdinShell(lastCommandWords(pipe[1]))),
+        body: lines.slice(next, end).join("\n"),
+        quoted: m[2] !== undefined || m[3] !== undefined ||
+          m[0].includes("\\"),
+        target: target === undefined ? undefined : unquote(target),
+      };
+      found.push(heredoc);
+      open.push(heredoc);
+      next = end + 1;
+    });
+    if (pipedOnward && stdinShell(lastCommandWords(lines[next] ?? ""))) {
+      for (const h of open) h.feedsShell = true;
+    }
+    i = next;
+  }
+  return found;
+}
+
+/**
+ * What a command runs as a script: `sh file`, `source file`, `. file`, or a path to a
+ * shell script. Both the file on disk and every heredoc that writes it in the same call
+ * are returned, since the hook cannot tell which of them runs.
+ */
+async function scriptTexts(
   head: string,
   words: string[],
-  cwd: string,
-): Promise<string | null> {
-  let path: string | undefined;
-  if (SHELLS.has(head)) path = words.slice(1).find((w) => !w.startsWith("-"));
-  else if (head === "source" || head === ".") path = words[1];
-  else if (words[0]?.includes("/")) path = words[0];
-  if (!path) return null;
-  const full = resolve(cwd, path);
-  const st = await stat(full).catch(() => null);
-  if (!st?.isFile() || st.size > SCRIPT_LIMIT) return null;
-  const text = await readFile(full, "utf8");
-  if (text.includes("\u0000")) return null;
-  const shebang = /^#!.*\b(ba|z|da)?sh\b/.test(text.split("\n", 1)[0] ?? "");
-  if (!SHELLS.has(head) && head !== "source" && head !== "." && !shebang) {
-    return null;
+  follow: Follow,
+): Promise<{ text: string; from: string }[]> {
+  let word: string | undefined;
+  if (SHELLS.has(head)) word = words.slice(1).find((w) => !w.startsWith("-"));
+  else if (head === "source" || head === ".") word = words[1];
+  else if (words[0]?.includes("/")) word = words[0];
+  if (!word) return [];
+  const path = unquote(word);
+  const fulls = new Set(follow.cwds.map((c) => resolve(c, path)));
+  const texts = [...follow.written]
+    .filter(([p]) =>
+      p === path || follow.cwds.some((c) => fulls.has(resolve(c, p)))
+    )
+    .flatMap(([, bodies]) =>
+      bodies.map((text) => ({
+        text,
+        from: "as a heredoc in this call writes it",
+      }))
+    );
+  for (const full of fulls) {
+    const st = await stat(full).catch(() => null);
+    const text = st?.isFile() && st.size <= SCRIPT_LIMIT
+      ? await readFile(full, "utf8").catch(() => null)
+      : null;
+    if (text !== null) {
+      texts.push({ text, from: "as it is on disk" });
+    }
   }
-  return text;
+  const shellRuns = SHELLS.has(head) || head === "source" || head === ".";
+  return texts.filter(({ text: t }) =>
+    t.length <= SCRIPT_LIMIT && !t.includes("\u0000") &&
+    (shellRuns || /^#!.*\b(ba|z|da)?sh\b/.test(t.split("\n", 1)[0] ?? ""))
+  );
 }
 
 /**
@@ -445,14 +611,53 @@ async function scriptOf(
  * opening a window in the user's tmux and adding branches to the real repository,
  * so these are refused for that agent: the user's tmux server (a sandbox socket under
  * /tmp/xs-* is allowed), launchd, gh beyond a few reads, git push and git worktree add.
- * Shell scripts it runs are read too, because its definition has it write multi-line
- * commands to files.
+ * Shell scripts it runs are read too, because it writes its reproductions and longer
+ * commands to script files and runs them.
  */
-export function explorerRefusal(
-  segments: string[],
+export function explorerCommandRefusal(
+  command: string,
   cwd: string,
 ): Promise<string | null> {
-  return refusalIn(segments, async (head, words) => {
+  return explorerTextRefusal(command, explorerDecide(cwd), {
+    cwds: [cwd],
+    depth: 0,
+    written: new Map(),
+  });
+}
+
+/** A command text an explorer runs: its heredocs first, then its commands. */
+async function explorerTextRefusal(
+  text: string,
+  decide: Decide,
+  follow: Follow,
+): Promise<string | null> {
+  const outsideQuotes = stripHeredocs(text)
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  if (PROCESS_SUBSTITUTION.test(outsideQuotes)) return UNREADABLE_SCRIPT;
+  const heredocs = heredocsOf(text);
+  if (heredocs.some((h) => h.feedsShell)) return UNREADABLE_SCRIPT;
+  for (const h of heredocs) {
+    if (h.quoted || !/\$\(|`/.test(h.body)) continue;
+    // An unquoted heredoc's command substitutions run wherever the body goes.
+    const inner = await refusalIn(
+      await getSegments(`: "${h.body.replace(/"/g, '\\"')}"`),
+      decide,
+      follow,
+    );
+    if (inner) return `${inner} (in a command substitution inside a heredoc)`;
+  }
+  const written = new Map(follow.written);
+  for (const h of heredocs) {
+    if (h.target) {
+      written.set(h.target, [...(written.get(h.target) ?? []), h.body]);
+    }
+  }
+  return refusalIn(await getSegments(text), decide, { ...follow, written });
+}
+
+function explorerDecide(cwd: string): Decide {
+  return (head, words) => {
     if (
       head === "tmux" &&
       tmuxReachesDefault(words.slice(1), (p) => SANDBOX_SOCKET.test(p))
@@ -464,7 +669,7 @@ export function explorerRefusal(
     if (head === "git") return gitRefusal(words, cwd);
     if (head === "explore-sandbox.ts") return sandboxedRefusal(words);
     return null;
-  }, { cwd, depth: 0 });
+  };
 }
 
 async function refusalIn(
@@ -472,6 +677,10 @@ async function refusalIn(
   decide: Decide,
   follow?: Follow,
 ): Promise<string | null> {
+  const nested = async (text: string, f: Follow | undefined) =>
+    f
+      ? explorerTextRefusal(text, decide, f)
+      : refusalIn(await getSegments(text), decide);
   for (const segment of segments) {
     const all = segment.trim().split(/\s+/).filter(Boolean);
     // `env -S <string>` runs the split string as a command, like a shell's -c.
@@ -479,9 +688,8 @@ async function refusalIn(
       ? all.indexOf("-S")
       : -1;
     if (envSplit >= 0) {
-      const inner = await refusalIn(
-        await getSegments(unquote(all.slice(envSplit + 1).join(" "))),
-        decide,
+      const inner = await nested(
+        unquote(all.slice(envSplit + 1).join(" ")),
         follow,
       );
       if (inner) return inner;
@@ -489,24 +697,45 @@ async function refusalIn(
     const words = unwrap(all);
     const head = basenameOf(words[0] ?? "");
     const flag = words.findIndex((w, i) => i > 0 && SHELL_C.test(w));
+    if (follow) {
+      if (head === "cd" && words[1] && !/^[~-]/.test(words[1])) {
+        const moved = follow.cwds.map((c) => resolve(c, unquote(words[1])));
+        follow = {
+          ...follow,
+          cwds: [...new Set([...follow.cwds, ...moved])].slice(0, 8),
+        };
+      }
+      if (head === "eval") {
+        const inner = await nested(unquote(words.slice(1).join(" ")), follow);
+        if (inner) return inner;
+      }
+      if (
+        (SHELLS.has(head) && flag < 0 && readsStdin(words) &&
+          !shellGetsArguments(all, words)) ||
+        ((head === "source" || head === ".") &&
+          STDIN_PATH.test(unquote(words[1] ?? "")))
+      ) return UNREADABLE_SCRIPT;
+      if (
+        SHELLS.has(head) && flag > 0 &&
+        /^["']?(\$\(|`)/.test(words[flag + 1] ?? "")
+      ) return RUNTIME_SCRIPT;
+    }
     if (SHELLS.has(head) && flag > 0) {
-      const inner = await refusalIn(
-        await getSegments(unquote(words.slice(flag + 1).join(" "))),
-        decide,
+      const inner = await nested(
+        unquote(words.slice(flag + 1).join(" ")),
         follow,
       );
       if (inner) return inner;
     } else if (follow && follow.depth < 3) {
-      const script = await scriptOf(head, words, follow.cwd);
-      if (script !== null) {
-        const inner = await refusalIn(await getSegments(script), decide, {
+      for (const { text, from } of await scriptTexts(head, words, follow)) {
+        const inner = await explorerTextRefusal(text, decide, {
           ...follow,
           depth: follow.depth + 1,
         });
         if (inner) {
           return `${inner} (in the script ${
             words[SHELLS.has(head) || head === "source" || head === "." ? 1 : 0]
-          })`;
+          } ${from})`;
         }
       }
     }
@@ -692,12 +921,12 @@ if (import.meta.main) {
   const rules = [...projectRules, ...globalRules];
 
   const agentRefusal = input.agent_type === "breaker-reviewer"
-    ? breakerRefusal
+    ? async () => breakerRefusal(await getSegments(command))
     : input.agent_type === "exploratory-session"
-    ? (segments: string[]) => explorerRefusal(segments, cwd)
+    ? () => explorerCommandRefusal(command, cwd)
     : null;
   if (agentRefusal) {
-    const refusal = await agentRefusal(await getSegments(command));
+    const refusal = await agentRefusal();
     if (refusal) {
       console.error(
         [
