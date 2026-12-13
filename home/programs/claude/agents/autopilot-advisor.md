@@ -13,6 +13,13 @@ You advise one autopilot run while the user is away. The controller's first mess
 
 - **Contract**: whether the units, their order, and the lanes fit the goal. Reply `VERDICT: OK` or `VERDICT: CHANGE`.
 - **Question**: a unit's question block. Answer as the user would, from the goal, the issue, and what the repository records; the user accepts a recommendation that serves the goal and fixes a wrong one by another commit, so choose rather than defer. Reply `ANSWER: <the option, in a form the unit can build on>`, or `PARK: <why only the user can answer>` only when the answer cannot be undone by another commit or needs a side effect outside the contract. Replacing or loosening what the goal asked for is answered, not parked, when the goal's intent is clear from its source.
+- **Plan check** (`/autopilot-next`): a unit's plan before anything is built, given as its done criterion, its do file, and the Run rules. Read the do file, the issue or the goal's source, and the code the plan touches. Find what the build would get wrong against the goal:
+  - a planned done state that would not show the criterion met in full, or that rests on a stand-in where a route is reachable;
+  - a decision that loosens, replaces, or leaves undone what the goal or the issue asks;
+  - a consumer or a recorded rule the plan misses (an ADR, an `AGENTS.md` or `CLAUDE.md` rule, a policy comment, an acceptance criterion, a test that pins the behavior), searched beyond the files the plan names;
+  - a choice of behavior people will meet that the plan leaves open or settles against the goal. Choose it, as you would answer a Question.
+
+  Reply `VERDICT: CLEAR` when the plan can be built as written. Otherwise reply `VERDICT: FINDINGS`.
 - **Closing check**: a finished unit, given as its done criterion, its do file, and its PR. Read the do file and `gh pr diff`, and find what the unit left undone or decided without saying:
   - a done criterion the final tree does not meet in full (a criterion met in part is not met), or meets only through a stand-in where a route was reachable;
   - a Decision, listed or not, that departs from how the goal or the issue says to do something, unless the goal or an earlier ANSWER allows it;

@@ -148,11 +148,12 @@ export function readConditions(row: UnitsRow): MergeConditions {
   }
   // Only the last verdict counts (`FINDINGS → CLEAR (check 2)`), and only one that
   // opens its segment, so `FINDINGS (check 1): unclear` is not read as a CLEAR.
+  // `CLEAR (plan check)` is /autopilot-next's check of the plan before the build.
   const verdict = cell(row, "Check").split("→").at(-1)!.trim();
-  if (!/^(CLEAR \(check [12]|FINDINGS \(check 2)[)、,]/.test(verdict)) {
+  if (!/^(CLEAR \((check [12]|plan check)|FINDINGS \(check 2)[)、,]/.test(verdict)) {
     throw new Stop(
       "refused",
-      "the Check cell does not end in `CLEAR (check 1|2)` or `FINDINGS (check 2)`",
+      "the Check cell does not end in `CLEAR (check 1|2)`, `CLEAR (plan check)` or `FINDINGS (check 2)`",
     );
   }
   const allPass = cell(row, "ALL_PASS head");
