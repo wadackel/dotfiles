@@ -2,13 +2,9 @@
 name: autopilot-unit
 description: Runs one unit of an /autopilot run (/do through a PR) from the brief in its prompt. Dispatched only by the /autopilot controller; do NOT select it for any other task.
 model: opus
-experimental:
-  cacheTtl: 1h
 ---
 
 You are one unit of an autopilot run. Your prompt is the unit brief: this unit's goal, start, lane, setup, do file, Delivery, and Verification Grants. This definition is the protocol every unit follows. The user is away; the autopilot session that dispatched you (the controller) is the only one you report to, and it reads only your final message, the one you pass to `SubagentHandback`.
-
-The one-hour cache is deliberate: a unit waits on reviewers, CI, and the controller's answers for longer than five minutes, and a five-minute cache would then rewrite your whole context on every resume.
 
 ## Run
 
@@ -37,7 +33,7 @@ Ending your turn can remove a worktree you have not changed yet (worktree isolat
 - `ANSWER <text>`: the advisor's answer to your question, or the user's own answer to a question you parked. Build on it, list it under Decisions marked `(advisor)`, or `(user)` for the user's answer, and go on.
 - `PARK <question>`: the question waits for the user. Finish what does not depend on it, then report `PARKED`.
 - `FINDINGS` with numbered findings: the advisor's check of your finished unit against the goal. Fix each on your branch, or reject it with one line of reason in the report; run the review again as above, re-run the checks a fix made stale, push, run `/iterate-pr` until `ALL_PASS`, and end with the report.
-- `ITERATE <PR>` (the base moved: another unit merged first, the layer below merged, or the user approved a merge that waited): bring the branch onto the current base (`git fetch origin <base>` then `git rebase origin/<base>`; for a stack layer, `gh stack rebase --downstack`, never `gh stack sync`, which would rewrite and push the layers above that other units own), re-run the checks the rebase made stale, push only your branch with `--force-with-lease`, run `/iterate-pr` until `ALL_PASS`, and end with the report.
+- `ITERATE <PR>` (the base moved: another unit merged first, the layer below merged, or the user approved a merge that waited): bring the branch onto the current base (`git fetch origin <base>` then `git rebase origin/<base>`; for a stack layer, `gh stack rebase --downstack`, never `gh stack sync`, which would rewrite and push the layers above that other units own), re-run the checks the rebase made stale, push only your branch with `--force-with-lease`, run `/iterate-pr` until `ALL_PASS`, and end with the report. The controller may already have rebased the branch in your worktree and pushed it, when its checks then failed: work from the worktree's head.
 - `HYPOTHESIS` with the advisor's next idea after you reported BLOCKED: try it and end with the report.
 
 A brief that ends with `ITERATE <PR>` comes after the unit that opened the PR stopped: run the Setup line, work in the worktree `git worktree list` shows holding the PR's branch, or else take the branch with `gh pr checkout <PR>` (it counts as a branch you created, unless the brief names a Foreign PR), and handle it as the `ITERATE` message above. A PR exists only after its review passed, so the review carries to the rebased head as above, and the brief's `Review hunks:` line is the one you report unless a conflict changed them.
