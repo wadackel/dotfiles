@@ -1,32 +1,156 @@
 {
+  config,
   lib,
+  pkgs,
   dotfiles,
   ...
 }:
 
 let
+  home = config.home.homeDirectory;
   paneStatus = dotfiles.pathHere ./scripts "agy-pane-status.ts";
-  handler = event: {
+  vocab = dotfiles.pathHere ../agents/scripts "vocab.ts";
+  handler = script: event: {
     type = "command";
-    command = "${lib.escapeShellArg paneStatus} ${event}";
+    command = "${lib.escapeShellArg script} ${event}";
     timeout = 5;
   };
   # agy reads tool events as matcher groups and the other events as flat lists.
   grouped = event: [
     {
       matcher = "*";
-      hooks = [ (handler event) ];
+      hooks = [ (handler paneStatus event) ];
     }
   ];
+
+  # The terminal sandbox of auto mode cannot exec anything under /nix/store
+  # (the login shell included), so every command failed there and came back as
+  # a prompt. always-proceed runs commands outside the sandbox without asking;
+  # a PreToolUse hook that only sets BypassSandbox is treated as a deny on
+  # 1.5.21, which rules out keeping auto mode's own review.
+  settings.toolPermission = "always-proceed";
+
+  # Mirrors the Bash/Edit/Read deny list in ../claude/settings.json. A plain
+  # command rule matches word by word, so `rm -rf /opt` misses `rm -rf /opt/x`.
+  # Regex rules matched some lines and missed others in probes (`rg .*X.*`
+  # missed `rg -n s X`); only the `rm -rf /<dir>/.*` form was seen to match.
+  # File rules cover a directory and everything under it, no globs.
+  denyCommands = [
+    "cargo publish"
+    "deno publish"
+    "npm publish"
+    "pnpm publish"
+    "yarn publish"
+    "dd"
+    "fdisk"
+    "mkfs"
+    "docker system prune -af"
+    "git push -f origin main"
+    "git push --force-with-lease origin main"
+    "rm -rf /"
+    "rm -rf ~"
+    "rm -rf .git"
+    "sudo -i"
+    "sudo chmod 777"
+    "sudo chown"
+    "sudo dd"
+    "sudo fdisk"
+    "sudo mkfs"
+    "sudo mount"
+    "sudo rm"
+    "sudo su"
+    "sudo umount"
+  ];
+  denyRegex = [
+    "chmod 777 /.*"
+    "sudo .*passwd.*"
+    "sudo .*shadow.*"
+  ]
+  ++ map (dir: "rm -rf /${dir}/.*") [
+    ".nofollow"
+    ".resolve"
+    ".vol"
+    "Applications"
+    "Library"
+    "System"
+    "Users"
+    "Volumes"
+    "bin"
+    "cores"
+    "dev"
+    "etc"
+    "home"
+    "nix"
+    "opt"
+    "private/etc"
+    "private/var"
+    "run"
+    "sbin"
+    "usr"
+    "var"
+  ];
+  denyWrite = [
+    "/bin"
+    "/boot"
+    "/dev"
+    "/etc"
+    "/lib64"
+    "/opt"
+    "/proc"
+    "/sbin"
+    "/sys"
+    "/usr"
+    "/var"
+    # The whole directory: file rules take no globs, and ../ssh manages config.
+    "${home}/.ssh"
+    # Where the deny rules and hooks live; agy saves its own settings without
+    # a tool call.
+    "${home}/.gemini/antigravity-cli/settings.json"
+    "${home}/.gemini/config"
+  ];
+  denyRead = [ "${home}/Documents/Main/05_Private" ];
+  # Not mirrored: `> /dev/*`. Command rules miss a command wrapped in
+  # `bash -c`, and shell commands that read 05_Private or write these paths.
+
+  managedJson = pkgs.writeText "agy-managed-settings.json" (
+    builtins.toJSON {
+      inherit settings;
+      deny =
+        map (c: "command(${c})") denyCommands
+        ++ map (r: "command(regex:${r})") denyRegex
+        ++ map (p: "write_file(${p})") (denyWrite ++ denyRead)
+        ++ map (p: "read_file(${p})") denyRead;
+    }
+  );
 in
 {
   home.file.".gemini/config/hooks.json".text = builtins.toJSON {
     agentower = {
-      SessionStart = [ (handler "SessionStart") ];
-      PreInvocation = [ (handler "PreInvocation") ];
+      SessionStart = [ (handler paneStatus "SessionStart") ];
+      PreInvocation = [ (handler paneStatus "PreInvocation") ];
       PreToolUse = grouped "PreToolUse";
       PostToolUse = grouped "PostToolUse";
-      Stop = [ (handler "Stop") ];
+      Stop = [ (handler paneStatus "Stop") ];
     };
+    vocab.SessionStart = [ (handler vocab "hook agy") ];
   };
+
+  # Same shared instructions as ~/.codex/AGENTS.md, minus the Codex-only RTK
+  # and subagent policy. Inlined at build time like Codex's, so editing a
+  # shared file needs a switch.
+  home.file.".gemini/config/AGENTS.md".text = lib.concatMapStringsSep "\n" builtins.readFile [
+    ../agents/shared/principles.md
+    ../agents/shared/communication.md
+    ../agents/shared/verification.md
+    ../agents/shared/comment-conventions.md
+    ../agents/shared/vault-policy.md
+  ];
+
+  # Fails the switch on purpose, like codexConfig: a merge that could not run
+  # leaves settings.json in an unknown state.
+  home.activation.agySettings = lib.hm.dag.entryAfter [ "installDotfilesDeps" ] ''
+    run ${pkgs.bun}/bin/bun --no-env-file --no-install --config=/dev/null \
+      "${dotfiles.pathHere ./scripts "apply-settings.ts"}" \
+      ${managedJson} "$HOME/.gemini/antigravity-cli/settings.json"
+  '';
 }

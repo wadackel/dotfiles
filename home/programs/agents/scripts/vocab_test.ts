@@ -69,6 +69,20 @@ for (const agent of ["claude", "codex"]) {
   });
 }
 
+test("hook agy prints SessionStart injectSteps", async () => {
+  await withHome(async (home) => {
+    const r = await run(home, ["hook", "agy"], {
+      stdin: JSON.stringify({ cwd: home, hookEventName: "SessionStart" }),
+    });
+    assertEquals(r.code, 0, r.stderr);
+    const json = JSON.parse(r.stdout);
+    assertStringIncludes(
+      json.injectSteps[0].systemMessage.systemMessage,
+      "- gate（ゲート）: 最後の監査とレビュー。",
+    );
+  });
+});
+
 test("hook prints nothing when VOCAB_DIGEST=off", async () => {
   await withHome(async (home) => {
     const r = await run(home, ["hook", "claude"], {

@@ -521,6 +521,13 @@ export function hookOutput(context: string): string {
   });
 }
 
+// agy's SessionStart hook takes steps to inject instead of additionalContext.
+export function agyHookOutput(context: string): string {
+  return JSON.stringify({
+    injectSteps: [{ systemMessage: { systemMessage: context } }],
+  });
+}
+
 // --- Lint ---
 
 export interface Finding {

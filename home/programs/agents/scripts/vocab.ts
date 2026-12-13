@@ -8,6 +8,7 @@ import { text as readText } from "node:stream/consumers";
 import { parseArgs } from "@std/cli/parse-args";
 import { repoNameFor } from "../memo/memo-shared.ts";
 import {
+  agyHookOutput,
   apply,
   buildDigest,
   effectiveEntries,
@@ -32,7 +33,7 @@ const USAGE = `Usage:
   vocab.ts init
   vocab.ts lint
   vocab.ts digest (--cwd <dir> | --repo <name>) [--repo-only]
-  vocab.ts hook <claude|codex>          # SessionStart JSON on stdin
+  vocab.ts hook <claude|codex|agy>      # SessionStart JSON on stdin
   vocab.ts apply
   vocab.ts propose --weekly               # deterministic proposals, then the week's material for drafting
   vocab.ts add <term> [--kind <kind>] [--definition <text>] [--alias <a>]... [--rel <relation>=<term>]... [--refers-to <path>]... [--path <repo path>] [--draft] [--origin explicit|weekly]   # always a pending proposal`;
@@ -58,7 +59,7 @@ export async function digestFor(
 }
 
 async function hook(agent: string): Promise<void> {
-  if (agent !== "claude" && agent !== "codex") {
+  if (agent !== "claude" && agent !== "codex" && agent !== "agy") {
     throw new Error(`unknown agent: ${agent}`);
   }
   if (process.env.VOCAB_DIGEST === "off") return;
@@ -71,7 +72,9 @@ async function hook(agent: string): Promise<void> {
     // An unreadable payload still gets the global terms.
   }
   const text = await digestFor(await repoNameFor(cwd), true);
-  if (text) console.log(hookOutput(text));
+  if (text) {
+    console.log(agent === "agy" ? agyHookOutput(text) : hookOutput(text));
+  }
 }
 
 function relations(
