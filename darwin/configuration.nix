@@ -48,7 +48,7 @@
   };
   nix.gc = {
     automatic = true;
-    options = "--delete-older-than 14d";
+    options = "--delete-older-than 3d";
   };
   nix.optimise.automatic = true;
 
