@@ -69,8 +69,7 @@ in
   # inlined as text rather than referenced; editing the source file therefore
   # requires a darwin-rebuild.
   home.file.".codex/AGENTS.md".text =
-    "@${config.home.homeDirectory}/.codex/RTK.md\n\n"
-    + builtins.readFile ../agents/shared/principles.md
+    builtins.readFile ../agents/shared/principles.md
     + "\n"
     + builtins.readFile ../agents/shared/communication.md
     + "\n"
@@ -81,7 +80,6 @@ in
     + builtins.readFile ./subagent-policy.md
     + "\n"
     + builtins.readFile ../agents/shared/vault-policy.md;
-  home.file.".codex/RTK.md".source = dotfiles.linkHere ./. "RTK.md";
   home.file.".codex/hooks.json".source = ./hooks.json;
   home.file.".codex/scripts".source = dotfiles.linkHere ./. "scripts";
   home.file.".codex/agents".source = dotfiles.linkHere ./. "agents";

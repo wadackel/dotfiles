@@ -15,8 +15,7 @@
   // package directories looking for package.json. {env:HOME} is opencode's
   // own template substitution and is profile-independent.
   "plugin": [
-    "file://{env:HOME}/.config/opencode/plugin.ts",
-    "file://{env:HOME}/.config/opencode/plugins/rtk.ts"
+    "file://{env:HOME}/.config/opencode/plugin.ts"
   ],
 
   // opencode 1.x が自動で拾うのは AGENTS.md だけで、~/.claude/CLAUDE.md は読まない。
@@ -25,7 +24,6 @@
   // AGENTS.md へ inline する。{env:HOME} は profile 非依存の置換で、plugin 配列と違い
   // file:// は付かない。
   "instructions": [
-    "{env:HOME}/.claude/RTK.md",
     "{env:HOME}/.agents/vault-policy.md"
   ],
 

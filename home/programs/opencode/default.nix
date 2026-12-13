@@ -19,9 +19,6 @@
   # in-worktree symlink。agent-presence.ts と同形の 2 段階 symlink chain。
   home.file.".config/opencode/pane-shared.ts".source = dotfiles.linkHere ./. "pane-shared.ts";
 
-  # RTK plugin: opencode の bash/shell tool.execute.before を `rtk rewrite` に通す。
-  home.file.".config/opencode/plugins/rtk.ts".source = dotfiles.linkHere ./. "plugins/rtk.ts";
-
   # opencode-memo worker (Bun script)。plugin.ts が ./scripts/opencode-memo.ts を
   # パスで直接実行するので、scripts/ ごと ~/.config/opencode/scripts/ に公開する。
   # 共有ライブラリは実体の相対パス（../../agents/…）で import しており、bun は起動した

@@ -135,8 +135,8 @@ in
     vocab.SessionStart = [ (handler vocab "hook agy") ];
   };
 
-  # Same shared instructions as ~/.codex/AGENTS.md, minus the Codex-only RTK
-  # and subagent policy. Inlined at build time like Codex's, so editing a
+  # Same shared instructions as ~/.codex/AGENTS.md, minus the Codex-only
+  # subagent policy. Inlined at build time like Codex's, so editing a
   # shared file needs a switch.
   home.file.".gemini/config/AGENTS.md".text = lib.concatMapStringsSep "\n" builtins.readFile [
     ../agents/shared/principles.md

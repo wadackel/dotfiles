@@ -1,6 +1,6 @@
 # Claude Code configuration
 
-Notes for `home/programs/claude/`: the settings, hooks, scripts, agents and skills linked into `~/.claude/`.
+Notes for `home/programs/claude/`: the settings, scripts (hooks included), agents and skills linked into `~/.claude/`.
 
 ## Claude Code Integration
 
@@ -21,7 +21,6 @@ This repository includes comprehensive Claude Code configuration:
   - A compound or redirected invocation needs no entry of its own: Claude Code matches each subcommand of `&&`, `|`, `;` against the rules separately, and checks a redirect's target against the `Edit` / `Read` rules
   - Exception: Scripts called from `hooks` are not Bash tool calls, so adding to `permissions.allow` is not required
   - When adding new scripts, grant execute permission with `chmod +x` (execute bit is required for hook execution. Git manages mode as 100644/100755, so a commit is also needed)
-- **rtk hook**: `home/programs/claude/hooks/` (linked as a whole to `~/.claude/hooks/`) holds `rtk-worktree-guard.sh`, the `PreToolUse` Bash entry that runs rtk's native `rtk hook claude`. The wrapper leaves a command containing `git` unrewritten when `cwd` is a linked worktree, because Claude Code's worktree isolation refuses `rtk git …`: it cannot tell which repository a git behind an unknown launcher targets (rtk 1.0.1 rewrites git even under `.claude/worktrees/`). rtk returns `allow` whenever `settings.json` has a matching allow rule, and Claude Code matches its rules against the rewritten `rtk …` command, so dropping that decision everywhere would send every rewritten command to the auto-mode classifier; the wrapper drops it whenever an interpreter or package manager (`RUNNERS`) appears as a word anywhere in the command, the same boundary as the git check, because auto mode disables their broad rules; a false match only costs one classifier call. Do not run `rtk init -g` or `--auto-patch`: they add rtk's own hook entry next to the wrapper and bypass it. The Claude side loads no `RTK.md` (the setup rtk calls `--hook-only`); Codex has no rtk hook and is pointed at `~/.codex/RTK.md` from `~/.codex/AGENTS.md`
 - **Output styles**: `home/programs/claude/output-styles/` (symlinked to `~/.claude/output-styles`). `concise` is the global default via `settings.json`'s `outputStyle` key. Health check: `claude -p 'STYLE-CHECK' --settings '{"outputStyle":"concise"}'` must return `concise-active` — if not, the style is not being loaded
 - **Review**: `/do` ends with `## Review` (`do/SKILL.md`): it snapshots the tree through a copy of the index, new files included, writes the diff from `Start` to `<slug>.gate.diff` in the session scratchpad, and dispatches `code-reviewer` with `do/references/reviewer-prompt.md`, adding `security-auditor` and `breaker-reviewer` (`do/references/breaker-prompt.md`) at a `human-review.md` boundary or on request. The suffix `.gate.diff` keeps its name because the reviewer hook looks for it
 - **Module**: `home/programs/claude/default.nix` manages symlinking to `~/.claude/`

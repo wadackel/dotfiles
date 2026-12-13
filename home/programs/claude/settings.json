@@ -535,15 +535,6 @@
         ]
       },
       {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "~/.claude/hooks/rtk-worktree-guard.sh"
-          }
-        ]
-      },
-      {
         "matcher": "Agent|Task",
         "hooks": [
           {

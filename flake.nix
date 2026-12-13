@@ -148,7 +148,6 @@
                 builtins.elem (nixpkgs.lib.getName pkg) [
                   "antigravity-cli"
                   "claude-code"
-                  "rtk"
                 ];
             }
           ];
@@ -182,7 +181,6 @@
                 builtins.elem (nixpkgs.lib.getName pkg) [
                   "antigravity-cli"
                   "claude-code"
-                  "rtk"
                 ];
               networking.hostName = hostname;
               system.primaryUser = username;

@@ -337,7 +337,7 @@ fi
 vclaude() {
   local settings
   settings=$(jq -c '{
-    claudeMdExcludes: ["**/.claude/CLAUDE.md", "**/RTK.md"],
+    claudeMdExcludes: ["**/.claude/CLAUDE.md"],
     autoMemoryEnabled: false,
     tui,
     env: {CLAUDE_CODE_SCROLL_SPEED: .env.CLAUDE_CODE_SCROLL_SPEED},
