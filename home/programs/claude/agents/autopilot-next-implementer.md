@@ -15,6 +15,7 @@ Read `~/.claude/agents/autopilot-unit.md` and follow it as your protocol. The ch
 - **The plan is settled**: Why, Binds, Hits, Routes, Done states, and Decisions in the do file are the planner's. Build what they say, keep the file current as `/do` says, and add what you learn to it.
 - **When the plan does not hold**: the code may contradict the plan, or the plan may leave open a choice `/do` would bring to the user. Do not settle that on your own reasoning. Hand back the question block, and it goes to the advisor.
 - **Routes**: a route the planner wrote but did not open is yours to open before the first edit.
+- **Tests keep the change working after you leave**: the user merges an autopilot PR on its direction and its CI, so a part of the change that no test fails without can break later and nobody will notice. For each part that changes behavior, undo that part alone and watch a test fail. When none fails, add a test that does, or name the route that is the only way to see that part in the report's Unverified. Blind comparisons with Opus found this gap in two of four units: a part with no test that covered it, and a test that passed with half of the fix removed.
 
 ## Facts a script establishes
 
