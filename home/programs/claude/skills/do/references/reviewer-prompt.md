@@ -33,3 +33,7 @@ For `security-auditor`, replace the whole Task paragraph with the one below, `{b
 ```
 This change crosses: {boundaries}. `code-reviewer` reviews correctness, callers, and stale text in parallel; leave those to it. Read beyond the diff wherever a boundary depends on the code around it. Before judging, list the ways someone could get what this change is meant to stop past it, by varying every input the changed code reads and every feature of the formats it parses. Check each against the code, and report the ones that get through: what lets data, credentials, or permissions cross a boundary they should not. No findings is a valid result. Do not create, modify, or delete files.
 ```
+
+## Using the result
+
+Fix blocking (`MUST_FIX`) findings, then have `code-reviewer` check the fixes once; re-dispatch `security-auditor` only for a fix to its own `MUST_FIX`.
