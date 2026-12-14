@@ -1,5 +1,5 @@
 import { test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "@std/assert";
 
@@ -8,25 +8,32 @@ import { assert } from "@std/assert";
 // here, in the same commit, with the failure (session id) the addition answers.
 const BUDGETS: Record<string, number> = {
   "home/programs/claude/skills/do": 2900,
+  // Keeps SKILL.md under Claude Code's 5,000-token post-compaction re-attach cap.
+  "home/programs/claude/skills/autopilot/SKILL.md": 2900,
+  "home/programs/claude/skills/autopilot": 4700,
+  "home/programs/claude/agents/autopilot-unit.md": 2050,
+  "home/programs/claude/agents/autopilot-advisor.md": 750,
 };
 
 const root = join(import.meta.dirname, "../../../..");
 
-const markdownFiles = (dir: string): string[] =>
-  readdirSync(dir, { recursive: true, encoding: "utf8" })
+const markdownFiles = (target: string): string[] => {
+  if (statSync(target).isFile()) return [target];
+  return readdirSync(target, { recursive: true, encoding: "utf8" })
     .filter((path) => path.endsWith(".md"))
-    .map((path) => join(dir, path));
+    .map((path) => join(target, path));
+};
 
-for (const [dir, budget] of Object.entries(BUDGETS)) {
-  test(`${dir} stays within ${budget} words`, () => {
-    const words = markdownFiles(join(root, dir))
+for (const [target, budget] of Object.entries(BUDGETS)) {
+  test(`${target} stays within ${budget} words`, () => {
+    const words = markdownFiles(join(root, target))
       .map((file) =>
         readFileSync(file, "utf8").split(/\s+/).filter(Boolean).length
       )
       .reduce((sum, n) => sum + n, 0);
     assert(
       words <= budget,
-      `${dir} has ${words} words, over its budget of ${budget}`,
+      `${target} has ${words} words, over its budget of ${budget}`,
     );
   });
 }
