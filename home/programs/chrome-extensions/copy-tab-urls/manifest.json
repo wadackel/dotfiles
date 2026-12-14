@@ -1,24 +1,35 @@
 {
   "manifest_version": 3,
   "name": "Copy Tab URLs",
-  "description": "選択中のタブの URL を、URL だけか Markdown リストでコピーする",
+  "description": "Copy the URLs of the selected tabs as plain URLs or a Markdown list",
   "version": "1.0.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvJl7ujtjfqJq/qrXYtnBRUC54E9rhqj41+52l0bqnaKUPz+blRMKGG6XQDFWXbUX0mud3NAnKgRj9X7/lHWIfV2YyGfCnJUhXBDWrdHsXtchk/bZIpixgGjcU+KODKVDGMlv8sXNmj05og/qLWdcaRto/2bUh8fF/BAcduiNOLn6NxjmOMI1sI4XjdUXAO1/reH1zYPqQmU/2DjWXkesX66pre8qasPCwTANeJWX0wSb3zlzBc/nHoa6DTs3CyXuNv4sCej76yEevoJfhjey2wU7leGfZPehOe5uD/BJxnpoNFYG0ZSCLO063r5a6QFBsL+eWKFE16mfEnFDnm7upwIDAQAB",
   "minimum_chrome_version": "157",
-  "permissions": ["tabs", "contextMenus", "clipboardWrite", "scripting", "activeTab"],
+  "permissions": [
+    "tabs",
+    "contextMenus",
+    "clipboardWrite",
+    "scripting",
+    "activeTab",
+    "storage"
+  ],
   "background": {
     "service_worker": "background.js",
     "type": "module"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
   },
   "action": {
     "default_title": "Copy Tab URLs"
   },
   "commands": {
     "copy-url": {
-      "description": "選択中のタブの URL をコピー（URL だけ）"
+      "description": "Copy selected tab URLs (URLs only)"
     },
     "copy-markdown": {
-      "description": "選択中のタブの URL をコピー（Markdown リスト）"
+      "description": "Copy selected tab URLs (Markdown list)"
     }
   }
 }

@@ -25,7 +25,7 @@
     "home/programs/claude/skills/exploratory-testing/scripts/*.ts",
     "home/programs/codex/scripts/*.ts",
     "home/programs/chrome-extensions/build.ts",
-    "home/programs/chrome-extensions/*/src/*_test.ts",
+    "home/programs/chrome-extensions/*/src/**/*_test.ts",
     "home/programs/antigravity/scripts/*.ts",
     "home/programs/opencode/plugin_logic*.ts",
     "home/programs/opencode/scripts/*.ts",

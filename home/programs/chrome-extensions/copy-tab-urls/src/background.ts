@@ -1,34 +1,34 @@
-import { type Format, formatLabel, formatTabs } from "./format.ts";
+import { type Format, formatLabel, formatTabs } from "./lib/format.ts";
+import { onMenuFormatChange, readMenuFormat } from "./lib/settings.ts";
 
-const MENU_ROOT = "copy-tab-urls";
-const formats: Format[] = ["url", "markdown"];
+const MENU_ID = "copy-tab-urls";
 const commandFormat: Record<string, Format> = {
   "copy-url": "url",
   "copy-markdown": "markdown",
 };
 const NOTICE_MS = 2000;
 
-chrome.runtime.onInstalled.addListener(() => {
+const menuTitle = (format: Format) => `Copy tab URLs (${formatLabel[format]})`;
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const format = await readMenuFormat();
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
-      id: MENU_ROOT,
-      title: "タブの URL をコピー",
+      id: MENU_ID,
+      title: menuTitle(format),
       contexts: ["tab"],
     });
-    for (const format of formats) {
-      chrome.contextMenus.create({
-        id: `${MENU_ROOT}:${format}`,
-        parentId: MENU_ROOT,
-        title: formatLabel[format],
-        contexts: ["tab"],
-      });
-    }
   });
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
-  const format = String(info.menuItemId).split(":")[1] as Format | undefined;
-  if (tab && format && formats.includes(format)) void copyTabs(tab, format);
+onMenuFormatChange((format) => {
+  void chrome.contextMenus.update(MENU_ID, { title: menuTitle(format) });
+});
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (tab && info.menuItemId === MENU_ID) {
+    await copyTabs(tab, await readMenuFormat());
+  }
 });
 
 chrome.commands.onCommand.addListener((command, tab) => {
@@ -72,8 +72,10 @@ async function copyTabs(
   });
   if (!active?.id) return;
   const message = copied
-    ? `${tabs.length} 件の URL をコピーしました（${formatLabel[format]}）`
-    : "URL をコピーできませんでした";
+    ? `Copied ${tabs.length} URL${tabs.length === 1 ? "" : "s"} (${
+      formatLabel[format]
+    })`
+    : "Could not copy the URLs";
   await notify(active.id, message, copied ? String(tabs.length) : "!");
 }
 

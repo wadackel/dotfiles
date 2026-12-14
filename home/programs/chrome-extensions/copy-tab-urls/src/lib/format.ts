@@ -2,10 +2,18 @@ export type Format = "url" | "markdown";
 
 export type TabLink = { url: string; title: string };
 
+export const formats: Format[] = ["url", "markdown"];
+
 export const formatLabel: Record<Format, string> = {
-  url: "URL だけ",
-  markdown: "Markdown リスト",
+  url: "URLs only",
+  markdown: "Markdown list",
 };
+
+// Used by the context menu until a format is picked on the options page.
+export const DEFAULT_FORMAT: Format = "url";
+
+export const isFormat = (value: unknown): value is Format =>
+  formats.includes(value as Format);
 
 // Brackets and a backslash in a page title would end or escape the link text.
 const escapeLinkText = (text: string): string =>

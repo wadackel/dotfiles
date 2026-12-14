@@ -1,9 +1,18 @@
 {
   "extends": "../../../../tsconfig.json",
   "compilerOptions": {
-    "lib": ["esnext", "dom"],
-    "types": ["chrome"]
+    "lib": [
+      "esnext",
+      "dom"
+    ],
+    "types": [
+      "chrome"
+    ]
   },
-  "include": ["src/*.ts"],
-  "exclude": ["src/*_test.ts"]
+  "include": [
+    "src/**/*.ts"
+  ],
+  "exclude": [
+    "src/**/*_test.ts"
+  ]
 }
