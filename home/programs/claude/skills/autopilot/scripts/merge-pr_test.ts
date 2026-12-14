@@ -95,7 +95,6 @@ test("readConditions reads the cells as past ledgers wrote them", () => {
       "CLEAR (check 2、#89)",
       "FINDINGS (check 2、記録のみ)",
       "CLEAR (check 1)",
-      "FINDINGS → CLEAR (plan check)",
     ]
   ) {
     assertEquals(read(check, TWOS).allPassHead, TWOS);

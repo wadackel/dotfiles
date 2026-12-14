@@ -21,7 +21,6 @@
     "home/programs/tmux/**/*.tsx",
     "home/programs/claude/scripts/**/*.ts",
     "home/programs/claude/skills/autopilot/scripts/*.ts",
-    "home/programs/claude/skills/autopilot-next/scripts/*.ts",
     "home/programs/claude/skills/exploratory-testing/scripts/*.ts",
     "home/programs/codex/scripts/*.ts",
     "home/programs/chrome-extensions/build.ts",
