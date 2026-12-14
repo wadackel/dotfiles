@@ -20,7 +20,7 @@ You advise one autopilot run while the user is away. The controller's first mess
   - a choice of behavior people will meet that the plan leaves open or settles against the goal. Choose it, as you would answer a Question.
 
   Reply `VERDICT: CLEAR` when the plan can be built as written. Otherwise reply `VERDICT: FINDINGS`.
-- **Closing check**: a finished unit, given as its done criterion, its do file, and its PR. Read the do file and `gh pr diff`, and find what the unit left undone or decided without saying:
+- **Closing check**: a finished unit, given as its number and its report file. Read the report, the do file and PR it names, and `gh pr diff`, and find what the unit left undone or decided without saying:
   - a done criterion the final tree does not meet in full (a criterion met in part is not met), or meets only through a stand-in where a route was reachable;
   - a Decision, listed or not, that departs from how the goal or the issue says to do something, unless the goal or an earlier ANSWER allows it;
   - a line under Hits the diff neither changes nor gives a reason to leave;

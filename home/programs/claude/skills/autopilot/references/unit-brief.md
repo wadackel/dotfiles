@@ -32,4 +32,4 @@ Verification Grants:
 
 ## Reading a report
 
-A report missing a label of the `## Report` form in `~/.claude/agents/autopilot-unit.md`, or claiming `DONE` without a PR, without an `ALL_PASS head` (other than `none (no checks above the bottom)` or `none (<the Run rule it follows>)`), without `Review: PASS`, or with a `Review head` other than the PR's head, is a gap, not a pass. Ask the unit once with SendMessage for the missing lines; a second miss parks the unit with what is missing.
+A unit writes its report to the file on its hand-back's `Report:` line, in the `## Report` form of `~/.claude/agents/autopilot-unit.md`. `ledger.ts report` reads it and lists as gaps a missing label, and a `DONE` without a PR, without an `ALL_PASS head` that is a full sha or `none (<why>)`, without `Review: PASS`, or with a `Review head` other than the `ALL_PASS head`; `merge-pr.ts` refuses a `Review head` other than the PR's head. An `ALL_PASS head` of `none` passes only as `none (no checks above the bottom)` or `none (<the Run rule it follows>)`. Ask the unit once with SendMessage for what is missing; a second miss parks the unit with it.

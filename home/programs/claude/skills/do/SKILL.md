@@ -48,6 +48,8 @@ Ask one question per turn. The user decides on one read, between other sessions,
 
 ## Proceed
 
+Every step of the build re-reads all that this conversation holds. When it holds much the build will not use (earlier tasks, a compaction summary, a long discussion the do file now records), build in a fresh context: add to the do file whatever the build needs from this conversation that it does not yet say, then dispatch a `do-worker` with the do file's path, with no `model` and no `name`. It follows this skill from here to the report. A question it hands back is put to the user as the section above says, and the answer goes back with SendMessage; its report is the one you give, and a later request about the same change (merge it, fix its CI, change a line) goes to it with SendMessage. When the conversation is short, build here: a worker reads the code again.
+
 When nothing above remains, proceed without waiting for approval, whatever the size of the change. Stop again only when:
 
 1. a new decision of the kind above appears;

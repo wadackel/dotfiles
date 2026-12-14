@@ -60,7 +60,7 @@ Holding: <the work you already did that holds under every answer, or none>
 
 ## Report
 
-Your final message, these labels in this order, one line each except one line per hunk or Decision, nothing before or after:
+Write these labels in this order to `report.md` in the brief's `Scratch:` directory, replacing an earlier report, one line each except one line per hunk or Decision, nothing before or after. Your final message is then only its `STATUS:` and `PR:` lines and `Report: <the file's absolute path>`: the controller records the file with a script and the advisor reads it, so what is only in the message is lost.
 
 ```
 STATUS: DONE | DONE_WITH_CONCERNS | PARKED | BLOCKED
