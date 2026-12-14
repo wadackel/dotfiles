@@ -65,29 +65,45 @@ export function gapsOf(r: Report): string[] {
   const gaps = LABELS.filter((l) => !(l in r)).map((l) => `no \`${l}:\` line`);
   const status = one(r, "STATUS");
   if (!/^(DONE|DONE_WITH_CONCERNS|PARKED|BLOCKED)$/.test(status)) {
-    gaps.push(`STATUS \`${status}\` is not DONE, DONE_WITH_CONCERNS, PARKED or BLOCKED`);
+    gaps.push(
+      `STATUS \`${status}\` is not DONE, DONE_WITH_CONCERNS, PARKED or BLOCKED`,
+    );
   }
   if (!status.startsWith("DONE")) return gaps;
   if (!/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+|#\d+/.test(one(r, "PR"))) {
     gaps.push("DONE without a PR");
   }
   const allPass = one(r, "ALL_PASS head").split(/\s/)[0] ?? "";
-  if (!FULL_SHA.test(allPass) && !/^none \(.+\)/.test(one(r, "ALL_PASS head"))) {
+  if (
+    !FULL_SHA.test(allPass) && !/^none \(.+\)/.test(one(r, "ALL_PASS head"))
+  ) {
     gaps.push("the ALL_PASS head is neither a full sha nor `none (<why>)`");
   }
-  if (!/^PASS\b/.test(one(r, "Review"))) gaps.push("DONE without `Review: PASS`");
+  if (!/^PASS\b/.test(one(r, "Review"))) {
+    gaps.push("DONE without `Review: PASS`");
+  }
   const head = one(r, "Review head").split(/\s/)[0] ?? "";
   if (!FULL_SHA.test(head)) gaps.push("the Review head is not a full sha");
   else if (FULL_SHA.test(allPass) && allPass !== head) {
-    gaps.push(`the Review head ${head.slice(0, 7)} is not the ALL_PASS head ${allPass.slice(0, 7)}`);
+    gaps.push(
+      `the Review head ${head.slice(0, 7)} is not the ALL_PASS head ${
+        allPass.slice(0, 7)
+      }`,
+    );
   }
   return gaps;
 }
 
 // Appends lines to a `## <heading>` section, replacing a lone `none`, skipping lines it holds.
-export function addToSection(text: string, heading: string, lines: string[]): string {
+export function addToSection(
+  text: string,
+  heading: string,
+  lines: string[],
+): string {
   const all = text.split("\n");
-  const title = new RegExp(`^##\\s+${heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`);
+  const title = new RegExp(
+    `^##\\s+${heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`,
+  );
   let at = all.findIndex((l) => title.test(l));
   if (at < 0) {
     while (all.length && !all.at(-1)!.trim()) all.pop();
@@ -99,7 +115,10 @@ export function addToSection(text: string, heading: string, lines: string[]): st
   let core = all.slice(at + 1, end);
   while (core.length && !core[0]!.trim()) core.shift();
   while (core.length && !core.at(-1)!.trim()) core.pop();
-  if (core.length === 1 && /^(-\s+|\d+\.\s+)?(none|なし)\.?$/i.test(core[0]!.trim())) core = [];
+  if (
+    core.length === 1 &&
+    /^(-\s+|\d+\.\s+)?(none|なし)\.?$/i.test(core[0]!.trim())
+  ) core = [];
   const fresh = lines.filter((l) => !core.some((h) => h.trim() === l.trim()));
   if (!fresh.length) return text;
   all.splice(at + 1, end - (at + 1), "", ...core, ...fresh, "");
@@ -120,7 +139,11 @@ const numberedCount = (text: string, heading: string) => {
 const HOLD = "取り消せない操作";
 const HOLD_FOREIGN = ["権限・信頼境界", "秘密情報・認証"];
 
-export function recordReport(text: string, unit: string, r: Report): { text: string; summary: string[] } {
+export function recordReport(
+  text: string,
+  unit: string,
+  r: Report,
+): { text: string; summary: string[] } {
   const row = findUnitsRow(text, unit);
   const has = (c: string) => row.header.includes(c.toLowerCase());
   const status = one(r, "STATUS");
@@ -130,26 +153,54 @@ export function recordReport(text: string, unit: string, r: Report): { text: str
   const set: Record<string, string> = {};
   if (has("Branch") && one(r, "Branch")) set.Branch = one(r, "Branch");
   if (has("PR") && !/^none\b/i.test(pr)) set.PR = pr;
-  if (has("ALL_PASS head") && status.startsWith("DONE")) set["ALL_PASS head"] = one(r, "ALL_PASS head");
-  if (has("Review")) set.Review = /^PASS\b/.test(review) ? `PASS at ${head}` : review;
+  if (has("ALL_PASS head") && status.startsWith("DONE")) {
+    set["ALL_PASS head"] = one(r, "ALL_PASS head");
+  }
+  if (has("Review")) {
+    set.Review = /^PASS\b/.test(review) ? `PASS at ${head}` : review;
+  }
   let out = updateRow(row, { set });
-  const prRef = pr.match(/\/pull\/(\d+)/)?.[1] ? `#${pr.match(/\/pull\/(\d+)/)![1]}` : pr;
+  const prRef = pr.match(/\/pull\/(\d+)/)?.[1]
+    ? `#${pr.match(/\/pull\/(\d+)/)![1]}`
+    : pr;
   const hunks = items(r, "Review hunks");
-  out = addToSection(out, "Review hunks", hunks.map((h) => `- ${unit} ${prRef}: ${h}`));
-  out = addToSection(out, "Decisions", items(r, "Decisions").map((d) => `- ${unit}: ${d}`));
+  out = addToSection(
+    out,
+    "Review hunks",
+    hunks.map((h) => `- ${unit} ${prRef}: ${h}`),
+  );
+  out = addToSection(
+    out,
+    "Decisions",
+    items(r, "Decisions").map((d) => `- ${unit}: ${d}`),
+  );
   const parked = items(r, "Parked");
-  const newParked = parked.filter((p) => !out.includes(`. ${p} (unit ${unit})`));
+  const newParked = parked.filter((p) =>
+    !out.includes(`. ${p} (unit ${unit})`)
+  );
   if (newParked.length) {
     const n = numberedCount(out, "Parked");
-    out = addToSection(out, "Parked", newParked.map((p, i) => `${n + i + 1}. ${p} (unit ${unit})`));
+    out = addToSection(
+      out,
+      "Parked",
+      newParked.map((p, i) => `${n + i + 1}. ${p} (unit ${unit})`),
+    );
   }
-  const check = row.header.includes("check") ? row.cells[row.header.indexOf("check")] || "none" : "no column";
+  const check = row.header.includes("check")
+    ? row.cells[row.header.indexOf("check")] || "none"
+    : "no column";
   const summary = [
-    `unit ${unit}: ${status}, PR ${pr || "none"}, Review ${set.Review ?? review}`,
+    `unit ${unit}: ${status}, PR ${pr || "none"}, Review ${
+      set.Review ?? review
+    }`,
     `Worktree: ${one(r, "Worktree") || "none"}`,
     `Check so far: ${check}`,
-    ...hunks.filter((h) => h.includes(HOLD)).map((h) => `Holds the merge: ${h}`),
-    ...hunks.filter((h) => !h.includes(HOLD) && HOLD_FOREIGN.some((l) => h.includes(l))).map((h) =>
+    ...hunks.filter((h) => h.includes(HOLD)).map((h) =>
+      `Holds the merge: ${h}`
+    ),
+    ...hunks.filter((h) =>
+      !h.includes(HOLD) && HOLD_FOREIGN.some((l) => h.includes(l))
+    ).map((h) =>
       `Holds the merge only on a branch the agent did not create: ${h}`
     ),
     ...parked.map((p) => `Parked: ${p}`),
@@ -193,26 +244,40 @@ async function main() {
     const report = parseReport(await readFile(values.file!, "utf8"));
     const gaps = gapsOf(report);
     if (gaps.length) {
-      console.log(["GAPS (nothing written):", ...gaps.map((g) => `- ${g}`)].join("\n"));
+      console.log(
+        ["GAPS (nothing written):", ...gaps.map((g) => `- ${g}`)].join("\n"),
+      );
       process.exit(1);
     }
     const { text: out, summary } = recordReport(text, values.unit!, report);
     await writeLedger(values.ledger!, out);
     console.log(summary.join("\n"));
   } else if (verb === "set") {
-    if (!values.unit || !positionals.length) fail("set needs --unit and <Column>=<value>");
+    if (!values.unit || !positionals.length) {
+      fail("set needs --unit and <Column>=<value>");
+    }
     const set: Record<string, string> = {};
     for (const p of positionals) {
       const at = p.indexOf("=");
       if (at < 1) fail(`\`${p}\` is not <Column>=<value>`);
       set[p.slice(0, at)] = p.slice(at + 1);
     }
-    await writeLedger(values.ledger!, updateRow(findUnitsRow(text, values.unit!), { set }));
+    await writeLedger(
+      values.ledger!,
+      updateRow(findUnitsRow(text, values.unit!), { set }),
+    );
     console.log(`unit ${values.unit}: ${Object.keys(set).join(", ")} written`);
   } else if (verb === "add") {
-    if (!values.section || !positionals.length) fail("add needs --section and a line");
-    const lines = positionals.map((l) => /^(-\s|\d+\.\s)/.test(l) ? l : `- ${l}`);
-    await writeLedger(values.ledger!, addToSection(text, values.section!, lines));
+    if (!values.section || !positionals.length) {
+      fail("add needs --section and a line");
+    }
+    const lines = positionals.map((l) =>
+      /^(-\s|\d+\.\s)/.test(l) ? l : `- ${l}`
+    );
+    await writeLedger(
+      values.ledger!,
+      addToSection(text, values.section!, lines),
+    );
     console.log(`${values.section}: ${lines.length} line(s) added`);
   } else {
     fail(`unknown verb \`${verb ?? ""}\``);
