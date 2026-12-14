@@ -1,7 +1,6 @@
 {
   "cleanupPeriodDays": 90,
   "skillListingBudgetFraction": 0.05,
-  "feedbackDrafts": "off",
   "env": {
     "BASH_DEFAULT_TIMEOUT_MS": "600000",
     "BASH_MAX_TIMEOUT_MS": "1200000",
@@ -713,15 +712,14 @@
   },
   "enabledPlugins": {
     "typescript-lsp@claude-plugins-official": true,
-    "frontend-design@claude-plugins-official": true,
     "rust-analyzer-lsp@claude-plugins-official": true,
     "hookify@claude-plugins-official": false,
-    "claude-md-management@claude-plugins-official": true,
     "gopls-lsp@claude-plugins-official": true,
     "clangd-lsp@claude-plugins-official": true
   },
   "outputStyle": "concise",
   "language": "japanese",
+  "feedbackDrafts": "off",
   "alwaysThinkingEnabled": true,
   "effortLevel": "high",
   "modelSettings": {
@@ -733,9 +731,9 @@
   "tui": "fullscreen",
   "skipDangerousModePermissionPrompt": true,
   "preferredNotifChannel": "terminal_bell",
+  "idleCompaction": false,
   "teammateMode": "in-process",
   "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true,
-  "voiceEnabled": true,
-  "idleCompaction": false
+  "voiceEnabled": true
 }
