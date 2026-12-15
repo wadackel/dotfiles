@@ -144,7 +144,7 @@ export function sessionNames(windows: NamedWindow[]): Map<string, string> {
 
 // git answers where a path's repository and main checkout are, which also
 // covers ~/dotfiles and worktrees outside a *-worktrees directory.
-async function placeOf(path: string, home: string): Promise<Place> {
+export async function placeOf(path: string, home: string): Promise<Place> {
   const git = await run("git", [
     "-C",
     path,
