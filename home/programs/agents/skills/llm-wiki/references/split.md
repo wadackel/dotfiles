@@ -8,72 +8,71 @@ The work divides cleanly. Choosing the sections, naming the new note, writing it
 
 | Call | What happens |
 |---|---|
-| `split` | Reflect the candidates the user ticked, then add new candidates to the list |
-| `split <ノート>` | Split that one note now, without the list. The user named it, so it writes directly, like `recompile` |
+| `split` | Find the notes that grew, judge each one, and split the ones that should be split — all on the model's judgment, with no list for the user to tick |
+| `split <ノート>` | Split that one note now. The user named it, so the split itself is not in question |
+
+Both write directly. The user rarely overrules a split, so a list waiting for ticks only added a round trip. What keeps a no-argument run reviewable instead is the record: every judgment, split or not, goes to the yearly record with its reason, and every split leaves its own backup.
 
 ## Files
 
 | File | Holds |
 |---|---|
-| `$VAULT/98_Maintenance/split-mining/分割候補一覧.md` | Candidates not yet decided, or ticked but not yet reflected |
-| `$VAULT/98_Maintenance/split-mining/分割候補の判定記録 <YYYY>.md` | Every decided candidate of that year, with its decision. `scan` reads the `長さ:` lines from it |
+| `$VAULT/98_Maintenance/split-mining/分割候補の判定記録 <YYYY>.md` | Every judgment of that year, split or not, with its reason. `scan` reads the `長さ:` lines from it |
 | `$VAULT/98_Maintenance/split-mining/apply-spec.json` | The spec for the split in progress. Overwritten by each split |
 
-Create the list on first use with this opening, then `## 候補`:
+Create the record on first use of the year with this opening line:
 
 ```markdown
-## 使い方
-
-長くなった概念ノートを分割する候補の一覧です。`/llm-wiki split` が追記します。
-
-- 各候補の「判定」で、どちらかにチェックを付けてください。迷うものは空けたままで構いません
-    - **分割する** — 提案どおり、またはコメントのとおりに分割する
-    - **分割しない** — このままでよい。ノートが 2 割以上伸びるまで再提案しない
-- 「コメント」には、移す節や新しいノートの名前への希望を自由に書けます。空でも構いません
-- 付け終わったら `/llm-wiki split` を実行してください。チェックした候補を反映し、判定済みの候補を `分割候補の判定記録 <年>` へ移します
+`/llm-wiki split` の判定の記録。判定ごとに追記し、`scan` が `長さ:` 行を読んで、伸びていないノートを判定し直さない。
 ```
 
-A candidate:
+A judgment:
 
 ```markdown
 ### [[AI活用の人間側のコスト]]
 - 長さ: 本文 9,100 字（長い節: 「理解を手放さない」2,400 字、「ループ化と理解の保持のあいだ」1,300 字）
-- 提案: 新規「認知的負債と理解の保持」へ「理解を手放さない」「ループ化と理解の保持のあいだ」「手放す側から見た記録」を移す。<理由 1 文>
-- 判定:
-    - [ ] 分割する
-    - [ ] 分割しない
-- コメント:
+- 判定: 分割する。新規「認知的負債と理解の保持」へ「理解を手放さない」「ループ化と理解の保持のあいだ」「手放す側から見た記録」を移す。<理由 1 文>
+- 反映: [[認知的負債と理解の保持]] を作成（2026-10-03）
 ```
 
-- The note being split is an existing note, so it is a wikilink — the user opens it from the list.
-- The proposed name is plain text inside `新規「…」`. It does not exist yet, and `wiki-doctor` fails on unresolved links (same rule as [daily.md](daily.md)).
-- The `長さ:` line carries the full body count without abbreviation. The re-proposal check reads it back from the record.
+```markdown
+### [[Harness Engineering]]
+- 長さ: 本文 10,997 字（長い節: 「本番の状態を変えるなら 5 つの契約を先に決める」1,880 字）
+- 判定: 分割しない。<どの条件を満たさないかを 1 文>
+```
+
+- The judged note is an existing note, so it is a wikilink — the user opens it from the record.
+- The new note's name is plain text inside `新規「…」` on the `判定:` line, because it is written before the note exists, and becomes a wikilink only on `反映:` once the split has run. `wiki-doctor` fails on unresolved links (same rule as [daily.md](daily.md)).
+- The `長さ:` line carries the full body count without abbreviation, measured before the split. The re-judgment check reads it back.
+- `split <ノート>` records its judgment the same way, so `scan` stops re-judging that note too.
 
 ## `split` with no argument
 
-### 1. Reflect
-
-Read `## 候補`. A candidate with no box ticked is left exactly as it is.
-
-- `分割しない` — move it to the yearly record and add `- 反映: 分割しない`.
-- `分割する` — split it as in "Splitting one note" below. The `コメント` line is the user's instruction for this candidate and overrides the proposal. Then move it to the yearly record with `- 反映: [[新ノート]] を作成`. If the split cannot be made (the spec keeps failing, or the note changed so the proposal no longer fits), leave the candidate in the list and say why in the report.
-
-### 2. Harvest
+### 1. Find the notes that grew
 
 ```
 ~/.claude/skills/llm-wiki/scripts/split-note.ts scan
 ```
 
-Codex and opencode start it as `~/.agents/skills/llm-wiki/scripts/split-note.ts`, here and for `apply` below. It prints JSON, longest first: each concept note (`concept` / `entity` / `comparison` / `synthesis`) whose body is at least 6,000 non-whitespace characters, with every `## ` section's count, a `long` flag at 1,500, and `recorded` — the body count when the note was last decided, or `null`. The body excludes frontmatter and everything from `## 関連ページ` / `## ソース` on. `--min-body` and `--min-section` change the thresholds.
+Codex and opencode start it as `~/.agents/skills/llm-wiki/scripts/split-note.ts`, here and for `apply` below. It prints JSON, longest first: each concept note (`concept` / `entity` / `comparison` / `synthesis`) whose body is at least 6,000 non-whitespace characters, with every `## ` section's count, a `long` flag at 1,500, and `recorded` — the body count when the note was last judged, or `null`. The body excludes frontmatter and everything from `## 関連ページ` / `## ソース` on. `--min-body` and `--min-section` change the thresholds.
 
-For each note:
+Skip a note when `recorded` is set and the body has grown less than 20% since.
 
-1. Skip it when it is already in `## 候補`, or when `recorded` is set and the body has grown less than 20% since.
-2. Read the note and judge it against the three split conditions in [decision-rules.md](decision-rules.md). A long note is not a candidate by length alone — it is one when a group of sections forms a topic other notes could link to, and the original reads better without it.
-3. Group sections into one new note when they share that topic. The `long` flag is a pointer, not the unit: the first splits (2026-10-03) moved two to seven sections at once.
-4. Name the new note by [conventions.md](conventions.md) Filenames and check it does not exist in `02_Notes/` or `03_Books/`.
+### 2. Judge
 
-Add the candidates at the top of `## 候補`. When there are none, change nothing. Report the number added and the number ticked and reflected.
+For each remaining note:
+
+1. Read the note and judge it against the three split conditions in [decision-rules.md](decision-rules.md). A long note is not a split by length alone — it is one when a group of sections forms a topic other notes could link to, and the original reads better without it. When in doubt, do not split: an unsplit note costs nothing, and a split is undone only from the backup.
+2. Group sections into one new note when they share that topic. The `long` flag is a pointer, not the unit: the first splits (2026-10-03) moved two to seven sections at once. A note that holds two separable topics gets two splits, one spec each.
+3. Name the new note by [conventions.md](conventions.md) Filenames and check it does not exist in `02_Notes/` or `03_Books/`, nor as another new name in this run.
+
+With many notes to judge, judging may fan out to subagents, each given a disjoint set of notes and returning judgments only. The splits themselves run one at a time in this session, because `apply` reads one fixed spec path.
+
+### 3. Split and record
+
+For each `分割する` judgment, split as in "Splitting one note" below, then append the judgment with its `反映:` line to the yearly record. Append each `分割しない` judgment as it is. If a split cannot be made (the spec keeps failing validation), record the judgment with `- 反映: 未実施 — <理由>` and say why in the report; `scan` will not offer the note again until it grows, so name it to the user.
+
+Run `wiki-doctor.ts` once after the last split. Report the splits (original → new note) and the number judged not to split. When `scan` leaves nothing to judge, change nothing.
 
 ## Splitting one note
 
@@ -152,6 +151,7 @@ What `apply` does once validation passes:
 
 - With `map: false`, place the note in the knowledge map by hand — typically a new category — and say so in the log entry.
 - Read the new note and the original once. The cut is mechanical; whether both still read well is not.
+- Append the judgment, with its `反映:` line, to the yearly record (see Files above).
 - Run `wiki-doctor.ts`. Exit code 1 means stop and fix.
 
 ## Constraints

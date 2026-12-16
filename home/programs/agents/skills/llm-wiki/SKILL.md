@@ -75,7 +75,7 @@ Read the matching reference under `references/` and follow it.
 | `ingest daily` | Reflect the daily-memo candidates the user ticked, then move decided ones to the yearly record | [references/daily.md](references/daily.md) |
 | `save [title]` | Capture the current conversation as a source, then compile it | [references/save.md](references/save.md) |
 | `recompile <path>` | Re-process an already-compiled source | [references/recompile.md](references/recompile.md) |
-| `split [note]` | Cut grown sections out of a concept note into a new one (no argument: reflect the ticked candidates, then add new ones) | [references/split.md](references/split.md) |
+| `split [note]` | Cut grown sections out of a concept note into a new one (no argument: judge every note that grew and split the ones that should be split) | [references/split.md](references/split.md) |
 | `query <question>` | Search the vault and answer from it | [references/query.md](references/query.md) |
 | `lint [genre]` | Audit vault health, write findings as proposals | [references/lint.md](references/lint.md) |
 | `curiosity [--budget N=5]` | Probe neglected notes with generated questions, write findings as proposals | [references/curiosity.md](references/curiosity.md) |
@@ -104,7 +104,7 @@ These checks are **not** a reviewer's job. Each one is here because a review cau
 
 ## Immediate write vs proposal
 
-- **Immediate**: `init` / `ingest` / `save` / `recompile` / `split` — the user fired these deliberately, so they write to the vault directly. `split` with no argument writes only the candidates the user ticked; new candidates wait in a list, as daily-memo candidates do.
+- **Immediate**: `init` / `ingest` / `save` / `recompile` / `split` — the user fired these deliberately, so they write to the vault directly. `split` with no argument also chooses which notes to split on the model's judgment, unlike `lint` / `curiosity`, because the user rarely overrules a split, and a split moves text without losing it, each one leaves a backup, and every judgment is recorded with its reason in `98_Maintenance/split-mining/`.
 - **Via proposals**: `lint` / `curiosity` — the model chose what to generate, so the output is quarantined under `98_Maintenance/proposals/` and reviewed before it reaches a note.
 - **Read-mostly**: `query` — reads and synthesizes. It always appends to the log, which feeds `curiosity`'s exclusion set, and may make a small inline edit when that is all the answer warrants.
 
