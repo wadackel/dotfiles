@@ -38,7 +38,7 @@ Before changing anything, read the goal and write down:
 
 Each unit's `Delivery` follows: `Level` `pr` or `stack`, `Merge: no`, `Draft: no`, `Basis: autopilot contract`; `Verification Grants` are the granted side effects its verification needs.
 
-Write the ledger (`references/ledger.md`) once at `~/.claude/plans/YYYYMMDDTHHmm-<slug>.autopilot.md` (timestamp from `date +%Y%m%dT%H%M`). Afterwards, update Units rows (`set`), `##` sections (`add`), and unit reports (`report`) via `~/.claude/skills/autopilot/scripts/ledger.ts` from the repository directory with the ledger's absolute path (never `cd` out of the repo—it breaks the next worktree dispatch), and use `Edit` only for header fields (`Status:`, `Advisor:`) and `## Contract` / `### Done criteria`. Start the advisor next. End each message that moves a unit with `Ledger: <path>`.
+Write the ledger (`references/ledger.md`) once at `~/.claude/plans/YYYYMMDDTHHmm-<slug>.autopilot.md` (timestamp from `date +%Y%m%dT%H%M`). Afterwards, update Units rows (`set`), `##` sections (`add`), and unit reports (`report`) via `~/.claude/skills/autopilot/scripts/ledger.ts` from the repository directory with the ledger's absolute path (never `cd` out of the repo—it breaks the next worktree dispatch), and use `Edit` only for header fields (`Status:`, `Advisor:`) and `## Contract` / `### Done criteria`. Start the advisor next. End each state-moving message with `Ledger: <path>`, and stay silent when no unit or advisor state changed (no "still waiting" turns).
 
 ## 2. Advisor
 
@@ -97,7 +97,7 @@ After a stack's bottom merges, send `ITERATE <PR>` to the new bottom (including 
 - **A classifier denial**: park the step with the command and purpose, continue independent work, and never route around it.
 - **A permission prompt**: stops a unit or controller until answered; auto mode keeps prompts away.
 
-Never end a turn to ask for what the contract allows. End a turn only when waiting on background units/advisor with no independent work left, or when every unit is done or parked. Park an item when its answer cannot be undone by another commit, needs an ungranted side effect or classifier-denied command, gets `PARK` from the advisor, or needs human observation to continue. Record it in the ledger as a one-line question with recommendation and per-answer outcome, and put one line in that turn's message (user's language after prefix): `PARKED: <PR or unit> — <what to read or decide> / 推奨: <answer> / 答え: 「<the words that proceed, naming the PR>」`.
+Never end a turn to ask for what the contract allows. End a turn only when waiting on background units/advisor with no independent work left, or when every unit is done or parked. Park an item when its answer cannot be undone by another commit, needs an ungranted side effect or classifier-denied command, gets `PARK` from the advisor, or needs human observation to continue. Record it in the ledger with recommendation and per-answer outcome, and show each parked item separately (never bundle distinct PRs into one lump approval) as 2–3 short lines: first line `PARKED: <PR or unit> — <what changes, deletes, or needs deciding>`, followed by indented `推奨` (with reason/impact) and—for a parked merge—a short note to include the PR number in the reply.
 
 ## 6. Finishing
 
@@ -109,24 +109,23 @@ Run the Final check, then `TaskStop` every remaining unit agent and resident pro
 2. Close the ledger (`Edit` `Status:` to `finished` when nothing is parked and every done criterion has evidence, else `parked`).
 3. Once closed (so no unit uses the cache), run `~/.claude/skills/autopilot/scripts/remove-run-cache.ts --ledger <path>` (re-run if the 20-minute timeout cuts it short). It refuses while `Status: running`, safely removes only cache folders under `~/.cache/autopilot/<run>/` that hold no active work or unsafe git state, and prints `kept` lines for anything retained—record those in Notes.
 
-Send the final report:
+Send the final report: open in one or two sentences with the outcome (and `/goal clear` note if parked), then use only these bold-only headings in this order, omitting empty ones (except `**完了条件**`, which `/goal` reads):
 
-1. One result line.
-2. Units with PR and verification summary.
-3. Each done criterion with evidence (`pending` included, listed as what to try on device).
-4. Parked items as one-line questions with recommendations.
-5. Decisions with reversal words, `(goal)` ones first.
-6. Every merged PR's `レビューしてほしい` hunks with how to undo each.
-7. Closing-check notes left after a second check, plus retained worktrees/cache folders.
-8. What is unverified.
+- **確認待ち**: each parked item separately (what changes or needs deciding, recommendation, impact, and how to reply—never bundle distinct PRs).
+- **マージ後に見てほしい変更**: every merged PR's `レビューしてほしい` hunks with how to undo each.
+- **完了条件**: each done criterion with evidence (`pending` included, with what to try on device).
+- **ユニットと PR**: one-line summary per unit with PR and verification points.
+- **決めたこと**: decisions with how to reverse each, listing goal/spec departures first in plain Japanese (avoid raw `advisor` or `(goal)` tags).
+- **確認していないこと**: unverified items with impact if wrong and how to verify.
+- **残件・後片付け**: closing-check notes left after a second check, plus any retained worktrees or cache folders.
 
-Format item sections as `/do`'s Report does: each bullet's first line states the subject and point in a few words so scanning first lines covers the section; put supporting facts on indented lines, one fact each. Write heading items as terse label-value lines without です／ます (keep the opening and questions as ordinary sentences), and never repeat what the heading already states (e.g., "確認した", "未確認", "選んだ").
+Format item sections as `/do`'s Report does: first line states subject and point in a few words, supporting facts on indented lines (one each), terse label-value lines without です／ます (ordinary sentences for opening and questions), never repeating the heading.
 
 ```
 **確認していないこと**
 - **Linux での動作**：macOS の zsh だけ
   - 外れていたら：`sed -i` の書き方の違いで置換が失敗する
-  - 確かめ方：Linux のコンテナでスクリプトを走らせる
+  - 確認方法：Linux のコンテナでスクリプトを走らせる
 ```
 
 Then `TaskStop` the advisor.

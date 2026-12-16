@@ -37,9 +37,9 @@ A choice settled only by your reasoning stays open however strong the reasoning,
 
 Test every proposal against the work file, the request's own included: adding something needs evidence someone needs it now; otherwise recommend skipping it and say whether adding it later breaks anything. Recommend the smallest option that meets what the request asks within what it rules out; put anything beyond that under 次に進められること.
 
-Ask one question per turn, using the repository's or user's own words (never undefined coined labels). Because the user decides on one read between sessions, each question:
+Ask one question per turn (if more remain, ask only the first and note how many wait), using the repository's or user's own words (never undefined coined labels). Because the user decides on one read between sessions, each question:
 
-- opens with the problem in one or two plain sentences plus one concrete instance, then the current behavior and the premise the options rest on (paths and counts support this, never replace it);
+- opens by tying the choice back to the request or issue's goal (why this fork arose in one or two plain sentences plus one concrete instance), then current behavior and the premise the options rest on (paths and counts support this, never replace it);
 - shows what each option produces rather than describing it in prose or tables: differing lines of code or text, cases a rule catches and misses, or sample output/screens;
 - notes what stays unchanged where the user might assume it changes, and any departure from an existing design;
 - ends with a recommendation reasoned against the outcome the user asked for (being smaller breaks ties only between options that meet it).
@@ -83,21 +83,22 @@ Ship as far as the repository's shipping default goes, and leave the change unco
 
 ## Report
 
-The reader decides on one read whether to accept the change without reading the diff. Open with whether the request is met and how far it shipped, in one or two short sentences. Then these headings, in this order, each only when it has content:
+The reader decides on one read whether to accept the change without reading the diff. Open in one or two sentences with whether the request is met, how far it shipped, and any pending decision. Use only these bold-only headings (no counts on the heading line), in order, omitting empty ones:
 
 - **使う人から見て変わること**: before and after, for whoever uses the changed surface.
-- **変更したファイル**: a tree, one line per file with what changed. Mark `← レビューしてほしい` on each hunk `references/human-review.md` lists, and list those below in its form. An unmarked tree signals the code need not be read.
-- **確認したこと**: each done state with its `real:` route and observation, or `stand-in:` and what it fakes.
-- **確認していないこと**: failed, unreached, or unopened routes (with command/output, reachability condition, or cost) and anything else unestablished, each with impact if wrong and how to establish it.
-- **仮に決めたこと**: reasoning-only choices the reader might want reversed, with what they were chosen over (evidence-settled choices stay in the work file).
+- **あなたに決めてほしいこと**: one question per turn (note the remaining count on its own line if more wait).
+- **レビューしてほしい箇所**: each hunk `references/human-review.md` lists, in its form.
+- **変更したファイル**: one line per file for a few files (skip test IDs and trivia), or 1–3 lines by directory/role when many changed. Mark reviewed files with `← レビューしてほしい` only (no repeated prose). An unmarked list signals the code need not be read.
+- **確認したこと**: each done state with what was observed on the real surface or what checks covered and left faked—plain Japanese without `real:` / `stand-in:` tags or scratchpad temp paths.
+- **確認していないこと**: failed, unreached, or unopened routes (command/output, reachability, or cost) and anything unestablished, each with impact if wrong and how to verify.
+- **仮に決めたこと**: reasoning-only choices the reader might reverse, with alternatives (never build user-visible or external-spec forks first and hide them here; evidence-settled choices stay in the work file).
 - **次に進められること**: state outside the diff and next candidates.
-- **あなたに決めてほしいこと**: the count, then the first question; the rest one per turn.
 
-Under each heading, every bullet's first line states the subject and point in a few words so scanning first lines covers the section; put supporting facts (reason, impact if wrong, how to verify, alternative rejected) on indented lines, one fact each. Write heading items as terse label-value lines without です／ます (keep the opening and questions as ordinary sentences), and never repeat what the heading already states (e.g., "確認した", "未確認", "選んだ").
+Under each heading, every bullet's first line states subject and point in a few words; put supporting facts on indented lines, one each. Write items as terse label-value lines without です／ます (ordinary sentences for opening and questions), never repeating the heading.
 
 ```
 **確認していないこと**
 - **Linux での動作**：macOS の zsh だけ
   - 外れていたら：`sed -i` の書き方の違いで置換が失敗する
-  - 確かめ方：Linux のコンテナでスクリプトを走らせる
+  - 確認方法：Linux のコンテナでスクリプトを走らせる
 ```
