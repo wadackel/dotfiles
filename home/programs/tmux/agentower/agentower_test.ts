@@ -1471,72 +1471,87 @@ test("usageRows: bars appear only when the row width fits the budget", () => {
 // The sidebar's 48-column card leaves 44 cells inside the border.
 const SIDEBAR_INNER = 44;
 
-test("usageStackedRows: an agent heading, then one row per window", () => {
-  const rows = usageStackedRows(
-    [mkUsage("claude"), mkCodex7d()],
-    USAGE_NOW,
-    SIDEBAR_INNER,
-  );
-  assertEquals(
-    rows.map((r) => rowText(r).trimEnd().split(" ").filter(Boolean)[0]),
-    [
-      "claude",
-      "5h",
-      "7d",
-      "codex",
-      "7d",
-    ],
-  );
-});
+// The three agents the sidebar shows today: claude has no 5h window, codex is
+// pinned at 100 % on both, and agy gemini resets its 5h in 3h52m.
+function mkSidebarUsages(): AgentUsage[] {
+  return [
+    mkUsage("claude", {
+      windows: [{ label: "7d", usedPct: 62, resetsAt: USAGE_NOW + 500000 }],
+    }),
+    mkUsage("codex", {
+      windows: [
+        { label: "5h", usedPct: 100, resetsAt: USAGE_NOW + 42 * 60 + 30 },
+        { label: "7d", usedPct: 100, resetsAt: USAGE_NOW + 300000 },
+      ],
+    }),
+    mkUsage("agy gemini", {
+      windows: [
+        { label: "5h", usedPct: 6, resetsAt: USAGE_NOW + 3 * 3600 + 52 * 60 },
+        { label: "7d", usedPct: 13, resetsAt: USAGE_NOW + 300000 },
+      ],
+    }),
+  ];
+}
 
-test("usageStackedRows: window rows fill the width with aligned percentages", () => {
-  const rows = usageStackedRows(
-    [mkUsage("claude"), mkCodex7d()],
-    USAGE_NOW,
-    SIDEBAR_INNER,
-  );
-  const windows = [rows[1], rows[2], rows[4]];
-  for (const row of windows) {
+test("usageStackedRows: one row per agent, the 7d bar taking what is left", () => {
+  const rows = usageStackedRows(mkSidebarUsages(), USAGE_NOW, SIDEBAR_INNER);
+  assertEquals(rows.map(rowText), [
+    "claude     " + "━".repeat(10) + "─".repeat(6) + "  62% 5h" + " ".repeat(9),
+    "codex      " + "━".repeat(16) + " 100% 5h 100% 42m",
+    "agy gemini " + "━".repeat(2) + "─".repeat(14) + "  13% 5h   6%  4h",
+  ]);
+  for (const row of rows) {
     assertEquals(stringCells(rowText(row)), SIDEBAR_INNER);
   }
-  assertEquals(new Set(windows.map((row) => colStart(row, "%"))).size, 1);
-  // The gauge takes what the label, percentage and countdown slot leave.
-  assertStringIncludes(
-    rowText(rows[1]),
-    "5h " + "━".repeat(11) + "─".repeat(15) + "  42%",
+});
+
+test("usageStackedRows: an agent without a 5h window leaves its slots blank", () => {
+  const [claude] = usageStackedRows(
+    mkSidebarUsages(),
+    USAGE_NOW,
+    SIDEBAR_INNER,
   );
+  assertEquals(rowText(claude).endsWith(" 5h" + " ".repeat(9)), true);
+  assertEquals(rowText(claude).includes("–"), false);
 });
 
-test("usageStackedRows: the countdown rides the 5h row alone", () => {
-  const rows = usageStackedRows([mkUsage("claude")], USAGE_NOW, SIDEBAR_INNER);
-  assertStringIncludes(rowText(rows[1]), `${COUNTDOWN_ICON} 1h47m`);
-  assertEquals(rowText(rows[2]).includes(COUNTDOWN_ICON), false);
-});
-
-test("usageStackedRows: an expired window shows -- and no lit cells", () => {
-  const expired = mkUsage("claude", {
-    windows: [{ label: "5h", usedPct: 42, resetsAt: USAGE_NOW - 10 }],
+test("usageStackedRows: an expired window shows -- with no bar and no time", () => {
+  const expired = mkUsage("codex", {
+    windows: [
+      { label: "5h", usedPct: 42, resetsAt: USAGE_NOW - 10 },
+      { label: "7d", usedPct: 13, resetsAt: USAGE_NOW - 10 },
+    ],
   });
   const text = rowText(
-    usageStackedRows([expired], USAGE_NOW, SIDEBAR_INNER)[1],
+    usageStackedRows([expired], USAGE_NOW, SIDEBAR_INNER)[0],
   );
-  assertStringIncludes(text, "--");
   assertEquals(text.includes("━"), false);
-  assertEquals(text.includes(COUNTDOWN_ICON), false);
+  assertEquals(text.includes("─"), false);
+  assertEquals(text.endsWith("  -- 5h   --    "), true, text);
 });
 
-test("usageStackedRows: alert colour from 80 % up, and staleness on the heading", () => {
-  const hot = mkCodex7d({
-    updatedAt: USAGE_NOW - 3 * 86400,
-    windows: [{ label: "7d", usedPct: 81, resetsAt: USAGE_NOW + 500000 }],
+test("usageStackedRows: alert colour from 80 % up on both numbers, time one step dimmer", () => {
+  const usage = mkUsage("codex", {
+    windows: [
+      { label: "5h", usedPct: 79, resetsAt: USAGE_NOW + 6420 },
+      { label: "7d", usedPct: 80, resetsAt: USAGE_NOW + 300000 },
+    ],
   });
-  const [heading, row] = usageStackedRows([hot], USAGE_NOW, SIDEBAR_INNER);
-  assertStringIncludes(rowText(heading), "codex (3d ago)");
-  assertEquals(row.find((t) => t.text.includes("81%"))?.color, DOGRUN.err);
+  const [row] = usageStackedRows([usage], USAGE_NOW, SIDEBAR_INNER);
+  assertEquals(row.find((t) => t.text === " 80%")?.color, DOGRUN.err);
+  assertEquals(row.find((t) => t.text.startsWith("━"))?.color, DOGRUN.err);
+  assertEquals(row.find((t) => t.text === " 79%")?.color, DOGRUN.fgDim);
+  assertEquals(row.find((t) => t.text === "  2h")?.color, DOGRUN.muted);
 });
 
-test("usageStackedCardRows: edges plus a heading and a row per window", () => {
-  assertEquals(usageStackedCardRows([mkUsage("claude"), mkCodex7d()]), 7);
+test("usageStackedRows: no staleness suffix", () => {
+  const old = mkCodex7d({ updatedAt: USAGE_NOW - 3 * 86400 });
+  const [row] = usageStackedRows([old], USAGE_NOW, SIDEBAR_INNER);
+  assertEquals(rowText(row).includes("ago"), false);
+});
+
+test("usageStackedCardRows: edges plus one row per agent", () => {
+  assertEquals(usageStackedCardRows(mkSidebarUsages()), 5);
   assertEquals(usageStackedCardRows([]), 0);
   assertEquals(usageStackedCardRows([mkUsage("claude", { windows: [] })]), 0);
 });

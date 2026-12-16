@@ -24,6 +24,7 @@ import {
   fitLocation,
   formatElapsed,
   formatRemaining,
+  formatRemainingRounded,
   freeCommandLabel,
   LOCATION_SEP,
   locationParts,
@@ -39,6 +40,7 @@ import {
   type AgentUsage,
   isUsageStale,
   isWindowExpired,
+  type UsageWindow,
 } from "../shared/agent-usage.ts";
 
 // --- Shared types ---
@@ -886,13 +888,29 @@ export function usageRows(
   );
 }
 
-// The sidebar's card is too narrow for usageRows' one row per agent with bars
-// (60 cells for 5h + 7d), so it stacks: the agent on a heading row, then one
-// row per window whose gauge takes whatever the label, percentage and
-// countdown slot leave. The slot is reserved on every row so the percentages
-// line up.
-const STACKED_INDENT = "  ";
+// The sidebar's card is too narrow for usageRows' two bars per agent (60
+// cells), so it keeps one row per agent and draws only the 7d window as a bar:
+// that is the budget the reader paces across the week. The 5h window is a
+// percentage and the rounded time to its reset, which is what decides whether
+// a long task will be cut off. Every slot is reserved whether or not the agent
+// has the window, so the columns line up down the card.
+const STACKED_BAR_LABEL = "7d";
+const STACKED_COUNTDOWN_TAG = ` ${COUNTDOWN_LABEL} `;
+const STACKED_TIME_W = 4; // " 42m" / "  5h"
 const STACKED_GAUGE_MIN = 4;
+
+function stackedPctToken(
+  w: UsageWindow | undefined,
+  nowSec: number,
+): UsageToken {
+  if (w === undefined) return { text: " ".repeat(PCT_W), color: DOGRUN.muted };
+  const expired = isWindowExpired(w, nowSec);
+  const alert = !expired && w.usedPct >= USAGE_ALERT_PCT;
+  return {
+    text: (expired ? "--" : `${w.usedPct}%`).padStart(PCT_W),
+    color: alert ? DOGRUN.err : DOGRUN.fgDim,
+  };
+}
 
 export function usageStackedRows(
   usages: AgentUsage[],
@@ -901,51 +919,41 @@ export function usageStackedRows(
 ): UsageToken[][] {
   const present = agentsWithWindows(usages);
   if (present.length === 0) return [];
-  const labelW = Math.max(...usageColumns(present).map((l) => l.length));
+  const nameW = Math.max(...present.map((u) => u.agent.length)) + 1;
   const gaugeW = Math.max(
     STACKED_GAUGE_MIN,
-    innerWidth - STACKED_INDENT.length - labelW - 1 - 1 - PCT_W - COUNTDOWN_W,
+    innerWidth - nameW - 1 - PCT_W - STACKED_COUNTDOWN_TAG.length - PCT_W -
+      STACKED_TIME_W,
   );
-  return present.flatMap((usage) => {
-    const heading: UsageToken[] = [{ text: usage.agent, color: DOGRUN.fgDim }];
-    if (isUsageStale(usage, nowSec)) {
-      heading.push({
-        text: ` (${formatAge(nowSec - usage.updatedAt)} ago)`,
+  return present.map((usage) => {
+    const byLabel = new Map(usage.windows.map((w) => [w.label, w]));
+    const week = byLabel.get(STACKED_BAR_LABEL);
+    const short = byLabel.get(COUNTDOWN_LABEL);
+    const weekLive = week !== undefined && !isWindowExpired(week, nowSec);
+    const shortLive = short !== undefined && !isWindowExpired(short, nowSec);
+    return [
+      { text: usage.agent.padEnd(nameW), color: DOGRUN.fgDim },
+      // An elapsed window says the quota reset, not that nothing was spent
+      // since, so its track stays blank rather than asserting 0%.
+      ...(weekLive
+        ? barTokens(week.usedPct, week.usedPct >= USAGE_ALERT_PCT, gaugeW)
+        : [{ text: " ".repeat(gaugeW), color: DOGRUN.muted }]),
+      { text: " ", color: DOGRUN.muted },
+      stackedPctToken(week, nowSec),
+      { text: STACKED_COUNTDOWN_TAG, color: DOGRUN.muted },
+      stackedPctToken(short, nowSec),
+      {
+        // Truncated to leave the leading space: a reset further out than the
+        // window name implies must not run the time into the percentage.
+        text: shortLive
+          ? truncateToCells(
+            formatRemainingRounded(short.resetsAt, nowSec),
+            STACKED_TIME_W - 1,
+          ).padStart(STACKED_TIME_W)
+          : " ".repeat(STACKED_TIME_W),
         color: DOGRUN.muted,
-      });
-    }
-    const windows = usage.windows.map((w): UsageToken[] => {
-      const expired = isWindowExpired(w, nowSec);
-      const alert = !expired && w.usedPct >= USAGE_ALERT_PCT;
-      const out: UsageToken[] = [
-        {
-          text: STACKED_INDENT + w.label.padEnd(labelW) + " ",
-          color: DOGRUN.fgDim,
-        },
-        ...(expired
-          ? [{ text: " ".repeat(gaugeW), color: DOGRUN.muted }]
-          : barTokens(w.usedPct, alert, gaugeW)),
-        { text: " ", color: DOGRUN.muted },
-        {
-          text: (expired ? "--" : `${w.usedPct}%`).padStart(PCT_W),
-          color: alert ? DOGRUN.err : DOGRUN.fgDim,
-        },
-      ];
-      if (w.label !== COUNTDOWN_LABEL || expired) {
-        out.push({ text: " ".repeat(COUNTDOWN_W), color: DOGRUN.muted });
-        return out;
-      }
-      out.push({ text: " ", color: DOGRUN.fgDim });
-      out.push({ text: COUNTDOWN_ICON, color: DOGRUN.fgDim });
-      out.push({
-        text: " " +
-          truncateToCells(formatRemaining(w.resetsAt, nowSec), REMAIN_W)
-            .padEnd(REMAIN_W),
-        color: DOGRUN.fgDim,
-      });
-      return out;
-    });
-    return [heading, ...windows];
+      },
+    ];
   });
 }
 
@@ -953,7 +961,7 @@ export function usageStackedRows(
 export function usageStackedCardRows(usages: AgentUsage[]): number {
   const present = agentsWithWindows(usages);
   if (present.length === 0) return 0;
-  return 2 + present.reduce((n, u) => n + 1 + u.windows.length, 0);
+  return 2 + present.length;
 }
 
 // The preview's bottom edge: the agent, the state (a waiting or failed pane
@@ -1135,7 +1143,7 @@ interface UsageCardProps {
   usages: AgentUsage[];
   now: number;
   width: number;
-  // The sidebar's agent-heading layout (usageStackedRows).
+  // The sidebar's one-bar layout (usageStackedRows).
   stacked?: boolean;
 }
 

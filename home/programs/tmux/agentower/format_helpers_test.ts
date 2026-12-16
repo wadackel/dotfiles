@@ -7,6 +7,7 @@ import {
   fitLocation,
   formatElapsed,
   formatRemaining,
+  formatRemainingRounded,
   freeCommandLabel,
   locationParts,
   paneDir,
@@ -583,6 +584,16 @@ test("toolSegmentText: Edit-family with empty lastToolSubject (delegates to file
     ),
     "Edit",
   );
+});
+
+test("formatRemainingRounded: hours round to the nearest, below an hour in minutes", () => {
+  assertEquals(formatRemainingRounded(1000 + 2 * 3600 + 17 * 60, 1000), "2h");
+  assertEquals(formatRemainingRounded(1000 + 4 * 3600 + 40 * 60, 1000), "5h");
+  assertEquals(formatRemainingRounded(1000 + 3600 + 29 * 60, 1000), "1h");
+  assertEquals(formatRemainingRounded(1000 + 3600 + 30 * 60, 1000), "2h");
+  assertEquals(formatRemainingRounded(1000 + 3600, 1000), "1h");
+  assertEquals(formatRemainingRounded(1000 + 42 * 60 + 30, 1000), "42m");
+  assertEquals(formatRemainingRounded(1000 + 59, 1000), "<1m");
 });
 
 test("formatRemaining: sub-minute renders <1m", () => {

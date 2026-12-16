@@ -4963,9 +4963,10 @@ test("S107: sidebar rows show repo(worktree) · branch, the task, and no preview
       out,
       "n wait w filter f free m label p preview a auto",
     );
-    // Stacked Usage: an agent heading, then one gauge row per window.
-    assertStringIncludes(out, "│ claude ");
-    assertEquals(lines.filter((l) => /│ {3}(5h|7d) ━/.test(l)).length, 3);
+    // Sidebar Usage: one row per agent, the 7d bar then the 5h numbers.
+    assertStringIncludes(out, "│ claude ━");
+    assertStringIncludes(out, "│ codex  ━");
+    assertEquals(lines.filter((l) => / 5h /.test(l)).length, 2);
     for (const l of lines.filter((l) => l.trim() !== "")) {
       assertEquals(stringCells(l.trimEnd()) <= SIDEBAR.cols, true, l);
     }

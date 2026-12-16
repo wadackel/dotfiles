@@ -49,6 +49,18 @@ export function formatRemaining(
   return `${Math.floor(d / 86400)}d`;
 }
 
+// The sidebar's Usage card has four cells for the 5h countdown, so past the
+// first hour it rounds to the nearest hour: 4h40m reads as "5h", where
+// formatRemaining's floor would say "4h" and hide that most of an hour is left.
+export function formatRemainingRounded(
+  resetsAtSec: number,
+  nowSec: number,
+): string {
+  const d = resetsAtSec - nowSec;
+  if (d < 3600) return formatRemaining(resetsAtSec, nowSec);
+  return `${Math.round(d / 3600)}h`;
+}
+
 export function statusColor(status: PaneStatus): string {
   return STATUS_META[status].color;
 }
