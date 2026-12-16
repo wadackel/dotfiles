@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { run } from "../../agents/lib/proc.ts";
+import type { UsageAgent } from "../shared/agent-usage.ts";
 import {
   agentCalls,
   attachClient,
@@ -1757,7 +1758,7 @@ interface UsageWindowFixture {
 }
 
 async function writeUsageFixture(
-  agent: "claude" | "codex",
+  agent: UsageAgent,
   windows: UsageWindowFixture[],
   updatedSecAgo = 0,
 ): Promise<void> {
@@ -1787,7 +1788,7 @@ async function writeUsageFixture(
 // card's inner left edge.
 function footerLines(out: string): string[] {
   return out.split("\n").flatMap((l) => {
-    const m = l.match(/│ ((?:claude|codex)\b.*?)\s*│\s*$/);
+    const m = l.match(/│ ((?:claude|codex|agy [a-z]+)\b.*?)\s*│\s*$/);
     return m ? [m[1]] : [];
   });
 }
@@ -1858,6 +1859,45 @@ test("S32: expired window renders -- instead of a percentage", async () => {
     // percentage, but keeps both slots so 7d does not slide left.
     assertFalse(line.includes("\u{F0450}"));
     assertEquals(columnStart(line, "7d"), 34);
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S128: agy groups get their own rows; an agent whose windows all reset leaves", async () => {
+  await setupServer();
+  try {
+    await createClaudePane({ status: "running", prompt: "agy-usage-xxx" });
+    await writeUsageFixture("claude", [
+      { label: "5h", usedPct: 42, resetsInSec: 6450 },
+      { label: "7d", usedPct: 13, resetsInSec: 500000 },
+    ]);
+    // Last used more than a week ago: nothing in it is current.
+    await writeUsageFixture("codex", [
+      { label: "5h", usedPct: 7, resetsInSec: -700000 },
+      { label: "7d", usedPct: 2, resetsInSec: -10 },
+    ], 700000);
+    await writeUsageFixture("agy-gemini", [
+      { label: "5h", usedPct: 3, resetsInSec: 9000 },
+      { label: "7d", usedPct: 12, resetsInSec: 300000 },
+    ]);
+    // A group never used reports the epoch; -1.8e9 s from now is about there.
+    await writeUsageFixture("agy-claude", [
+      { label: "5h", usedPct: 0, resetsInSec: -1_800_000_000 },
+      { label: "7d", usedPct: 0, resetsInSec: -1_800_000_000 },
+    ]);
+    const agentower = await spawnAgentower();
+    const out = await waitFor(agentower, (o) => footerLines(o).length === 2);
+
+    const lines = footerLines(out);
+    assertEquals(lines.length, 2);
+    assertStringIncludes(lines[0], "claude");
+    assertStringIncludes(lines[1], "agy gemini");
+    assertStringIncludes(lines[1], "12%");
+    assertEquals(columnStart(lines[0], "7d"), columnStart(lines[1], "7d"));
 
     await sendKey(agentower, "Escape");
     await waitForExit();

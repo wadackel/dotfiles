@@ -104,7 +104,13 @@ import {
   usageStackedCardRows,
   type UsageToken,
 } from "./components.tsx";
-import { type AgentUsage, readAgentUsage } from "../shared/agent-usage.ts";
+import {
+  type AgentUsage,
+  hasLiveWindow,
+  readAgentUsage,
+  USAGE_AGENTS,
+  usageAgentLabel,
+} from "../shared/agent-usage.ts";
 import { trace } from "./trace.ts";
 import { parseProcesses } from "../shared/agent-presence.ts";
 import {
@@ -232,22 +238,27 @@ export function splitLayout(totalCols: number): {
   };
 }
 
-// Both agents are read on every tick rather than cached: the files are a few
+// Every agent is read on every tick rather than cached: the files are a few
 // hundred bytes and are rewritten by other processes, so there is no local
 // signal that would tell Agentower its copy went stale.
-export async function readAllAgentUsage(): Promise<AgentUsage[]> {
+export async function readAllAgentUsage(
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<AgentUsage[]> {
   const home = process.env.HOME;
   if (!home) return [];
-  const both = await Promise.all([
-    readAgentUsage(home, "claude"),
-    readAgentUsage(home, "codex"),
-  ]);
-  // Windowless entries are dropped here rather than at render time so the
-  // visibility gate and UsageCard agree on what counts as a segment — a file
-  // with an empty windows array would otherwise cost two body rows and draw
-  // nothing into them.
-  return both.filter((u): u is AgentUsage =>
-    u !== null && u.windows.length > 0
+  const all = await Promise.all(
+    USAGE_AGENTS.map(async (agent) => ({
+      agent,
+      usage: await readAgentUsage(home, agent),
+    })),
+  );
+  // Dropped here rather than at render time so the visibility gate and
+  // UsageCard agree on what counts as a row — a file with no live window would
+  // otherwise cost a body row and draw only "--" into it.
+  return all.flatMap(({ agent, usage }) =>
+    usage !== null && hasLiveWindow(usage, nowSec)
+      ? [{ ...usage, agent: usageAgentLabel(agent) }]
+      : []
   );
 }
 

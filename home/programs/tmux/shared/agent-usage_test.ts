@@ -13,11 +13,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type AgentUsage,
+  hasLiveWindow,
   isUsageStale,
   isWindowExpired,
   labelFromWindowMinutes,
   readAgentUsage,
   STALE_AFTER_SEC,
+  usageAgentLabel,
   usageDir,
   usageFilePath,
   usageTempPath,
@@ -170,6 +172,29 @@ test("isUsageStale: boundary at STALE_AFTER_SEC", () => {
   assert(isUsageStale(usage, NOW));
   assertFalse(isUsageStale(sample("claude", NOW - STALE_AFTER_SEC + 1), NOW));
   assertFalse(isUsageStale(sample("claude", NOW), NOW));
+});
+
+test("hasLiveWindow: false only once every window has reset", () => {
+  const usage = (resets: number[]): AgentUsage => ({
+    agent: "claude",
+    updatedAt: NOW,
+    windows: resets.map((resetsAt, i) => ({
+      label: i === 0 ? "5h" : "7d",
+      usedPct: 10,
+      resetsAt,
+    })),
+  });
+  assert(hasLiveWindow(usage([NOW - 1, NOW + 1]), NOW));
+  assertFalse(hasLiveWindow(usage([NOW - 1, NOW]), NOW));
+  // An agy group that was never used reports the epoch as its reset time.
+  assertFalse(hasLiveWindow(usage([0, 0]), NOW));
+  assertFalse(hasLiveWindow(usage([]), NOW));
+});
+
+test("usageAgentLabel spells the agy groups with a space", () => {
+  assertEquals(usageAgentLabel("claude"), "claude");
+  assertEquals(usageAgentLabel("agy-gemini"), "agy gemini");
+  assertEquals(usageAgentLabel("agy-claude"), "agy claude");
 });
 
 test("labelFromWindowMinutes maps the two known windows", () => {

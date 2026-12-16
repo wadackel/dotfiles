@@ -7,8 +7,9 @@
 // Prints nothing on stdout: on agy 1.5.21 a PreToolUse hook that prints `{}`
 // denies the tool call, while empty output leaves the normal permission checks.
 
+import { spawn } from "node:child_process";
 import { text } from "node:stream/consumers";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { run } from "../../agents/lib/proc.ts";
 import {
   isEmbedded,
@@ -252,6 +253,22 @@ async function main(): Promise<void> {
     currentTool: current.code === 0 ? current.stdout.trim() : "",
   });
   if (ops.length) await run("tmux", chainSetArgs(pane, ops));
+  if (event === "Stop") startUsageRefresh();
+}
+
+// Detached and unawaited: the fetch outlives the hook's five-second limit, and
+// agy would wait on an inherited stdout until it closed.
+function startUsageRefresh(): void {
+  try {
+    const child = spawn(join(import.meta.dirname, "agy-usage.ts"), [], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // The row update above is what this hook is for.
+  }
 }
 
 if (import.meta.main) {

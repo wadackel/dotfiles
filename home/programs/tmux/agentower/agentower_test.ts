@@ -31,6 +31,7 @@ import {
   parsePreviewOption,
   parseRow,
   type PendingLabel,
+  readAllAgentUsage,
   readTaskProgress,
   readTaskProgressForRow,
   showUsageCard,
@@ -786,6 +787,35 @@ async function withTempHome<T>(
     await rm(home, { recursive: true }).catch(() => undefined);
   }
 }
+
+// --- readAllAgentUsage ---
+
+test("readAllAgentUsage: drops agents whose every window reset, labels agy groups", async () => {
+  await withTempHome(async (home) => {
+    const now = 1_800_000_000;
+    const dir = `${home}/.local/state/agent-usage`;
+    await mkdir(dir, { recursive: true });
+    const put = (agent: string, resets: number[]) =>
+      writeFile(
+        `${dir}/${agent}.json`,
+        JSON.stringify({
+          agent,
+          updatedAt: now - 60,
+          windows: resets.map((resetsAt, i) => ({
+            label: i === 0 ? "5h" : "7d",
+            usedPct: 20,
+            resetsAt,
+          })),
+        }),
+      );
+    await put("claude", [now - 10, now + 3600]);
+    await put("codex", [now - 10, now - 5]);
+    await put("agy-gemini", [now + 600, now + 86400]);
+    await put("agy-claude", [0, 0]);
+    const usages = await readAllAgentUsage(now);
+    assertEquals(usages.map((u) => u.agent), ["claude", "agy gemini"]);
+  });
+});
 
 function codexRow(cwd: string): PaneRow {
   return {

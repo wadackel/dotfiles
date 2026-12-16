@@ -1,6 +1,6 @@
 import { test } from "bun:test";
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../../agents/lib/proc.ts";
@@ -10,6 +10,7 @@ import {
   isSubagentEvent,
 } from "./agy-pane-status.ts";
 import type { Op } from "../../tmux/shared/pane-shared.ts";
+import { readAgentUsage } from "../../tmux/shared/agent-usage.ts";
 
 const SCRIPT = join(import.meta.dirname, "agy-pane-status.ts");
 const ID = "338d0bb3-2f7a-4352-84c7-fa5d76c10452";
@@ -143,6 +144,7 @@ async function withPane(
     fire: (event: string, data: object) => Promise<string>,
     show: () => Promise<string>,
   ) => Promise<void>,
+  extraEnv: Record<string, string> = {},
 ): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "agy-pane-status-"));
   const socket = join(dir, "tmux.sock");
@@ -151,7 +153,7 @@ async function withPane(
     const pane =
       (await run("tmux", ["-S", socket, "display-message", "-p", "#{pane_id}"]))
         .stdout.trim();
-    const env = { TMUX: `${socket},0,0`, TMUX_PANE: pane };
+    const env = { ...extraEnv, TMUX: `${socket},0,0`, TMUX_PANE: pane };
     const fire = async (event: string, data: object) => {
       const r = await run(SCRIPT, [event], {
         env,
@@ -179,6 +181,45 @@ test("the script prints nothing, so agy keeps its own permission checks", async 
     assertEquals(out, "");
     assertStringIncludes(await show(), '@pane_current_tool_subject "make;"');
   });
+});
+
+test("Stop starts the quota refresh in the background", async () => {
+  const home = await mkdtemp(join(tmpdir(), "agy-pane-status-home-"));
+  try {
+    await mkdir(join(home, "bin"));
+    await writeFile(
+      join(home, "bin", "agy"),
+      `#!/bin/sh\nprintf '%s' '${
+        JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            data: {
+              groups: [{
+                buckets: [{
+                  id: "gemini-5h",
+                  window: "5h",
+                  remaining_fraction: 0.5,
+                  reset_time: "2099-01-01T00:00:00Z",
+                }],
+              }],
+            },
+          },
+        })
+      }'\n`,
+    );
+    await chmod(join(home, "bin", "agy"), 0o755);
+    await withPane(async (fire) => {
+      await fire("Stop", { ...BASE, terminationReason: "NO_TOOL_CALL" });
+      let usage = null;
+      for (let i = 0; i < 50 && usage === null; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        usage = await readAgentUsage(home, "agy-gemini");
+      }
+      assertEquals(usage?.windows[0]?.usedPct, 50);
+    }, { HOME: home, PATH: `${join(home, "bin")}:${process.env.PATH}` });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("the script leaves the pane alone for a subagent's events", async () => {

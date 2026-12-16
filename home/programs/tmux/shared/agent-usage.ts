@@ -1,6 +1,6 @@
 // Cross-session rate-limit usage SSOT. Written by statusline.sh (Claude, via
-// jq) and codex-pane-status.ts (Codex, via writeAgentUsage), read by the tmux
-// Agentower to render its bottom usage footer.
+// jq), codex-pane-status.ts (Codex) and agy-usage.ts (Antigravity CLI, one file
+// per quota group), read by the tmux Agentower to render its Usage card.
 //
 // Unlike pane-shared.ts, this module is not Web-standard-only — file I/O is
 // its whole point, and the opencode plugin does not import it (opencode has no
@@ -10,7 +10,21 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 
 // --- Schema ---
 
-export type UsageAgent = "claude" | "codex";
+// Each id is a file; agy keeps a separate quota per model group, so it owns two.
+export const USAGE_AGENTS = [
+  "claude",
+  "codex",
+  "agy-gemini",
+  "agy-claude",
+] as const;
+
+export type UsageAgent = (typeof USAGE_AGENTS)[number];
+
+// The id doubles as the filename, where a space would be a hazard in every
+// shell that touches the state dir; the card shows this instead.
+export function usageAgentLabel(agent: UsageAgent): string {
+  return agent.replace("-", " ");
+}
 
 export interface UsageWindow {
   label: string;
@@ -36,6 +50,13 @@ export function isWindowExpired(w: UsageWindow, nowSec: number): boolean {
 
 export function isUsageStale(usage: AgentUsage, nowSec: number): boolean {
   return nowSec - usage.updatedAt >= STALE_AFTER_SEC;
+}
+
+// An agent whose every window has reset has nothing current to say: it was
+// last used before the longest window began, or, for an agy group that was
+// never used, its server reports the epoch as the reset time.
+export function hasLiveWindow(usage: AgentUsage, nowSec: number): boolean {
+  return usage.windows.some((w) => !isWindowExpired(w, nowSec));
 }
 
 // --- Normalization ---
