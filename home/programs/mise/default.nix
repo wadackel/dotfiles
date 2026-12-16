@@ -1,5 +1,19 @@
-{ config, lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
+let
+  # mise activate は自分を起動したパスをフック関数に埋め込む。ストアパスで起動すると
+  # switch 前から開いている shell が nix.gc 後に消えたパスを呼び続けるため、
+  # 世代をまたいで同じパスを指すプロファイルの symlink から起動する。
+  mise = "${config.home.profileDirectory}/bin/mise";
+  bashCompletion = pkgs.runCommand "mise-bash-completion.bash" { } ''
+    ${lib.getExe config.programs.mise.package} completion bash --include-bash-completion-lib > $out
+  '';
+in
 {
   # activation の PATH には /usr/bin が無く、rustup-init などが curl を見つけられないため末尾に足す
   home.activation.miseInstall = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
@@ -8,9 +22,10 @@
 
   programs.mise = {
     enable = true;
-    enableZshIntegration = lib.mkIf (config.programs.zsh.enable or false) true;
-    enableFishIntegration = lib.mkIf (config.programs.fish.enable or false) true;
-    enableBashIntegration = lib.mkIf (config.programs.bash.enable or false) true;
+    # home-manager の統合はストアパスで activate するため使わず、下で同じ内容を書く
+    enableZshIntegration = false;
+    enableFishIntegration = false;
+    enableBashIntegration = false;
 
     globalConfig = {
       # latest や lts はインストールした時点の版で止まり、private と work で版がずれるため完全な版を書く
@@ -42,4 +57,15 @@
       };
     };
   };
+
+  programs.zsh.initContent = lib.mkIf (config.programs.zsh.enable or false) ''
+    eval "$(${mise} activate zsh)"
+  '';
+  programs.fish.interactiveShellInit = lib.mkIf (config.programs.fish.enable or false) ''
+    ${mise} activate fish | source
+  '';
+  programs.bash.initExtra = lib.mkIf (config.programs.bash.enable or false) ''
+    eval "$(${mise} activate bash)"
+    source ${bashCompletion}
+  '';
 }
