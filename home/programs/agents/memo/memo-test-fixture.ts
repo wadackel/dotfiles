@@ -23,7 +23,7 @@ import {
   withSummaryLock,
 } from "./summary-publisher.ts";
 
-export type MemoAgent = "claude" | "codex" | "opencode";
+export type MemoAgent = "claude" | "codex" | "opencode" | "agy";
 export const FIXTURE_SUMMARY =
   "既存の要約を共有し、追加のモデル呼び出しなしで一覧を更新";
 export const FIXTURE_TASK = "Agentower の作業名表示";
@@ -31,6 +31,9 @@ const user1 = "Agentowerのセッション要約を表示してください";
 const user2 = "追加のモデル呼び出しを増やさず進めてください";
 const answer1 = "表示方式を確認しました。";
 const answer2 = "既存要約を共有して表示する方針です。";
+
+const AGY_WORKER_END =
+  /WORKER (SKIP|DEBOUNCE|LLM UPDATED|LLM: no result|ERROR)|FATAL/g;
 
 export async function waitUntil(
   check: () => Promise<boolean>,
@@ -61,6 +64,7 @@ export async function createMemoFixture(
   const cwd = join(work, "memo-project");
   const trace = join(work, "calls.jsonl");
   const transcript = join(work, "transcript.jsonl");
+  const agyTranscript = join(work, "transcript_full.jsonl");
   const temp = join(work, "tmp");
   const daily = join(
     homeDir,
@@ -111,6 +115,23 @@ console.log(process.env.FAKE_NO_TASK==='1'?${
       (v) => JSON.stringify(v),
     ).join("\n") + "\n",
   );
+  // agy's transcript wraps each prompt in <USER_REQUEST> and adds its own steps.
+  const agyStep = (type: string, content: string) => ({
+    type,
+    content: type === "USER_INPUT"
+      ? `<USER_REQUEST>\n${content}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-17T01:26:11+09:00.\n</ADDITIONAL_METADATA>`
+      : content,
+  });
+  await writeFile(
+    agyTranscript,
+    [
+      agyStep("USER_INPUT", user1),
+      agyStep("SYSTEM_MESSAGE", "system notice"),
+      agyStep("PLANNER_RESPONSE", answer1),
+      agyStep("USER_INPUT", user2),
+      agyStep("PLANNER_RESPONSE", answer2),
+    ].map((v) => JSON.stringify(v)).join("\n") + "\n",
+  );
   const entry = (event: string, payload: Record<string, unknown>) => ({
     ts: new Date().toISOString(),
     event,
@@ -154,14 +175,15 @@ console.log(process.env.FAKE_NO_TASK==='1'?${
     ]);
     assertEquals(result.code, 0, result.stderr);
   }
+  const module = agent === "agy" ? "antigravity" : agent;
   const script =
-    new URL(`../../${agent}/scripts/${agent}-memo.ts`, import.meta.url)
+    new URL(`../../${module}/scripts/${agent}-memo.ts`, import.meta.url)
       .pathname;
-  const payload = JSON.stringify({
-    session_id: sessionId,
-    cwd,
-    transcript_path: transcript,
-  });
+  const payload = JSON.stringify(
+    agent === "agy"
+      ? { conversationId: sessionId, cwd, transcriptPath: agyTranscript }
+      : { session_id: sessionId, cwd, transcript_path: transcript },
+  );
   const env = {
     HOME: homeDir,
     TMPDIR: temp,
@@ -173,6 +195,7 @@ console.log(process.env.FAKE_NO_TASK==='1'?${
     BUN_RUNTIME_TRANSPILER_CACHE_PATH:
       `${process.env.HOME}/Library/Caches/bun/@t@`,
   };
+  let invokes = 0;
   const debounce = join(
     temp,
     `${agent}-memo-llm-${sessionId.slice(0, 8)}.json`,
@@ -186,8 +209,10 @@ console.log(process.env.FAKE_NO_TASK==='1'?${
     env,
     cwd,
     bin,
-    invoke: (extra: Record<string, string> = {}) =>
-      run(script, [], { env: { ...env, ...extra }, stdin: payload }),
+    invoke: (extra: Record<string, string> = {}) => {
+      invokes++;
+      return run(script, [], { env: { ...env, ...extra }, stdin: payload });
+    },
     async calls(): Promise<Array<{ args: string[]; stdin: string }>> {
       return (await readFile(trace, "utf8").catch(() => "")).trim().split("\n")
         .filter(Boolean).map((v) => JSON.parse(v));
@@ -202,7 +227,17 @@ console.log(process.env.FAKE_NO_TASK==='1'?${
       }, `${agent} daily and debounce`);
     },
     async cleanup() {
-      if (agent === "codex") {
+      // agy's hook starts its worker without deciding anything, so a worker
+      // that stops before calling claude is not in the trace below. Removing
+      // bin under it would send it to the real claude on PATH.
+      if (agent === "agy") {
+        await waitUntil(async () => {
+          const log = await readFile(join(temp, "agy-memo.log"), "utf8")
+            .catch(() => "");
+          return (log.match(AGY_WORKER_END) ?? []).length >= invokes;
+        }, "agy memo workers finished");
+      }
+      if (agent === "codex" || agent === "agy") {
         const calls = (await readFile(trace, "utf8").catch(() => "")).trim()
           .split("\n").filter(Boolean);
         for (

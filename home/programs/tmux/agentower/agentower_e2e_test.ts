@@ -61,11 +61,11 @@ for (const cols of [120, 152]) {
   test(
     `S_SUMMARY_FLOW: memo results reach the installed popup at ${cols} columns`,
     async () => {
-      await setupServer({ cols, rows: 40 });
+      await setupServer({ cols, rows: 50 });
       try {
         const homeDir = await sandboxHomePath();
         const fixtures = await Promise.all(
-          (["claude", "codex", "opencode"] as MemoAgent[]).map((agent) =>
+          (["claude", "codex", "opencode", "agy"] as MemoAgent[]).map((agent) =>
             createMemoFixture(agent, { homeDir })
           ),
         );
@@ -75,9 +75,9 @@ for (const cols of [120, 152]) {
             agent: f.id.agent,
             sessionId: f.id.sessionId,
             cwd: f.cwd,
-            status: i === 0 ? "running" : i === 1 ? "waiting" : "error",
+            status: (["running", "waiting", "error", "idle"] as const)[i],
             prompt: `PROMPT-${f.id.agent}`,
-            waitReason: i ? "確認が必要です" : "",
+            waitReason: i === 1 || i === 2 ? "確認が必要です" : "",
             currentTool: i ? "" : "Read",
           });
           panes.push(pane);
@@ -117,7 +117,7 @@ for (const cols of [120, 152]) {
             o.split("\n").filter((line) =>
               line.includes(FIXTURE_TASK)
             )
-              .length === 3);
+              .length === fixtures.length);
         if (process.env.AGENTOWER_SUMMARY_CAPTURE) {
           const dir = join(
             import.meta.dirname,
@@ -133,7 +133,7 @@ for (const cols of [120, 152]) {
           console.log(`${stem}:\n${out}\nCAPTURE: ${join(dir, stem)}.ansi`);
         }
         for (const [i, f] of fixtures.entries()) {
-          const status = [" run ", " wait ", " err "][i];
+          const status = [" run ", " wait ", " err ", " idle "][i];
           const card = listCards(out).find((c) => c.row1.includes(status));
           assertStringIncludes(card?.row1 ?? "", FIXTURE_TASK);
           assertFalse(card?.row1.includes("memo-project"));

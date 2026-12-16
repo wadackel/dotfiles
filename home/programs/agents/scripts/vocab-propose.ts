@@ -31,7 +31,7 @@ export interface Turn {
 }
 
 export interface SessionInput {
-  agent: "claude" | "codex" | "opencode";
+  agent: "claude" | "codex" | "opencode" | "agy";
   sessionId: string;
   cwd: string;
   repo: string;

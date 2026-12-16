@@ -21,7 +21,7 @@ export interface SummaryState {
   summary: string;
 }
 
-const AGENTS = new Set(["claude", "codex", "opencode"]);
+const AGENTS = new Set(["claude", "codex", "opencode", "agy"]);
 const MAX_BYTES = 16 * 1024;
 const EPOCH = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 

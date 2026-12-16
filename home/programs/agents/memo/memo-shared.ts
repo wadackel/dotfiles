@@ -1,4 +1,4 @@
-// Shared memo library used by claude-memo / codex-memo / opencode-memo.
+// Shared memo library used by claude-memo / codex-memo / opencode-memo / agy-memo.
 //
 // Agent-specific concerns (transcript / DB parser, NOISE_PATTERNS,
 // heuristicSummary, extracting the texts for buildLLMInput, log path, hook

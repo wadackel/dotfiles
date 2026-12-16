@@ -10,6 +10,7 @@ let
   home = config.home.homeDirectory;
   paneStatus = dotfiles.pathHere ./scripts "agy-pane-status.ts";
   vocab = dotfiles.pathHere ../agents/scripts "vocab.ts";
+  memo = dotfiles.pathHere ./scripts "agy-memo.ts";
   handler = script: event: {
     type = "command";
     command = "${lib.escapeShellArg script} ${event}";
@@ -138,6 +139,7 @@ in
       Stop = [ (handler paneStatus "Stop") ];
     };
     vocab.SessionStart = [ (handler vocab "hook agy") ];
+    memo.Stop = [ (handler memo "Stop") ];
   };
 
   # Same shared instructions as ~/.codex/AGENTS.md, minus the Codex-only
