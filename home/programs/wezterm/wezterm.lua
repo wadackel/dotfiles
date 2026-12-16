@@ -167,7 +167,7 @@ end)
 -- Agentower サイドバー: tmux の外で --sidebar を動かすので、tmux のウィンドウを切り替えても残る
 local AGENTOWER_SIDEBAR_COLS = 48
 
--- 実行ファイル名だけでは足りない。agentower --restore から起動した tmux のペインも、--dashboard のペインも名前は同じ
+-- 実行ファイル名だけでは足りない。agentower --restore から起動した tmux のペインも名前は同じ
 local function is_agentower_sidebar(pane)
   local info = pane:get_foreground_process_info()
   if info == nil or not (info.executable or ""):match("/agentower$") then
@@ -306,7 +306,7 @@ local function open_agentower_sidebar(pane)
     args = {
       "/bin/zsh",
       "-c",
-      'exec env -u TMUX -u TMUX_PANE "$HOME/.local/share/agentower/agentower" --sidebar 2>>"$HOME/Library/Logs/agentower-dashboard.log"',
+      'exec env -u TMUX -u TMUX_PANE "$HOME/.local/share/agentower/agentower" --sidebar 2>>"$HOME/Library/Logs/agentower-sidebar.log"',
     },
     -- 追従する tmux クライアントを tty で教える。tmux に最後に使われたクライアントを聞くと、別のウィンドウの tmux を指すことがある
     set_environment_variables = { AGENTOWER_CLIENT_TTY = pane:get_tty_name() },

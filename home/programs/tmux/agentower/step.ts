@@ -40,11 +40,11 @@ async function tmux(args: string[]): Promise<string> {
   return stdout;
 }
 
-// The sidebar and the dashboard follow their client on a one-second tick;
-// SIGURG has them read it now. Its default action is to ignore, so one started
-// from an older binary without the handler is not killed by it.
+// The sidebar follows its client on a one-second tick; SIGURG has it read it
+// now. Its default action is to ignore, so one started from an older binary
+// without the handler is not killed by it.
 export function isFollower(args: string): boolean {
-  return /agentower/.test(args) && /\s--(sidebar|dashboard)(\s|$)/.test(args);
+  return /agentower/.test(args) && /\s--sidebar(\s|$)/.test(args);
 }
 
 async function nudgeFollowers(): Promise<void> {

@@ -1116,11 +1116,10 @@ test("splitLayout: cols 150 gives the list the full 90-cell row-1 budget", () =>
 
 // --- Sidebar mode ---
 
-test("agentowerMode: --sidebar wins over --dashboard, neither is the popup", () => {
+test("agentowerMode: --sidebar is the sidebar, anything else the popup", () => {
   assertEquals(agentowerMode([]), "popup");
-  assertEquals(agentowerMode(["--dashboard"]), "dashboard");
+  assertEquals(agentowerMode(["--dashboard"]), "popup");
   assertEquals(agentowerMode(["--sidebar"]), "sidebar");
-  assertEquals(agentowerMode(["--dashboard", "--sidebar"]), "sidebar");
 });
 
 // 48 × 60 is the WezTerm sidebar; 7 rows is a stacked Usage card for claude
@@ -2266,12 +2265,6 @@ test("clientPaneOf: the pane of the client whose tty matches, else null", () => 
   assertEquals(clientPaneOf(out, "/dev/ttys999"), null);
   assertEquals(clientPaneOf(out, "/dev/ttys01"), null);
   assertEquals(clientPaneOf("", "/dev/ttys000"), null);
-});
-
-test("clientPaneOf: with no tty, display-message's client, none when it names none", () => {
-  assertEquals(clientPaneOf("/dev/ttys012\x1f%3\n", null), "%3");
-  assertEquals(clientPaneOf("\x1f%0\n", null), null);
-  assertEquals(clientPaneOf("", null), null);
 });
 
 test("parsePrefixKey: only a Ctrl+letter prefix enables the close chord", () => {

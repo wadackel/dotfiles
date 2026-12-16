@@ -34,12 +34,12 @@ test("stepTarget has nowhere to go with no other agent", () => {
   assertEquals(stepTarget([], new Set(), "x", -1), null);
 });
 
-test("isFollower picks the sidebar and the dashboard, not the popup", () => {
+test("isFollower picks the sidebar, not the popup", () => {
   assertEquals(
     isFollower("/Users/u/.local/share/agentower/agentower --sidebar"),
     true,
   );
-  assertEquals(isFollower("bun /x/agentower-main.ts --dashboard"), true);
+  assertEquals(isFollower("bun /x/agentower-main.ts --sidebar"), true);
   assertEquals(isFollower("/Users/u/.local/share/agentower/agentower"), false);
   assertEquals(
     isFollower(

@@ -56,7 +56,7 @@ export {
   type UserLabel,
 };
 
-// Dashboard-style auto-refresh cadence. Both the list fetch (fetchPanes) and
+// Auto-refresh cadence. Both the list fetch (fetchPanes) and
 // the preview capture (capturePane) re-run at this interval so the popup
 // reflects pane status / prompt / subagents / elapsed time / preview without
 // manual interaction.
@@ -673,7 +673,7 @@ async function readHeadBranch(gitDir: string): Promise<string> {
 
 // A directory's toplevel, git dir and common dir are resolved once and kept,
 // because the lookup is a process and fetchPanes runs on every tick. A
-// dashboard or sidebar lives long enough to see a `git init`, a clone or a
+// sidebar lives long enough to see a `git init`, a clone or a
 // removed `.git`, so entering the free screen forgets them (forgetGitLookups).
 // The branch is not among them: a checkout inside the pane moves it, so HEAD is
 // read every tick — a file read, not a process.
@@ -851,7 +851,7 @@ interface GithubRemote {
 const githubRemoteCache = new Map<string, GithubRemote>();
 
 // `f` into the free screen is the documented re-read: it starts the git
-// lookups over, so a long-running dashboard or sidebar catches up there.
+// lookups over, so a long-running sidebar catches up there.
 function forgetGitLookups(): void {
   gitLocationCache.clear();
   githubRemoteCache.clear();
@@ -1181,40 +1181,24 @@ async function readPreviewOption(): Promise<boolean | null> {
   return parsePreviewOption(stdout);
 }
 
-// The tmux client whose pane the selection follows: the sidebar's neighbour
-// by its tty (AGENTOWER_CLIENT_TTY, set by wezterm.lua), or for the dashboard
-// the most recently active client, which is where its jump lands.
-export type ClientFollow = { tty: string } | "recent";
-
 const CLIENT_PANE_FORMAT = "#{client_tty}\x1f#{pane_id}";
 
-// tty null takes the first line that names a client: display-message prints
-// one, with an empty tty when no client is attached.
-export function clientPaneOf(lines: string, tty: string | null): string | null {
+export function clientPaneOf(lines: string, tty: string): string | null {
   for (const line of lines.split("\n")) {
     const [clientTty, paneId] = line.split("\x1f");
-    if (clientTty && paneId && (tty === null || clientTty === tty)) {
-      return paneId;
-    }
+    if (clientTty && paneId && clientTty === tty) return paneId;
   }
   return null;
 }
 
-// "recent" asks display-message with no -c, which resolves the client the way
-// jumpTo's switch-client does; client_activity has one-second resolution and
-// cannot tell two clients used in the same second apart. A tty is matched in
+// The pane of the tmux client beside the sidebar, named by its tty
+// (AGENTOWER_CLIENT_TTY, set by wezterm.lua). The tty is matched in
 // list-clients because `display-message -c` with a tty no client has answers
 // for some other client.
-async function readClientPane(
-  follow: ClientFollow | null,
-): Promise<string | null> {
-  if (!follow) return null;
-  const { stdout } = await tmuxRun(
-    follow === "recent"
-      ? ["display-message", "-p", CLIENT_PANE_FORMAT]
-      : ["list-clients", "-F", CLIENT_PANE_FORMAT],
-  );
-  return clientPaneOf(stdout, follow === "recent" ? null : follow.tty);
+async function readClientPane(tty: string | null): Promise<string | null> {
+  if (!tty) return null;
+  const { stdout } = await tmuxRun(["list-clients", "-F", CLIENT_PANE_FORMAT]);
+  return clientPaneOf(stdout, tty);
 }
 
 // By pane id rather than `session:window.pane`: tmux accepts ':' and '.' in a
@@ -1338,17 +1322,13 @@ function Preview(
   );
 }
 
-// "popup" is the one-shot prefix+e picker. "dashboard" (--dashboard) runs in a
-// terminal window of its own, outside tmux, and stays open after a jump; with
-// no client of its own, its switch-client lands on the client tmux resolves as
-// the most recently active one. "sidebar" (--sidebar) behaves as the dashboard
-// in a 48-column WezTerm pane beside tmux, with its own row layout, and jumps
-// the client beside it.
-export type AgentowerMode = "popup" | "dashboard" | "sidebar";
+// "popup" is the one-shot prefix+e picker. "sidebar" (--sidebar) runs in a
+// 48-column WezTerm pane beside tmux, outside it, with its own row layout, and
+// stays open after a jump, which moves the client beside it.
+export type AgentowerMode = "popup" | "sidebar";
 
 export function agentowerMode(args: string[]): AgentowerMode {
-  if (args.includes("--sidebar")) return "sidebar";
-  return args.includes("--dashboard") ? "dashboard" : "popup";
+  return args.includes("--sidebar") ? "sidebar" : "popup";
 }
 
 function App({
@@ -1362,7 +1342,7 @@ function App({
   onSelect,
   initialPreviewOverride,
   onPreviewChange,
-  clientFollow,
+  clientTty,
   initialClientPane,
   initialPrCache,
   labelWrites,
@@ -1379,7 +1359,7 @@ function App({
   initialPreviewOverride: boolean | null;
   onPreviewChange?: (shown: boolean) => void;
   // null leaves the selection to the keys.
-  clientFollow: ClientFollow | null;
+  clientTty: string | null;
   initialClientPane: string | null;
   initialPrCache: PrCache | null;
   // main() awaits it before the process exits, as it does `previewWrites`.
@@ -1505,7 +1485,7 @@ function App({
   };
   // What `p` chose for the preview; null until then, leaving it to the
   // height. The popup starts from its last `p` (PREVIEW_OPTION); the
-  // dashboard and the sidebar keep theirs for this process only.
+  // sidebar keeps its own for this process only.
   const [previewOverride, setPreviewOverride] = useState(
     initialPreviewOverride,
   );
@@ -1554,10 +1534,10 @@ function App({
   // `--next` / `--prev` (step.ts) send SIGURG once they have moved a client,
   // so the selection follows at once instead of at the next tick.
   useEffect(() => {
-    if (!clientFollow) return;
+    if (!clientTty) return;
     const onStep = () => {
       const read = ++clientReads.current.started;
-      readClientPane(clientFollow)
+      readClientPane(clientTty)
         .then((pane) => applyClientPane(read, pane))
         .catch(() => {});
     };
@@ -1593,7 +1573,7 @@ function App({
         // blanking it, which would resize the preview column for one tick.
         const [nextUsages, nextClientPane, nextPrCache] = await Promise.all([
           readAllAgentUsage().catch(() => null),
-          readClientPane(clientFollow).catch(() => null),
+          readClientPane(clientTty).catch(() => null),
           readPrCache(),
         ]);
         if (nextPrCache) prCacheRef.current = nextPrCache;
@@ -1907,7 +1887,7 @@ function App({
     >,
   ): boolean => {
     // Escape closes only the popup: a stray press must not take down a
-    // dashboard that is meant to stay on screen.
+    // sidebar that is meant to stay on screen.
     if (input === "q" || (key.escape && mode === "popup")) {
       onSelect(null);
       exit();
@@ -2226,12 +2206,9 @@ export async function main(): Promise<void> {
   // Parallel with fetchPanes so the footer costs the popup no extra startup
   // latency — the whole reason Agentower is AOT-compiled in the first place.
   // The prefix chord exists to close a popup that swallows every key, so the
-  // dashboard and the sidebar skip it.
-  const clientTty = process.env.AGENTOWER_CLIENT_TTY;
-  const clientFollow: ClientFollow | null = mode === "dashboard"
-    ? "recent"
-    : mode === "sidebar" && clientTty
-    ? { tty: clientTty }
+  // sidebar skips it.
+  const clientTty = mode === "sidebar"
+    ? process.env.AGENTOWER_CLIENT_TTY || null
     : null;
   const [
     { rows: paneRows, tmuxError },
@@ -2245,7 +2222,7 @@ export async function main(): Promise<void> {
     readAllAgentUsage(),
     mode === "popup" ? readPrefixKey() : null,
     mode === "popup" ? readPreviewOption() : null,
-    readClientPane(clientFollow),
+    readClientPane(clientTty),
     readPrCache(),
   ]);
   const rows = withPrs(paneRows, prCache);
@@ -2262,13 +2239,11 @@ export async function main(): Promise<void> {
   // The client a jump moves. bind-key e writes the pressing client's tty next
   // to AGENTOWER_FROM_PANE: tmux does not count keys typed into a popup as its
   // client's activity, so without -c a key typed into another window while the
-  // popup is open sends that window's client instead. The dashboard is
-  // started outside tmux and names none.
+  // popup is open sends that window's client instead. A sidebar started
+  // without AGENTOWER_CLIENT_TTY names none.
   const jumpClient = mode === "popup"
     ? process.env.AGENTOWER_FROM_CLIENT || null
-    : mode === "sidebar"
-    ? clientTty || null
-    : null;
+    : clientTty;
   const initialSelectedPaneId =
     [fromPane, clientPane].find((pane) =>
       pane && rows.some((r) => r.paneId === pane)
@@ -2300,7 +2275,7 @@ export async function main(): Promise<void> {
       if (!r) return;
       jumps = jumps.then(async () => {
         await jumpTo(r.paneId, jumpClient);
-        if (mode === "sidebar") notifyJumped(r.paneId);
+        notifyJumped(r.paneId);
       }).catch(() => {});
     };
   // Chained so the last `p` is the value left behind, and awaited at exit
@@ -2331,7 +2306,7 @@ export async function main(): Promise<void> {
       onSelect={onSelect}
       initialPreviewOverride={initialPreviewOverride}
       onPreviewChange={onPreviewChange}
-      clientFollow={clientFollow}
+      clientTty={clientTty}
       initialClientPane={clientPane}
       initialPrCache={prCache}
       labelWrites={labelWrites}

@@ -178,7 +178,7 @@ export interface Card {
   row2: string;
 }
 
-// The cards of a popup or dashboard list, top to bottom. The sidebar's rows
+// The cards of a popup list, top to bottom. The sidebar's rows
 // carry no status word and do not match.
 export function listCards(out: string): Card[] {
   const lines = out.split("\n");

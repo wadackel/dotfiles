@@ -628,7 +628,7 @@ test("parseCliArgs: refuses everything else", () => {
       ["--restore", "1", "2"],
       ["--list", "--restore"],
       ["--snapshot", "--restore"],
-      ["--dashboard", "--restore"],
+      ["--sidebar", "--restore"],
       ["--snapshot", "1"],
       ["--snapshot", "--list"],
       [],
