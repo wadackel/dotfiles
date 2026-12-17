@@ -283,6 +283,7 @@ export async function assertMemoPublication(
     const system = args.at(-1)!;
     assertEquals(args, [
       "-p",
+      "--no-session-persistence",
       "--safe-mode",
       "--tools",
       "",

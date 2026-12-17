@@ -1,6 +1,8 @@
 #!/usr/bin/env -S bun --no-env-file --no-install --config=/dev/null
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { appendFile, readFile, stat, writeFile } from "node:fs/promises";
 import { text } from "node:stream/consumers";
 import {
@@ -14,8 +16,6 @@ import {
   isThrowawaySession,
   nowTimestamp,
   repoNameFor,
-  saveDebounceState,
-  shouldRunLLM,
   upsertDailyNote,
 } from "../../agents/memo/memo-shared.ts";
 import type { SessionInput, Turn } from "../../agents/scripts/vocab-propose.ts";
@@ -261,7 +261,121 @@ export async function proposeVocab(
   }
 }
 
+// --- Summary pacing ---
+
+// A Stop comes at the end of every turn, and an autopilot controller ends a
+// turn on every notification, so summarizing on each new user entry (tool
+// results included) called the model about 150 times a day. Counting only
+// typed prompts would freeze Agentower's task line for the whole of a long
+// run, so calls are spaced instead, and the last Stop inside the gap is
+// caught up by one detached process when the gap ends.
+const DEFAULT_SUMMARY_INTERVAL_SEC = 600;
+
+export function summaryIntervalMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.CLAUDE_MEMO_SUMMARY_INTERVAL_SEC?.trim();
+  const sec = raw ? Number(raw) : NaN;
+  return (Number.isFinite(sec) && sec >= 0
+    ? sec
+    : DEFAULT_SUMMARY_INTERVAL_SEC) *
+    1000;
+}
+
+export interface PacingState {
+  userMessageCount: number;
+  lastRunAtMs?: number;
+  catchUpUntilMs?: number;
+}
+
+export type SummaryStep = "skip" | "run" | "defer";
+
+/**
+ * skip: nothing new since the last summary. run: summarize now. defer: new
+ * entries, but the last summary is younger than the interval.
+ */
+export function nextSummaryStep(
+  state: PacingState | null,
+  userCount: number,
+  nowMs: number,
+  intervalMs: number,
+): SummaryStep {
+  if (state && userCount <= state.userMessageCount) return "skip";
+  if (state?.lastRunAtMs === undefined) return "run";
+  return nowMs - state.lastRunAtMs >= intervalMs ? "run" : "defer";
+}
+
+function readPacingState(path: string): PacingState | null {
+  try {
+    const v = JSON.parse(readFileSync(path, "utf8"));
+    return typeof v?.userMessageCount === "number" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePacingState(path: string, state: PacingState): void {
+  writeFileSync(path, JSON.stringify(state));
+}
+
+interface HookData {
+  session_id?: string;
+  transcript_path?: string;
+  cwd?: string;
+}
+
+const CATCH_UP_FLAG = "--catch-up";
+
+// Detached into its own process group, so neither SessionEnd nor a closed
+// tmux pane ends it (both observed): a session closed within the gap still
+// gets its last summary. Only the three fields go on argv: the Stop input
+// also carries the last assistant message, which `ps` would show for the
+// whole wait and which, past ARG_MAX, made the spawn fail.
+function startCatchUp(hook: HookData): boolean {
+  try {
+    const child = spawn(process.execPath, [
+      "--no-env-file",
+      "--no-install",
+      "--config=/dev/null",
+      fileURLToPath(import.meta.url),
+      CATCH_UP_FLAG,
+      JSON.stringify({
+        session_id: hook.session_id,
+        transcript_path: hook.transcript_path,
+        cwd: hook.cwd,
+      }),
+    ], { detached: true, stdio: "ignore" });
+    child.on("error", (e) => void log(`DEFER ERROR: ${e}`));
+    child.unref();
+    return true;
+  } catch (e) {
+    void log(`DEFER ERROR: ${e}`);
+    return false;
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // --- Main ---
+
+async function runCatchUp(hook: HookData): Promise<void> {
+  const statePath = debounceStatePath(
+    "claude",
+    (hook.session_id ?? "").slice(0, 8),
+  );
+  const intervalMs = summaryIntervalMs();
+  for (;;) {
+    const state = readPacingState(statePath);
+    if (state?.lastRunAtMs === undefined) return;
+    const wakeAtMs = state.lastRunAtMs + intervalMs;
+    if (wakeAtMs > Date.now()) {
+      writePacingState(statePath, { ...state, catchUpUntilMs: wakeAtMs });
+      await sleep(wakeAtMs - Date.now());
+      continue;
+    }
+    if ((await summarize(hook, { catchUp: true })) !== "defer") return;
+  }
+}
 
 async function main(): Promise<void> {
   // callClaude は子 `claude -p` セッションに --safe-mode を渡して hooks を止めているが、
@@ -282,9 +396,15 @@ async function main(): Promise<void> {
 
   await rotateLog();
 
+  const catchUpAt = process.argv.indexOf(CATCH_UP_FLAG);
+  if (catchUpAt !== -1) {
+    await runCatchUp(JSON.parse(process.argv[catchUpAt + 1] ?? "{}"));
+    return;
+  }
+
   const stdinData = await text(process.stdin);
 
-  let hookData: { session_id?: string; transcript_path?: string; cwd?: string };
+  let hookData: HookData;
   try {
     hookData = JSON.parse(stdinData);
   } catch {
@@ -295,12 +415,21 @@ async function main(): Promise<void> {
     return;
   }
 
+  await summarize(hookData, { catchUp: false });
+}
+
+async function summarize(
+  hookData: HookData,
+  { catchUp }: { catchUp: boolean },
+): Promise<SummaryStep | void> {
   const sessionId = hookData.session_id ?? "";
   const transcriptPath = hookData.transcript_path ?? "";
   const cwd = hookData.cwd ?? process.cwd();
 
   await log(
-    `START: session=${sessionId.slice(0, 8)} transcript=${transcriptPath}`,
+    `${catchUp ? "CATCH-UP" : "START"}: session=${
+      sessionId.slice(0, 8)
+    } transcript=${transcriptPath}`,
   );
 
   if (!transcriptPath) {
@@ -325,7 +454,8 @@ async function main(): Promise<void> {
   }
 
   const repoName = await repoNameFor(cwd);
-  const vocab = proposeVocab({
+  // The Stop that deferred this catch-up already proposed from the same turns.
+  const vocab = catchUp ? undefined : proposeVocab({
     agent: "claude",
     sessionId,
     cwd,
@@ -350,11 +480,18 @@ async function main(): Promise<void> {
 
     const userCount = countUserMessages(entries);
     const statePath = debounceStatePath("claude", sessionShort);
-    const runLLM = shouldRunLLM(statePath, userCount);
+    const state = readPacingState(statePath);
+    const nowMs = Date.now();
+    const step = nextSummaryStep(
+      state,
+      userCount,
+      nowMs,
+      summaryIntervalMs(),
+    );
 
-    if (!runLLM && hasExistingEntry) {
+    if (step === "skip" && hasExistingEntry) {
       await log(`DEBOUNCE: skip (userCount=${userCount}, entry exists)`);
-      return;
+      return step;
     }
 
     // Phase 1: Heuristic summary — write immediately as placeholder (single line)
@@ -372,12 +509,34 @@ async function main(): Promise<void> {
     }
 
     // Phase 2: LLM summary — runs only when there are new user messages
-    if (!runLLM) {
+    if (step === "skip") {
       await log(`DEBOUNCE: skip LLM (userCount=${userCount}, no new messages)`);
-      return;
+      return step;
+    }
+    if (step === "defer") {
+      if (catchUp) return step;
+      if ((state?.catchUpUntilMs ?? 0) > nowMs) {
+        await log(`DEFER: catch-up already waiting (userCount=${userCount})`);
+        return step;
+      }
+      // Marked only once the process exists, so a failed start leaves the
+      // next Stop free to try again.
+      if (!startCatchUp(hookData)) return step;
+      writePacingState(statePath, {
+        ...state!,
+        catchUpUntilMs: state!.lastRunAtMs! + summaryIntervalMs(),
+      });
+      await log(`DEFER: catch-up started (userCount=${userCount})`);
+      return step;
     }
 
-    saveDebounceState(statePath, userCount);
+    // A catch-up still waiting keeps its mark, so the next Stop inside the
+    // gap does not start a second one.
+    writePacingState(statePath, {
+      userMessageCount: userCount,
+      lastRunAtMs: nowMs,
+      catchUpUntilMs: state?.catchUpUntilMs,
+    });
 
     let condensed = buildLLMInput(entries);
     if (!condensed) {
@@ -428,6 +587,7 @@ async function main(): Promise<void> {
     upsertDailyNote(dailyPath, sessionShort, llmLines);
     await log(`LLM UPDATED: ${llmLines.join(" | ")}`);
     await publishSummary(await publication, llmResult.task ?? "", log);
+    return step;
   } finally {
     await Promise.all([vocab, publication]);
   }

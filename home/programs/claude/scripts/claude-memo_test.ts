@@ -7,7 +7,13 @@ import {
   FIXTURE_TASK,
   waitUntil,
 } from "../../agents/memo/memo-test-fixture.ts";
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertFalse,
+  assertStringIncludes,
+} from "@std/assert";
+import { spawn } from "node:child_process";
 import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +26,9 @@ import {
   extractTurns,
   extractUserTexts,
   heuristicSummary,
+  nextSummaryStep,
   proposeVocab,
+  summaryIntervalMs,
 } from "./claude-memo.ts";
 import { resolveRepoName } from "../../agents/memo/memo-shared.ts";
 import { readSessionSummary } from "../../agents/memo/summary-cache.ts";
@@ -157,6 +165,162 @@ test(
   "claude memo cache: reservation never delays existing effects",
   () => assertReservationDoesNotDelayMemo("claude"),
   10000,
+);
+
+test("nextSummaryStep: spaces calls by the interval and skips when nothing is new", () => {
+  const min = 60_000;
+  const now = 100 * min;
+  const at = (lastRunAtMs?: number) => ({ userMessageCount: 4, lastRunAtMs });
+  assertEquals(nextSummaryStep(null, 1, now, 10 * min), "run");
+  assertEquals(nextSummaryStep(at(now - min), 4, now, 10 * min), "skip");
+  assertEquals(nextSummaryStep(at(now - 30 * min), 3, now, 10 * min), "skip");
+  assertEquals(nextSummaryStep(at(), 5, now, 10 * min), "run");
+  assertEquals(nextSummaryStep(at(now - min), 5, now, 10 * min), "defer");
+  assertEquals(nextSummaryStep(at(now - 10 * min), 5, now, 10 * min), "run");
+});
+
+test("summaryIntervalMs: ten minutes unless overridden", () => {
+  assertEquals(summaryIntervalMs({}), 600_000);
+  assertEquals(
+    summaryIntervalMs({ CLAUDE_MEMO_SUMMARY_INTERVAL_SEC: "2" }),
+    2000,
+  );
+  assertEquals(
+    summaryIntervalMs({ CLAUDE_MEMO_SUMMARY_INTERVAL_SEC: "x" }),
+    600_000,
+  );
+  assertEquals(
+    summaryIntervalMs({ CLAUDE_MEMO_SUMMARY_INTERVAL_SEC: "" }),
+    600_000,
+  );
+});
+
+test(
+  "pacing: Stops inside the gap are caught up once, after the hook has exited",
+  async () => {
+    const f = await createMemoFixture("claude");
+    const env = { CLAUDE_MEMO_SUMMARY_INTERVAL_SEC: "2" };
+    const turn = (user: string, answer: string) =>
+      [
+        { type: "user", message: { content: user } },
+        {
+          type: "assistant",
+          message: { content: [{ type: "text", text: answer }] },
+        },
+      ].map((e) => JSON.stringify(e)).join("\n") + "\n";
+    const memoLog = () =>
+      readFile(join(f.env.TMPDIR, "claude-memo.log"), "utf8").catch(() => "");
+    let catchUpPid: number | undefined;
+    try {
+      assertEquals((await f.invoke(env)).code, 0);
+      await f.completed();
+      assertEquals((await f.calls()).length, 1);
+
+      await appendFile(
+        f.transcript,
+        turn("三つ目の依頼を進めてください", "三つ目に対応しました。"),
+      );
+      assertEquals((await f.invoke(env)).code, 0);
+      assertStringIncludes(await memoLog(), "DEFER: catch-up started");
+      await appendFile(
+        f.transcript,
+        turn("四つ目の依頼を進めてください", "四つ目に対応しました。"),
+      );
+      assertEquals((await f.invoke(env)).code, 0);
+      assertStringIncludes(await memoLog(), "DEFER: catch-up already waiting");
+      assertEquals((await f.calls()).length, 1);
+
+      await waitUntil(
+        async () => (await f.calls()).length === 2,
+        "catch-up call",
+        8000,
+      );
+      const calls = await f.calls();
+      assertStringIncludes(calls[1].stdin, "四つ目に対応しました。");
+      catchUpPid = (calls[1] as { parentPid?: number }).parentPid;
+      await waitUntil(
+        async () => {
+          try {
+            process.kill(catchUpPid!, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        "catch-up exit",
+        8000,
+      );
+      assertEquals((await f.calls()).length, 2);
+    } finally {
+      await f.cleanup();
+    }
+  },
+  25000,
+);
+
+test(
+  "pacing: the catch-up outlives the hook's process group and keeps the reply off argv",
+  async () => {
+    const f = await createMemoFixture("claude");
+    const env = { ...f.env, CLAUDE_MEMO_SUMMARY_INTERVAL_SEC: "2" };
+    const script = join(import.meta.dirname, "claude-memo.ts");
+    const secret = "LAST-REPLY-MUST-NOT-REACH-ARGV";
+    const payload = JSON.stringify({
+      session_id: f.id.sessionId,
+      transcript_path: f.transcript,
+      cwd: f.cwd,
+      last_assistant_message: secret,
+    });
+    try {
+      assertEquals((await f.invoke(env)).code, 0);
+      await f.completed();
+      await appendFile(
+        f.transcript,
+        JSON.stringify({
+          type: "user",
+          message: { content: "続きを進めてください" },
+        }) +
+          "\n",
+      );
+      // A process group of its own, like a session that SessionEnd or a closed
+      // pane ends as a whole.
+      const hook = spawn(script, [], {
+        env,
+        detached: true,
+        stdio: ["pipe", "ignore", "ignore"],
+      });
+      hook.stdin!.end(payload);
+      await new Promise((resolve) => hook.on("close", resolve));
+      const ps = await run("ps", ["-axo", "pgid=,command="]);
+      const line = ps.stdout.split("\n").find((l) =>
+        l.includes("--catch-up") && l.includes(f.id.sessionId)
+      );
+      assert(line, "catch-up process not found");
+      assertFalse(line.includes(secret));
+      assertFalse(line.trim().startsWith(`${hook.pid} `));
+      try {
+        process.kill(-hook.pid!, "SIGKILL");
+      } catch {
+        // the group may already be empty
+      }
+      await waitUntil(
+        async () => (await f.calls()).length === 2,
+        "catch-up call after the group was killed",
+        8000,
+      );
+    } finally {
+      await waitUntil(
+        async () => {
+          const ps = await run("ps", ["-axo", "command="]);
+          return !ps.stdout.includes(f.id.sessionId);
+        },
+        "catch-up exit",
+        8000,
+      );
+      await f.cleanup();
+    }
+  },
+  25000,
 );
 
 // Shared helpers (resolveRepoName, escapeObsidianSyntax, parseLLMOutput,

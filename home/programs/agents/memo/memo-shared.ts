@@ -324,12 +324,11 @@ export interface CallClaudeOptions {
   extraEnv?: Record<string, string>;
 }
 
-// The summary `claude -p` must not inherit the hook's cwd: Claude Code files the
-// child's transcript under the project dir derived from cwd, so every `cd` a
-// session made spawned a fake project dir and real project dirs filled up with
-// summary sessions. An empty or unset HOME throws instead of falling back to
-// /tmp: transcripts written there escape Claude Code's transcript cleanup and callClaude
-// already reports the failure and inherits the cwd.
+// `--no-session-persistence` keeps the summary `claude -p` from writing a
+// transcript. Should one be written anyway, it is filed under the project dir
+// derived from cwd, and with the hook's cwd every `cd` a session made spawned a
+// fake project dir. An empty or unset HOME throws instead of falling back to
+// /tmp: callClaude already reports the failure and inherits the cwd.
 export function memoRunDir(home = process.env.HOME): string {
   if (!home) {
     throw new Error("HOME is empty or not set; cannot place the memo run dir");
@@ -388,6 +387,7 @@ export async function callClaude(
     // A transcript can carry web content, so the summarizer gets no tools.
     proc = spawn("claude", [
       "-p",
+      "--no-session-persistence",
       "--safe-mode",
       "--tools",
       "",
