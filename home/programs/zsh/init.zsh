@@ -389,3 +389,15 @@ agentower() {
   fi
   env -u TMUX -u TMUX_PANE "$bin" "$@"
 }
+
+
+# ====================================================
+# Limenty (the Android SSH client) logs in with LC_TERMINAL=Limenty: join the
+# most recent tmux session then. No exec, so a detach lands back in this
+# shell. A tmux server started from such a login hands the variable to every
+# pane, hence the $TMUX check.
+# ====================================================
+
+if [[ $LC_TERMINAL == Limenty && -n $SSH_CONNECTION && -z $TMUX ]] && tmux has-session 2>/dev/null; then
+  tmux attach-session
+fi
