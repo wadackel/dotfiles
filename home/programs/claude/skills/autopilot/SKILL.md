@@ -59,7 +59,7 @@ Keep every lane busy: a unit is ready once its dependencies merge, or for a stac
 1. Record `Start sha` in the ledger, assign a free lane and do file path, fill `references/unit-brief.md`, dispatch as it specifies, and record the returned agent id (`ledger.ts set … Agent=<id>`). Fill all free lanes, then end the turn and wait for notifications.
 2. On `QUESTION`: consult the advisor (section 2) and send `ANSWER` or `PARK`.
 3. On a report: run `ledger.ts report --ledger <path> --unit <#> --file <Report: path>`, which updates the ledger row and prints merge-holding hunks or missing fields (if fields are missing, ask the unit once per `unit-brief.md`). Send eligible reports to the Closing check. `Review: OPEN` parks the unit with what blocks. `BLOCKED` goes to the advisor as Failure; the third `BLOCKED` on one unit parks it. `PARKED` parks the step for the user (never decide it here; the Final check supplies its recommendation) and continues independent units. If the parked question is an unmeetable done criterion (e.g., a check requiring human approval), park it once and add a Run rule telling other units how to report against it meanwhile (keeping criterion evidence empty until the user answers).
-4. Merge per section 4. Once done, or parked other than for its merge, `TaskStop` the unit (keep a unit whose merge is parked until answered or run end). Leave worktrees until section 6, since removing them takes minutes and wakes this session.
+4. Merge per section 4. Once done, or parked other than for its merge, `TaskStop` the unit if it is still running (keep a unit whose merge is parked until answered or run end). An agent whose latest notification is its completion has already ended, and `TaskStop` on it fails with `No task found`. Leave worktrees until section 6, since removing them takes minutes and wakes this session.
 
 Ignore idle/background-waiting notifications. Send a running unit only the messages its definition names (`ANSWER`, `PARK`, `FINDINGS`, `ITERATE`, `HYPOTHESIS`), the missing-report request (`unit-brief.md`), or a post-resume report request—any message backgrounds its running command. Record cross-unit conventions found mid-run under `## Run rules` (units read it before review and report). Shared regenerable files (clones, downloads, build output) go under `~/.cache/autopilot/<ledger basename without .autopilot.md>/` so section 6 cleans them; evidence files cited in reports stay in the unit's Scratch.
 
@@ -103,7 +103,7 @@ Never end a turn to ask for what the contract allows. End a turn only when waiti
 
 When all units are merged or parked and the contract grants installing on user devices, install the latest build on each named device from a fresh worktree of the merged base under the session scratchpad following the repo's install instructions (edit nothing). Park the install instead if any merged hunk names `権限・信頼境界` or `秘密情報・認証`, or if the merged diff changed those install instructions.
 
-Run the Final check, then `TaskStop` every remaining unit agent and resident process started by the run. Clean up in order from the repository directory (foreground, 20-minute timeout):
+Run the Final check, then `TaskStop` every unit agent and resident process started by the run that is still running. Clean up in order from the repository directory (foreground, 20-minute timeout):
 
 1. Run `~/.claude/skills/autopilot/scripts/remove-clean-worktrees.ts <worktree>...` on every unit worktree (from each report's `Worktree:` line or `git worktree list`). Unit worktrees are locked, and forcing with `git worktree remove -f -f` is refused by the auto-mode classifier as destructive; this script safely unlocks and removes only clean worktrees with no uncommitted/untracked work or unreferenced commits. Record any `kept` lines with reasons in ledger Notes.
 2. Close the ledger (`Edit` `Status:` to `finished` when nothing is parked and every done criterion has evidence, else `parked`).
@@ -128,6 +128,6 @@ Format item sections as `/do`'s Report does: first line states subject and point
   - 確認方法：Linux のコンテナでスクリプトを走らせる
 ```
 
-Then `TaskStop` the advisor.
+Then `TaskStop` the advisor if it is still running.
 
 The `/goal` evaluator reads only the conversation, so the report's criteria lines are what it judges. When the ledger is `parked`, state plainly that the goal cannot complete without the user and that `/goal clear` ends the loop. If prompted again with nothing answered, reply in one line.
