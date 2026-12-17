@@ -424,8 +424,6 @@
       "mcp__serena"
     ],
     "deny": [
-      "Bash(> //dev/*)",
-      "Bash(>> //dev/*)",
       "Bash(cargo publish *)",
       "Bash(chmod 777 /*)",
       "Bash(dd *)",
@@ -478,7 +476,8 @@
       "Edit(~/Documents/Main/05_Private/**)",
       "Edit(//bin/**)",
       "Edit(//boot/**)",
-      "Edit(//dev/**)",
+      "Edit(//dev/disk*)",
+      "Edit(//dev/rdisk*)",
       "Edit(//etc/**)",
       "Edit(//etc/passwd)",
       "Edit(//etc/shadow)",

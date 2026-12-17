@@ -98,6 +98,10 @@ let
   denyWrite = [
     "/bin"
     "/boot"
+    # Claude denies only /dev/disk* and /dev/rdisk*: its Edit(//dev/**) also
+    # refused `>/dev/null` in a command with another redirect outside the
+    # working directory. agy's file rules take no globs, and its file tools
+    # never need /dev, so the whole directory stays.
     "/dev"
     "/etc"
     "/lib64"
@@ -115,8 +119,8 @@ let
     "${home}/.gemini/config"
   ];
   denyRead = [ "${home}/Documents/Main/05_Private" ];
-  # Not mirrored: `> /dev/*`. Command rules miss a command wrapped in
-  # `bash -c`, and shell commands that read 05_Private or write these paths.
+  # Command rules miss a command wrapped in `bash -c`, and shell commands
+  # that read 05_Private or write these paths.
 
   managedJson = pkgs.writeText "agy-managed-settings.json" (
     builtins.toJSON {
