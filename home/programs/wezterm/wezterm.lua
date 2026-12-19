@@ -363,19 +363,10 @@ local function step_agentower(sequence)
         end
       end
     end
-    -- tmux のクライアントでないペインに送ると、シェルにキー列がそのまま入る
-    local tty = target:get_tty_name()
-    if tty == nil then
-      return
-    end
-    local is_client = false
-    for client_tty in (tmux({ "list-clients", "-F", "#{client_tty}" }) or ""):gmatch("[^\r\n]+") do
-      if client_tty == tty then
-        is_client = true
-        break
-      end
-    end
-    if not is_client then
+    -- tmux のクライアントでないペインに送ると、シェルにキー列がそのまま入る。
+    -- tmux list-clients で tty を照合すると押すたびにプロセス起動（約 8ms）が GUI スレッドに乗るので、前面のプロセスで見る
+    local info = target:get_foreground_process_info()
+    if info == nil or not (info.executable or ""):match("/tmux$") then
       return
     end
     window:perform_action(wezterm.action.SendString(sequence), target)

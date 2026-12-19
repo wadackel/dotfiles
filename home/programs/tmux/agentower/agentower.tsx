@@ -3,6 +3,7 @@
 
 import { spawn } from "node:child_process";
 import {
+  appendFile,
   mkdir,
   open,
   readdir,
@@ -111,7 +112,8 @@ import {
   USAGE_AGENTS,
   usageAgentLabel,
 } from "../shared/agent-usage.ts";
-import { trace } from "./trace.ts";
+import { startupLogLine, trace } from "./trace.ts";
+import { registerFollower, steppedPaneFor } from "./followers.ts";
 import { parseProcesses } from "../shared/agent-presence.ts";
 import {
   buildPrQuery,
@@ -1205,18 +1207,24 @@ async function readClientPane(tty: string | null): Promise<string | null> {
 // session name, and a name with ':' cannot be split back out of that string —
 // tmux itself fails to resolve it. Each command takes the window or session
 // that contains the pane. A null client leaves switch-client to the client
-// tmux resolves as the most recently active one. Three tmux calls rather than
-// one list: tmux drops the rest of a list once a command fails, and with no
-// client attached switch-client fails while select-window still matters.
+// tmux resolves as the most recently active one. switch-client comes last in
+// the one list: tmux drops the rest of a list once a command fails, and with
+// no client attached switch-client fails while select-window still matters.
 async function jumpTo(paneId: string, client: string | null): Promise<void> {
   await tmuxRun([
+    "select-window",
+    "-t",
+    paneId,
+    ";",
+    "select-pane",
+    "-t",
+    paneId,
+    ";",
     "switch-client",
     ...(client ? ["-c", client] : []),
     "-t",
     paneId,
   ]);
-  await tmuxRun(["select-window", "-t", paneId]);
-  await tmuxRun(["select-pane", "-t", paneId]);
 }
 
 // Tells a WezTerm sidebar (wezterm.lua's user-var-changed) that a jump landed,
@@ -1257,28 +1265,57 @@ function displayPath(path: string): string {
     : path;
 }
 
+const MOUSE_REPORTING_ON = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_REPORTING_OFF = "\x1b[?1006l\x1b[?1000l";
+
+interface InitialPreview {
+  paneId: string;
+  text: string;
+}
+
+// Once, for the first capture a popup shows, whichever way it arrived.
+let previewReadyMarked = false;
+// Only a Preview in the first frame may start from the startup capture: one
+// mounted later by `p` would show the pane as it was when the popup opened.
+// The first commit closes it (App).
+let initialPreviewTaken = false;
+function markPreviewReady(): void {
+  if (previewReadyMarked) return;
+  previewReadyMarked = true;
+  trace("preview-ready");
+}
+
 function Preview(
-  { row, width, height, footer }: {
+  { row, width, height, footer, initial }: {
     row: PaneRow;
     width: number;
     height: number;
     footer?: UsageToken[];
+    initial?: InitialPreview | null;
   },
 ) {
   const paneId = row.paneId;
   const issueSlug = row.issueSlug ?? "";
-  const [content, setContent] = useState<string | null>(null);
+  // The card spends CARD_CHROME_COLS on border and padding, and three rows on
+  // its top edge, bottom border, and the path line.
+  const innerCols = Math.max(10, width - CARD_CHROME_COLS);
+  const innerRows = Math.max(3, height - 3);
+  const keepInitial = useRef(false);
+  const [content, setContent] = useState<string | null>(() => {
+    if (initialPreviewTaken || initial?.paneId !== paneId) return null;
+    initialPreviewTaken = true;
+    keepInitial.current = true;
+    markPreviewReady();
+    return clampPreview(initial.text, innerCols, innerRows, issueSlug);
+  });
   useEffect(() => {
     // Reset content the moment the pane changes — without this, a stale capture
     // of the previous pane keeps rendering under the new card title until
     // the new capturePane resolves (~0–1 s).
-    setContent(null);
+    if (keepInitial.current) keepInitial.current = false;
+    else setContent(null);
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | undefined;
-    // The card spends CARD_CHROME_COLS on border and padding, and three rows on
-    // its top edge, bottom border, and the path line.
-    const innerCols = Math.max(10, width - CARD_CHROME_COLS);
-    const innerRows = Math.max(3, height - 3);
     // Self-rescheduling setTimeout (not setInterval) guarantees at most one
     // in-flight capturePane per pane and prevents out-of-order completions
     // from overwriting fresher content.
@@ -1287,6 +1324,7 @@ function Preview(
         const text = await capturePane(paneId);
         if (!cancelled) {
           setContent(clampPreview(text, innerCols, innerRows, issueSlug));
+          markPreviewReady();
         }
       } catch (e) {
         if (!cancelled) setContent(`(preview failed: ${String(e)})`);
@@ -1345,6 +1383,7 @@ function App({
   clientTty,
   initialClientPane,
   initialPrCache,
+  initialPreview,
   labelWrites,
 }: {
   initialRows: PaneRow[];
@@ -1362,6 +1401,8 @@ function App({
   clientTty: string | null;
   initialClientPane: string | null;
   initialPrCache: PrCache | null;
+  // capture-pane of AGENTOWER_FROM_PANE, read with the startup reads.
+  initialPreview: InitialPreview | null;
   // main() awaits it before the process exits, as it does `previewWrites`.
   labelWrites: { current: Promise<void> };
 }) {
@@ -1373,6 +1414,7 @@ function App({
   useEffect(() => {
     commits.current += 1;
     trace(commits.current === 1 ? "first-commit" : "tick-commit");
+    initialPreviewTaken = true;
   });
   // useStdout() does not re-render on resize; subscribe to stdout's 'resize'
   // event so that totalCols/totalRows (and everything derived: listWidth,
@@ -1395,14 +1437,14 @@ function App({
       clearTimeout(settle);
     };
   }, [stdout, write]);
-  // Written to the stream directly: useStdout().write erases and redraws the
-  // whole frame around its payload, undoing incrementalRendering for bytes
-  // that draw nothing. tmux forwards popup mouse events only while this is on.
+  // main() turns mouse reporting on before the first frame; this turns it
+  // off. Written to the stream directly: useStdout().write erases and redraws
+  // the whole frame around its payload, undoing incrementalRendering for bytes
+  // that draw nothing.
   useEffect(() => {
     if (!stdout) return;
-    stdout.write("\x1b[?1000h\x1b[?1006h");
     return () => {
-      stdout.write("\x1b[?1006l\x1b[?1000l");
+      stdout.write(MOUSE_REPORTING_OFF);
     };
   }, [stdout]);
   const [rows, setRows] = useState(initialRows);
@@ -1532,11 +1574,17 @@ function App({
     setClientPane(pane);
   };
   // `--next` / `--prev` (step.ts) send SIGURG once they have moved a client,
-  // so the selection follows at once instead of at the next tick.
+  // so the selection follows at once instead of at the next tick, to the pane
+  // the step left in `step-last` (followers.ts) when it moved this client.
   useEffect(() => {
     if (!clientTty) return;
     const onStep = () => {
       const read = ++clientReads.current.started;
+      const stepped = steppedPaneFor(clientTty);
+      if (stepped) {
+        applyClientPane(read, stepped);
+        return;
+      }
       readClientPane(clientTty)
         .then((pane) => applyClientPane(read, pane))
         .catch(() => {});
@@ -2153,6 +2201,7 @@ function App({
       {previewCard && (
         <Preview
           row={previewCard}
+          initial={initialPreview}
           width={previewWidth}
           height={previewHeight}
           footer={screen === "agents"
@@ -2210,24 +2259,7 @@ export async function main(): Promise<void> {
   const clientTty = mode === "sidebar"
     ? process.env.AGENTOWER_CLIENT_TTY || null
     : null;
-  const [
-    { rows: paneRows, tmuxError },
-    usages,
-    prefixKey,
-    initialPreviewOverride,
-    clientPane,
-    prCache,
-  ] = await Promise.all([
-    fetchPanes(false),
-    readAllAgentUsage(),
-    mode === "popup" ? readPrefixKey() : null,
-    mode === "popup" ? readPreviewOption() : null,
-    readClientPane(clientTty),
-    readPrCache(),
-  ]);
-  const rows = withPrs(paneRows, prCache);
-  trace("io-done");
-
+  if (clientTty) registerFollower();
   // tmux.conf bind-key e writes AGENTOWER_FROM_PANE to the session environment via
   // `set-environment` BEFORE display-popup runs; the popup process inherits the value at spawn.
   // The earlier `display-popup -e "VAR=#{pane_id}"` form was empirically observed to deliver
@@ -2236,6 +2268,33 @@ export async function main(): Promise<void> {
   // value through session env, set BEFORE display-popup, sidesteps that quirk.
   // Reserved TMUX_PANE is unsuitable: tmux overwrites it with the popup's own pane id at spawn.
   const fromPane = process.env.AGENTOWER_FROM_PANE ?? null;
+  const [
+    { rows: paneRows, tmuxError },
+    usages,
+    prefixKey,
+    initialPreviewOverride,
+    clientPane,
+    prCache,
+    fromPaneCapture,
+  ] = await Promise.all([
+    fetchPanes(false),
+    readAllAgentUsage(),
+    mode === "popup" ? readPrefixKey() : null,
+    mode === "popup" ? readPreviewOption() : null,
+    readClientPane(clientTty),
+    readPrCache(),
+    // The pane the popup usually opens on, so its preview is in the first
+    // frame rather than one capture later; wasted when the preview is closed.
+    mode === "popup" && fromPane
+      ? capturePane(fromPane).catch(() => null)
+      : null,
+  ]);
+  const rows = withPrs(paneRows, prCache);
+  trace("io-done");
+  const initialPreview = fromPane && fromPaneCapture !== null
+    ? { paneId: fromPane, text: fromPaneCapture }
+    : null;
+
   // The client a jump moves. bind-key e writes the pressing client's tty next
   // to AGENTOWER_FROM_PANE: tmux does not count keys typed into a popup as its
   // client's activity, so without -c a key typed into another window while the
@@ -2269,6 +2328,7 @@ export async function main(): Promise<void> {
   let jumps = Promise.resolve();
   const onSelect = mode === "popup"
     ? (r: PaneRow | null) => {
+      trace("select");
       result.value = r;
     }
     : (r: PaneRow | null) => {
@@ -2294,6 +2354,10 @@ export async function main(): Promise<void> {
       }).catch(() => {});
     }
     : undefined;
+  // Before render rather than in an effect: with maxFps 1000 the first frame
+  // is written during the commit, ahead of every effect, and a click on it
+  // would go unreported. tmux forwards popup mouse events only while it is on.
+  process.stdout.write(MOUSE_REPORTING_ON);
   const { waitUntilExit } = render(
     <App
       initialRows={rows}
@@ -2309,6 +2373,7 @@ export async function main(): Promise<void> {
       clientTty={clientTty}
       initialClientPane={clientPane}
       initialPrCache={prCache}
+      initialPreview={initialPreview}
       labelWrites={labelWrites}
     />,
     {
@@ -2318,10 +2383,21 @@ export async function main(): Promise<void> {
       // reads as flicker along the top edge. With this on, lines whose content
       // is unchanged are never written, so tmux never marks them dirty.
       incrementalRendering: true,
+      // Ink's default 30 fps holds a frame back up to 33 ms behind the one
+      // before it, so a selection that moves right after a tick or a key
+      // waited for it (sidebar follow 90 → 55 ms in the bench). Frames here
+      // come from state changes, not animation, so nothing floods.
+      maxFps: 1000,
       // Ink times its own render(rootNode), so this is the frame's real cost
       // rather than anything this file could measure from outside. Microseconds
       // because a sub-millisecond frame would round to zero.
-      onRender: ({ renderTime }) => trace("render-us", renderTime * 1000),
+      onRender: ({ renderTime }) => {
+        if (!firstFrameMarked) {
+          firstFrameMarked = true;
+          trace("first-frame");
+        }
+        trace("render-us", renderTime * 1000);
+      },
     },
   );
   await waitUntilExit();
@@ -2332,6 +2408,47 @@ export async function main(): Promise<void> {
   await labelWrites.current;
 
   const picked = result.value;
-  if (!picked) return;
-  await jumpTo(picked.paneId, jumpClient);
+  if (picked) {
+    await jumpTo(picked.paneId, jumpClient);
+    trace("jump-done");
+  }
+  if (mode === "popup") {
+    await appendStartupLog(startupLogLine(STARTUP_LOG_MARKS, [
+      `rows=${rows.length}`,
+    ]));
+  }
+}
+
+// `first-frame` is when Ink wrote the first frame; `first-commit` comes from
+// a passive effect, which React runs later and a busy loop delays further.
+let firstFrameMarked = false;
+
+// Every popup's startup marks, one line each, so that an open that was slow
+// once can be told apart afterwards: in the runtime (`entry-start`), the tmux
+// reads (`io-done`), the first frame, or the preview. Written after the jump,
+// so the jump never waits on it. Time before the process started (the
+// popup's creation, the exec) is not in it.
+const STARTUP_LOG_MARKS = [
+  "entry-start",
+  "raw-on",
+  "io-done",
+  "first-frame",
+  "first-commit",
+  "preview-ready",
+  "select",
+  "jump-done",
+];
+const STARTUP_LOG_MAX_BYTES = 256 * 1024;
+
+async function appendStartupLog(line: string): Promise<void> {
+  const home = process.env.HOME;
+  if (!home) return;
+  const path = `${home}/Library/Logs/agentower-startup.log`;
+  try {
+    const size = await stat(path).then((s) => s.size, () => 0);
+    if (size > STARTUP_LOG_MAX_BYTES) await rename(path, `${path}.1`);
+    await appendFile(path, line);
+  } catch {
+    // no Logs directory (the e2e sandbox HOME): the popup works without it
+  }
 }

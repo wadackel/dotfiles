@@ -5,6 +5,7 @@
 
 import { run } from "../../agents/lib/proc.ts";
 import { parseProcesses } from "../shared/agent-presence.ts";
+import { nudgeFollowers } from "./followers.ts";
 import {
   isStartupCodex,
   PANE_SNAPSHOT_FORMAT,
@@ -38,26 +39,6 @@ async function tmux(args: string[]): Promise<string> {
   const { code, stdout, stderr } = await run("tmux", ["-u", ...args]);
   if (code !== 0) throw new Error(`tmux ${args[0]}: ${stderr.trim()}`);
   return stdout;
-}
-
-// The sidebar follows its client on a one-second tick; SIGURG has it read it
-// now. Its default action is to ignore, so one started from an older binary
-// without the handler is not killed by it.
-export function isFollower(args: string): boolean {
-  return /agentower/.test(args) && /\s--sidebar(\s|$)/.test(args);
-}
-
-async function nudgeFollowers(): Promise<void> {
-  const ps = await run("ps", ["-A", "-o", "pid=,args="]);
-  for (const line of ps.stdout.split("\n")) {
-    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
-    if (!match || !isFollower(match[2])) continue;
-    try {
-      process.kill(Number(match[1]), "SIGURG");
-    } catch {
-      // gone since ps, or another user's
-    }
-  }
 }
 
 export async function runStep(argv: string[]): Promise<number> {
@@ -102,6 +83,7 @@ export async function runStep(argv: string[]): Promise<number> {
     "-t",
     target,
   ]);
-  await nudgeFollowers();
+  // The sidebar follows its client on a one-second tick; this has it move now.
+  await nudgeFollowers(clientTty, target);
   return 0;
 }

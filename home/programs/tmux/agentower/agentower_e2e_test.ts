@@ -5612,14 +5612,21 @@ async function loadStepBindings(): Promise<string> {
   assertEquals(lines.length, 4, lines.join("\n"));
   const bin = process.env.AGENTOWER_E2E_BIN ??
     join(import.meta.dirname, "agentower-main.ts");
-  const log = join(await sandboxHomePath(), "agentower-step.log");
+  const home = await sandboxHomePath();
+  const log = join(home, "agentower-step.log");
   const dir = await mkdtemp("/tmp/agentower-e2e-step-");
   const path = join(dir, "step.conf");
+  // The server runs with the developer's HOME and the sidebar with the
+  // sandbox's; the step has to find the sidebars under the sandbox HOME
+  // (followers.ts), as the real ones share one HOME.
   await writeFile(
     path,
     lines.map((line) =>
       line
-        .replaceAll("~/.local/share/agentower/agentower", bin)
+        .replaceAll(
+          "~/.local/share/agentower/agentower",
+          `env HOME=${home} ${bin}`,
+        )
         .replaceAll("~/Library/Logs/agentower-step.log", log)
     ).join("\n") + "\n",
   );
