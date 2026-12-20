@@ -16,6 +16,12 @@ The popup and the sidebar run the same `App`, and `surface.ts` is the one place 
 
 `surface_test.tsx` holds the two checks behind it. It renders every `PaneRow` value on and off through each surface's card and `previewFooterTokens` with ink's `renderToString`, and fails when what is drawn disagrees with `fields`. It also fails on `mode ===`, a `"sidebar"` or `"popup"` literal, or `sidebar ?` in any source other than `surface.ts`, since a branch written in place is a difference the other surface never had to decide. A difference spelled through another field (testing `surface.layout.columns` for something that is not layout) gets past it: give it its own field. The sidebar leaves out the tool activity, the subagent tree, the last edited file and the task progress on purpose (decided 2026-12-20), and reads no task progress at all (`drawsTaskProgress`).
 
+## Keys and App state
+
+`keymap.ts` holds the list's keys in one table, `KEYMAP`: for each key its characters and Ink flags, whether it acts on the agent list and on the free windows (`on`), whether it splits out of a run of keys in one read (`burst`), and what the hint bar calls it (`hint`). `App`'s handlers are a `Record<KeyAction, …>`, so a key without a handler does not build; the hint bar (`hintKeys`) and `isKeyBurst` are derived from the table, and a right-click steps a label only where `m` acts. `SCREENS` holds the rest of what the free windows lack (the preview's bottom edge, the hint bar's pill). `keymap_test.ts` pins which keys the free windows take and that no character or flag belongs to two keys.
+
+`App` keeps what the keys, the mouse and the timers change (the screen, the selection, `p`, `w`, the auto-cycle) in a `LiveState` (`live_state.ts`): a write is read back at once, so each handler of one stdin read acts on what the one before it left, with no ref mirroring a state. What the tick reads (the rows, the free windows, the task progress, the usage, the PR cache) is one `PaneData` state set once per tick, so a tick costs one frame. The tick, the client pane, the free windows' `git status` marks, the session summaries, the terminal size and the auto-cycle each have a hook next to `App`, and `ListBody` and `PreviewColumn` draw the two halves of the frame.
+
 ## Agentower binary (prefix+e)
 
 **Agentower** is the tmux `prefix+e` popup that lists the Claude Code / Codex / opencode / Antigravity CLI (`agy`) panes with their status and jumps to the selected one (older records call it the tmux picker).

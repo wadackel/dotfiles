@@ -15,7 +15,7 @@ import {
 } from "node:fs/promises";
 import { useEffect, useRef, useState } from "react";
 import { readSessionSummary } from "../../agents/memo/summary-cache.ts";
-import { Box, type Key, render, Text, useApp, useInput, useStdout } from "ink";
+import { Box, render, Text, useApp, useInput, useStdout } from "ink";
 import { run } from "../../agents/lib/proc.ts";
 
 // ---- Types + row parsing SSOT ----
@@ -89,11 +89,11 @@ import {
   CARD_CHROME_COLS,
   type DirtyState,
   DOGRUN,
+  type EmptyMessage,
   emptyMessage,
   EmptyState,
   FreeWindowLine,
   HintBar,
-  type ListScreen,
   previewFooterTokens,
   type TaskProgress,
   UsageCard,
@@ -108,6 +108,17 @@ import {
   usageAgentLabel,
 } from "../shared/agent-usage.ts";
 import { startupLogLine, trace } from "./trace.ts";
+import {
+  isKeyBurst,
+  type KeyAction,
+  keyActionFor,
+  type KeyFlags,
+  KEYMAP,
+  type ListScreen,
+  NO_MODIFIERS,
+  SCREENS,
+} from "./keymap.ts";
+import { type LiveState, useLiveState } from "./live_state.ts";
 import { registerFollower, steppedPaneFor } from "./followers.ts";
 import {
   agentowerMode,
@@ -169,6 +180,21 @@ export function showUsageCard(
   const rows = usageCardRows(usages);
   return rows > 0 &&
     columnHeight - rows >= (previewShown ? MIN_PREVIEW_CARD_ROWS : 0);
+}
+
+// How the column beside or under the list splits between the preview card and
+// the Usage card under it.
+export function previewStack(
+  geometry: Pick<ListGeometry, "previewWidth" | "previewRows" | "previewShown">,
+  usages: AgentUsage[],
+): { usageVisible: boolean; previewHeight: number } {
+  const { previewWidth, previewRows, previewShown } = geometry;
+  const usageVisible = previewWidth > 0 && previewRows > 0 &&
+    showUsageCard(usages, previewRows, previewShown);
+  return {
+    usageVisible,
+    previewHeight: previewRows - (usageVisible ? usageCardRows(usages) : 0),
+  };
 }
 
 // Blank row above the list and the preview column, keeping the first card off
@@ -571,16 +597,6 @@ export function matchesWaitFilter(
     (row.userLabel === "" || kept.has(row.paneId));
 }
 
-// One stdin read can carry several keypresses, as keys typed while the popup
-// starts do: Ink splits off escape sequences but hands a run of printable
-// characters over whole. Only a run made entirely of keys splits, so a terminal
-// reply parseMouse does not claim stays whole (`[0n`, whose `n` would jump).
-// `m`/`M` stay out: a short paste would write an agent's label, where `p` only
-// flips the popup's own preview choice. `\n` is Enter typed before raw mode.
-export function isKeyBurst(input: string): boolean {
-  return /^[jknqfpaw\r\n]{2,8}$/.test(input);
-}
-
 // Where the selection moves to, given where it is now. Ink runs every event
 // from one stdin read in a single synchronous loop, before React re-renders,
 // so App resolves each one against what the previous one left.
@@ -589,16 +605,6 @@ export type SelectionResolver = (cur: number, rows: PaneRow[]) => number;
 export function wrapStep(step: number): SelectionResolver {
   return (cur, rows) => (cur + step + rows.length) % rows.length;
 }
-
-// A character peeled out of a burst carries no modifier state of its own.
-export const NO_MODIFIERS = {
-  escape: false,
-  return: false,
-  upArrow: false,
-  downArrow: false,
-  leftArrow: false,
-  rightArrow: false,
-} as const;
 
 // Wheel events clamp where j/k wrap: one trackpad fling delivers a burst, and
 // wrapping would spin the selection around.
@@ -1356,56 +1362,42 @@ function Preview(
   );
 }
 
-function App({
-  initialRows,
-  initialTmuxError,
-  initialSelectedPaneId,
-  initialTaskProgress,
-  initialUsages,
-  prefixKey,
-  surface,
-  onSelect,
-  initialPreviewOverride,
-  onPreviewChange,
-  clientTty,
-  initialClientPane,
-  initialPrCache,
-  initialPreview,
-  labelWrites,
-}: {
-  initialRows: PaneRow[];
-  // fetchPanes' tmuxError for initialRows.
-  initialTmuxError: string | null;
-  initialSelectedPaneId: string;
-  initialTaskProgress: Map<string, TaskProgress | null>;
-  initialUsages: AgentUsage[];
-  prefixKey: string | null;
-  surface: Surface;
-  onSelect: (row: PaneRow | null) => void;
-  initialPreviewOverride: boolean | null;
-  onPreviewChange?: (shown: boolean) => void;
-  // null leaves the selection to the keys.
-  clientTty: string | null;
-  initialClientPane: string | null;
-  initialPrCache: PrCache | null;
-  // capture-pane of AGENTOWER_FROM_PANE, read with the startup reads.
-  initialPreview: InitialPreview | null;
-  // main() awaits it before the process exits, as it does `previewWrites`.
-  labelWrites: { current: Promise<void> };
-}) {
-  const { exit } = useApp();
+// What the tick reads from tmux and the caches. One state, so that a tick
+// sets it once: each await between two sets ends a commit, and a commit is a
+// full frame (~8ms, render-us).
+interface PaneData {
+  rows: PaneRow[];
+  // fetchPanes' tmuxError for `rows`.
+  tmuxError: string | null;
+  free: FreeWindow[];
+  taskProgress: Map<string, TaskProgress | null>;
+  usages: AgentUsage[];
+  // The last cache read that parsed; a torn or missing read keeps it.
+  prCache: PrCache | null;
+}
+
+// What the keys, the mouse and the timers change, in a LiveState so that each
+// handler of one stdin read acts on what the one before it left.
+interface UiState {
+  screen: ListScreen;
+  selectedPaneId: string;
+  // The agent row the free windows return to.
+  agentSelection: string;
+  // What `p` chose for the preview; null until then, leaving it to the
+  // height. The popup starts from its last `p` (PREVIEW_OPTION); the
+  // sidebar keeps its own for this process only.
+  previewOverride: boolean | null;
+  filterEnabled: boolean;
+  // Seconds until the next auto-cycle move, or null while `a` is off. Kept in
+  // this process only, so every popup opens with the cycle stopped.
+  autoRemaining: number | null;
+  autoMove: AutoMove | null;
+}
+
+// useStdout() does not re-render on resize, so this follows stdout's 'resize'
+// event and the frame follows tmux popup / window resizes.
+function useTerminalSize(): { columns: number; rows: number } {
   const { stdout, write } = useStdout();
-  // No dependency array: this runs after every commit, which is what the bench
-  // counts to tell one repaint per tick from three.
-  const commits = useRef(0);
-  useEffect(() => {
-    commits.current += 1;
-    trace(commits.current === 1 ? "first-commit" : "tick-commit");
-    initialPreviewTaken = true;
-  });
-  // useStdout() does not re-render on resize; subscribe to stdout's 'resize'
-  // event so that totalCols/totalRows (and everything derived: listWidth,
-  // previewWidth, bodyHeight, hint bar width) follow tmux popup / window resizes.
   const [size, setSize] = useState({
     columns: stdout?.columns ?? 120,
     rows: stdout?.rows ?? 30,
@@ -1434,8 +1426,10 @@ function App({
       stdout.write(MOUSE_REPORTING_OFF);
     };
   }, [stdout]);
-  const [rows, setRows] = useState(initialRows);
-  const [tmuxError, setTmuxError] = useState(initialTmuxError);
+  return size;
+}
+
+function useSessionSummaries(rows: PaneRow[]): Map<string, string | null> {
   const [summaries, setSummaries] = useState(new Map<string, string | null>());
   useEffect(() => {
     let cancelled = false;
@@ -1462,169 +1456,110 @@ function App({
       cancelled = true;
     };
   }, [rows]);
-  // Pending `m`/`M` writes the tmux SSOT has not yet acknowledged. The fetch
-  // tick (≤ TICK_INTERVAL_MS) can race ahead of an in-flight tmuxRun and read
-  // the stale label, reverting an optimistic update on screen. Keying by
-  // paneId lets the merge below keep showing the user's intended value until
-  // SSOT catches up. useRef (not useState) because mutations are always
-  // paired with a setRows call that drives the re-render.
-  const pendingLabelWrites = useRef<Map<string, PendingLabel>>(new Map());
-  // Panes labeled since `w` last toggled; see matchesWaitFilter. A ref for the
-  // same reason as pendingLabelWrites: writeUserLabel's setRows re-renders.
-  const labeledInFilter = useRef<Set<string>>(new Set());
-  // First visible pane of a scrolled list. Kept across renders so moving the
-  // selection inside the window does not shift it.
-  const listOffset = useRef(0);
-  // Index the selection was drawn at, for when its pane is no longer listed.
-  const lastIndex = useRef(0);
-  const prefixPending = useRef(false);
-  const prefixByte = prefixKey === null
-    ? null
-    : String.fromCharCode(prefixKey.charCodeAt(0) & 0x1f);
-  const [taskProgressMap, setTaskProgressMap] = useState(initialTaskProgress);
-  const [usages, setUsages] = useState(initialUsages);
-  const [selectedPaneId, setSelectedPaneId] = useState(initialSelectedPaneId);
-  const [clientPane, setClientPane] = useState(initialClientPane);
-  // The client pane as last read, listed or not, and whether the agent rows
-  // held it then. Following only a change of it, not the pane itself, is what
-  // keeps a j/k from being pulled back on the next tick while the client stays
-  // where it was. Against the pane last followed instead, a return through a
-  // shell window or an agent restarted under the client was no change.
-  const seenClient = useRef<{ pane: string | null; inRows: boolean }>({
-    pane: null,
-    inRows: false,
-  });
-  // A client pane that changed and is not listed yet (a shell window, hidden
-  // by `w`), to follow once it is.
-  const followTarget = useRef<string | null>(null);
-  const [filterEnabled, setFilterEnabled] = useState(false);
-  // Seconds until the next auto-cycle move, or null while `a` is off. Kept in
-  // this process only, so every popup opens with the cycle stopped.
-  const [autoRemaining, setAutoRemaining] = useState<number | null>(null);
-  const autoCycle = autoRemaining !== null;
-  const autoMove = useRef<AutoMove | null>(null);
-  // Set at once rather than read from state: an interval callback that runs
-  // between a stop and the commit that clears the interval must not move the
-  // selection or turn the countdown back on.
-  const autoOn = useRef(false);
-  const stopAutoCycle = () => {
-    autoOn.current = false;
-    autoMove.current = null;
-    setAutoRemaining(null);
-  };
-  // What `p` chose for the preview; null until then, leaving it to the
-  // height. The popup starts from its last `p` (PREVIEW_OPTION); the
-  // sidebar keeps its own for this process only.
-  const [previewOverride, setPreviewOverride] = useState(
-    initialPreviewOverride,
-  );
-  const [screen, setScreen] = useState<ListScreen>("agents");
-  // The tick effect below never re-subscribes, so it reads the screen here.
-  const screenRef = useRef<ListScreen>("agents");
-  const [free, setFree] = useState<FreeWindow[]>([]);
-  // Keyed by the window's directory; emptied on every entry to the free
-  // screen, so the marks are as of that moment and `f` twice re-reads them.
-  const [dirty, setDirty] = useState<Map<string, DirtyState>>(new Map());
-  const dirtyEpoch = useRef(0);
-  const freeLoading = useRef(false);
-  const agentSelection = useRef(initialSelectedPaneId);
-  const selectedRef = useRef(initialSelectedPaneId);
-  selectedRef.current = selectedPaneId;
-  // `now` re-reads Date.now() on every render; the periodic setRows below
-  // triggers a re-render every TICK_INTERVAL_MS, so elapsed time advances
-  // naturally without a dedicated tick state.
-  const now = Math.floor(Date.now() / 1000);
-  // The last cache read that parsed; a torn or missing read keeps it.
-  const [prCache, setPrCache] = useState(initialPrCache);
-  const prCacheRef = useRef(initialPrCache);
-  const prSpawnedAt = useRef(0);
-  const startPrFetchIfDue = (cache: PrCache | null) => {
-    const nowMs = Date.now();
-    // A negative distance is a clock set back since the last spawn.
-    const sinceSpawn = nowMs - prSpawnedAt.current;
-    if (sinceSpawn >= 0 && sinceSpawn < 60_000) return;
-    if (!prFetchDue(cache, Math.floor(nowMs / 1000))) return;
-    prSpawnedAt.current = nowMs;
-    spawnPrFetch();
-  };
-  // After the first frame, so the popup never waits on the spawn.
-  useEffect(() => {
-    startPrFetchIfDue(prCacheRef.current);
-  }, []);
+  return summaries;
+}
 
-  // A tick reads the client before its slow reads finish, so its answer can
-  // be older than one a SIGURG read got since; the later-started read wins.
-  const clientReads = useRef({ started: 0, applied: 0 });
-  const applyClientPane = (read: number, pane: string | null) => {
-    if (read < clientReads.current.applied) return;
-    clientReads.current.applied = read;
-    setClientPane(pane);
-  };
+// The pane of the tmux client the sidebar follows. A tick reads it before its
+// slow reads finish, so its answer can be older than one a SIGURG read got
+// since; `beginRead` numbers each read, and the later-started one wins.
+function useClientPane(clientTty: string | null, initial: string | null) {
+  const [clientPane, setClientPane] = useState(initial);
+  const reads = useRef({ started: 0, applied: 0 });
+  const beginRead = useRef(() => {
+    const read = ++reads.current.started;
+    return (pane: string | null) => {
+      if (read < reads.current.applied) return;
+      reads.current.applied = read;
+      setClientPane(pane);
+    };
+  }).current;
   // `--next` / `--prev` (step.ts) send SIGURG once they have moved a client,
   // so the selection follows at once instead of at the next tick, to the pane
   // the step left in `step-last` (followers.ts) when it moved this client.
   useEffect(() => {
     if (!clientTty) return;
     const onStep = () => {
-      const read = ++clientReads.current.started;
+      const apply = beginRead();
       const stepped = steppedPaneFor(clientTty);
       if (stepped) {
-        applyClientPane(read, stepped);
+        apply(stepped);
         return;
       }
-      readClientPane(clientTty)
-        .then((pane) => applyClientPane(read, pane))
-        .catch(() => {});
+      readClientPane(clientTty).then(apply).catch(() => {});
     };
     process.on("SIGURG", onStep);
     return () => {
       process.off("SIGURG", onStep);
     };
   }, []);
+  return { clientPane, beginRead };
+}
 
+// Read once, on mount: the tick never re-subscribes.
+interface PaneTickOptions {
+  initial: PaneData;
+  surface: Surface;
+  clientTty: string | null;
+  beginClientRead: () => (pane: string | null) => void;
+  // Asked at each tick, since `f` changes it between two.
+  freeScreen: () => boolean;
+  // `m` / `M` writes tmux has not acknowledged yet, kept over each read.
+  pendingLabelWrites: Map<string, PendingLabel>;
+}
+
+function usePaneTick(opts: PaneTickOptions) {
+  const [data, setData] = useState(opts.initial);
   useEffect(() => {
+    const { surface, clientTty, beginClientRead, freeScreen } = opts;
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | undefined;
+    let prCache = opts.initial.prCache;
+    let prSpawnedAt = 0;
+    const startPrFetchIfDue = () => {
+      const nowMs = Date.now();
+      // A negative distance is a clock set back since the last spawn.
+      const sinceSpawn = nowMs - prSpawnedAt;
+      if (sinceSpawn >= 0 && sinceSpawn < 60_000) return;
+      if (!prFetchDue(prCache, Math.floor(nowMs / 1000))) return;
+      prSpawnedAt = nowMs;
+      spawnPrFetch();
+    };
+    // In an effect, so the popup never waits on the spawn.
+    startPrFetchIfDue();
     // Self-rescheduling setTimeout chain: at most one fetchPanes in-flight,
     // no out-of-order overwrite, and errors do not break the loop.
     const tick = async () => {
       const started = performance.now();
-      const clientRead = ++clientReads.current.started;
+      const applyClientPane = beginClientRead();
       try {
-        const { rows: r, free: nextFree, tmuxError } = await fetchPanes(
-          screenRef.current === "free",
-        );
+        const { rows, free, tmuxError } = await fetchPanes(freeScreen());
         if (cancelled) return;
-        const merged = mergePendingLabels(r, pendingLabelWrites.current);
+        const merged = mergePendingLabels(rows, opts.pendingLabelWrites);
         // Failures are isolated (readTaskProgress swallows them) so one bad
         // session dir does not block the whole tick.
-        const entries = await readAllTaskProgress(surface, r);
+        const taskProgress = await readAllTaskProgress(surface, rows);
         // A rejected usage read leaves the previous footer standing instead of
         // blanking it, which would resize the preview column for one tick.
-        const [nextUsages, nextClientPane, nextPrCache] = await Promise.all([
+        const [usages, clientPane, nextPrCache] = await Promise.all([
           readAllAgentUsage().catch(() => null),
           readClientPane(clientTty).catch(() => null),
           readPrCache(),
         ]);
-        if (nextPrCache) prCacheRef.current = nextPrCache;
-        startPrFetchIfDue(prCacheRef.current);
-        // All of them together, after every read: each await between two sets
-        // ends a commit, and a commit is a full frame (~8ms, render-us). Setting
-        // the rows first would show them ~0.6ms sooner — the reads above —
-        // at the price of that extra frame every second.
+        if (nextPrCache) prCache = nextPrCache;
+        startPrFetchIfDue();
         if (!cancelled) {
-          setRows(withPrs(merged, prCacheRef.current));
-          setTmuxError(tmuxError);
-          setPrCache(prCacheRef.current);
-          if (nextFree) setFree(nextFree);
-          setTaskProgressMap(entries);
-          if (nextUsages) setUsages(nextUsages);
+          const pr = prCache;
+          setData((d) => ({
+            rows: withPrs(merged, pr),
+            tmuxError,
+            free: free ?? d.free,
+            taskProgress,
+            usages: usages ?? d.usages,
+            prCache: pr,
+          }));
           // Read with no rows behind it, the client's pane would seem to come
           // back into the list on the next tick and pull a j/k back to it.
-          applyClientPane(
-            clientRead,
-            tmuxError === null ? nextClientPane : null,
-          );
+          applyClientPane(tmuxError === null ? clientPane : null);
         }
       } catch (e) {
         console.error("agentower: fetchPanes tick failed:", e);
@@ -1639,16 +1574,15 @@ function App({
       if (timerId !== undefined) clearTimeout(timerId);
     };
   }, []);
+  return [data, setData] as const;
+}
 
-  // Filter-on-demand: pressing `w` toggles filterEnabled. derivedRows is the
-  // source of truth for everything visible (selection, navigation, layout).
-  // Inline filter — N is small (≤20 panes typical), useMemo would add no value.
-  const derivedRows = screen === "free"
-    ? free.map((s: FreeWindow) => s.row)
-    : filterEnabled
-    ? rows.filter((r: PaneRow) => matchesWaitFilter(r, labeledInFilter.current))
-    : rows;
-
+// `git status` marks of the free windows' directories, keyed by directory.
+// `reset` empties them on every entry to the free screen, so the marks are as
+// of that moment and `f` twice re-reads them.
+function useFreeDirty(screen: ListScreen, free: FreeWindow[]) {
+  const [dirty, setDirty] = useState<Map<string, DirtyState>>(new Map());
+  const epoch = useRef(0);
   useEffect(() => {
     if (screen !== "free") return;
     const unchecked = [
@@ -1659,7 +1593,7 @@ function App({
       ),
     ];
     if (unchecked.length === 0) return;
-    const epoch = dirtyEpoch.current;
+    const visit = epoch.current;
     setDirty((prev: Map<string, DirtyState>) => {
       const next = new Map(prev);
       for (const dir of unchecked) next.set(dir, "pending");
@@ -1669,19 +1603,277 @@ function App({
       gitDirty(dir).then((state) => {
         // An answer from an earlier visit must not fill the entry the
         // current visit is still waiting on.
-        if (epoch !== dirtyEpoch.current) return;
+        if (visit !== epoch.current) return;
         setDirty((prev: Map<string, DirtyState>) =>
           new Map(prev).set(dir, state)
         );
       });
     }
   }, [screen, free, dirty]);
+  const reset = () => {
+    epoch.current += 1;
+    setDirty(new Map());
+  };
+  return { dirty, reset };
+}
 
+// Counts down while `autoRemaining` is set and calls `advance` at zero. The
+// interval reads the LiveState rather than the render: one that runs between
+// a stop and the commit clearing it must not move the selection or turn the
+// countdown back on.
+function useAutoCycle(ui: LiveState<UiState>, advance: () => void) {
+  const latest = useRef(advance);
+  latest.current = advance;
+  const running = ui.get().autoRemaining !== null;
+  useEffect(() => {
+    if (!running) return;
+    let remaining = AUTO_CYCLE_SECONDS;
+    const timerId = setInterval(() => {
+      if (ui.get().autoRemaining === null) return;
+      remaining -= 1;
+      if (remaining <= 0) {
+        latest.current();
+        remaining = AUTO_CYCLE_SECONDS;
+      }
+      ui.set({ autoRemaining: remaining });
+    }, 1000);
+    return () => clearInterval(timerId);
+  }, [running]);
+}
+
+function ListBody(
+  {
+    empty,
+    geometry,
+    screen,
+    rows,
+    free,
+    dirty,
+    summaries,
+    taskProgress,
+    index,
+    now,
+    RowLine,
+  }: {
+    empty: EmptyMessage | null;
+    geometry: ListGeometry;
+    screen: ListScreen;
+    // The rows of the current screen, after the filter.
+    rows: PaneRow[];
+    free: FreeWindow[];
+    dirty: Map<string, DirtyState>;
+    summaries: Map<string, string | null>;
+    taskProgress: Map<string, TaskProgress | null>;
+    index: number;
+    now: number;
+    RowLine: Surface["RowLine"];
+  },
+) {
+  const { view, listWidth, bodyHeight, topRows } = geometry;
+  const shown = (i: number) => view.offset + i === index;
+  // The empty message takes the whole body, so no row is drawn beside it: a
+  // stale tmuxError next to rows a later read found would stack both past
+  // bodyHeight, and Yoga would shrink them into each other.
+  return (
+    <Box flexDirection="column" height={bodyHeight} marginTop={topRows}>
+      {empty && (
+        <EmptyState message={empty} width={listWidth} height={bodyHeight} />
+      )}
+      {!empty && view.scrolling && (
+        <Text color={DOGRUN.muted}>
+          {view.above > 0 ? `  ↑ ${view.above} more` : " "}
+        </Text>
+      )}
+      <Box flexDirection="column">
+        {empty ? null : screen === "free"
+          ? free
+            .slice(view.offset, view.offset + view.count)
+            .map((entry: FreeWindow, i: number) => (
+              <FreeWindowLine
+                key={entry.row.paneId}
+                entry={entry}
+                dirty={dirty.get(entry.row.currentPath)}
+                now={now}
+                selected={shown(i)}
+                listWidth={listWidth}
+              />
+            ))
+          : rows
+            .slice(view.offset, view.offset + view.count)
+            .map((row: PaneRow, i: number) => (
+              <RowLine
+                key={row.paneId}
+                row={{
+                  ...row,
+                  sessionSummary:
+                    summaries.get(`${row.agent}/${row.sessionId}`) ??
+                      undefined,
+                }}
+                selected={shown(i)}
+                taskProgress={taskProgress.get(row.paneId) ?? null}
+                listWidth={listWidth}
+              />
+            ))}
+      </Box>
+      {!empty && view.scrolling && (
+        <Text color={DOGRUN.muted}>
+          {view.below > 0 ? `  ↓ ${view.below} more` : " "}
+        </Text>
+      )}
+    </Box>
+  );
+}
+
+function PreviewColumn(
+  { geometry, row, usages, initialPreview, footer, now }: {
+    geometry: ListGeometry;
+    // The selected row, when the preview is shown.
+    row: PaneRow | undefined;
+    usages: AgentUsage[];
+    initialPreview: InitialPreview | null;
+    footer: (row: PaneRow) => UsageToken[] | undefined;
+    now: number;
+  },
+) {
+  const { stacked, previewWidth, previewRows, topRows } = geometry;
+  const { usageVisible, previewHeight } = previewStack(geometry, usages);
+  // Preview's inner height floors at 3 rows, so a zero-row area must not draw
+  // it at all or the card would push the frame past the terminal's rows.
+  if (previewWidth <= 0 || previewRows <= 0 || (!row && !usageVisible)) {
+    return null;
+  }
+  return (
+    <Box
+      marginLeft={stacked ? 0 : PREVIEW_GUTTER}
+      marginTop={stacked ? STACK_GUTTER : topRows}
+      flexDirection="column"
+      justifyContent="flex-end"
+      height={previewRows}
+    >
+      {row && (
+        <Preview
+          row={row}
+          initial={initialPreview}
+          width={previewWidth}
+          height={previewHeight}
+          footer={footer(row)}
+        />
+      )}
+      {usageVisible && (
+        <UsageCard usages={usages} now={now} width={previewWidth} />
+      )}
+    </Box>
+  );
+}
+
+function App({
+  initial,
+  initialSelectedPaneId,
+  prefixKey,
+  surface,
+  onSelect,
+  initialPreviewOverride,
+  onPreviewChange,
+  clientTty,
+  initialClientPane,
+  initialPreview,
+  labelWrites,
+}: {
+  initial: PaneData;
+  initialSelectedPaneId: string;
+  prefixKey: string | null;
+  surface: Surface;
+  onSelect: (row: PaneRow | null) => void;
+  initialPreviewOverride: boolean | null;
+  onPreviewChange?: (shown: boolean) => void;
+  // null leaves the selection to the keys.
+  clientTty: string | null;
+  initialClientPane: string | null;
+  // capture-pane of AGENTOWER_FROM_PANE, read with the startup reads.
+  initialPreview: InitialPreview | null;
+  // main() awaits it before the process exits, as it does `previewWrites`.
+  labelWrites: { current: Promise<void> };
+}) {
+  const { exit } = useApp();
+  const { write } = useStdout();
+  // No dependency array: this runs after every commit, which is what the bench
+  // counts to tell one repaint per tick from three.
+  const commits = useRef(0);
+  useEffect(() => {
+    commits.current += 1;
+    trace(commits.current === 1 ? "first-commit" : "tick-commit");
+    initialPreviewTaken = true;
+  });
+  const size = useTerminalSize();
+  const ui = useLiveState<UiState>(() => ({
+    screen: "agents",
+    selectedPaneId: initialSelectedPaneId,
+    agentSelection: initialSelectedPaneId,
+    previewOverride: initialPreviewOverride,
+    filterEnabled: false,
+    autoRemaining: null,
+    autoMove: null,
+  }));
+  // This render's values. A handler reads ui.get() instead, which holds what
+  // the earlier handlers of its stdin read set.
+  const { screen, selectedPaneId, previewOverride, filterEnabled } = ui.get();
+  // Pending `m`/`M` writes the tmux SSOT has not yet acknowledged. The fetch
+  // tick (≤ TICK_INTERVAL_MS) can race ahead of an in-flight tmuxRun and read
+  // the stale label, reverting an optimistic update on screen; the tick's
+  // merge keeps showing the user's value until SSOT catches up.
+  const pendingLabelWrites = useRef<Map<string, PendingLabel>>(new Map());
+  // Panes labeled since `w` last toggled; see matchesWaitFilter.
+  const labeledInFilter = useRef<Set<string>>(new Set());
+  // First visible pane of a scrolled list. Kept across renders so moving the
+  // selection inside the window does not shift it.
+  const listOffset = useRef(0);
+  // Index the selection was drawn at, for when its pane is no longer listed.
+  const lastIndex = useRef(0);
+  const prefixPending = useRef(false);
+  const prefixByte = prefixKey === null
+    ? null
+    : String.fromCharCode(prefixKey.charCodeAt(0) & 0x1f);
+  const { clientPane, beginRead } = useClientPane(clientTty, initialClientPane);
+  const [data, setData] = usePaneTick({
+    initial,
+    surface,
+    clientTty,
+    beginClientRead: beginRead,
+    freeScreen: () => ui.get().screen === "free",
+    pendingLabelWrites: pendingLabelWrites.current,
+  });
+  const { rows, tmuxError, free, taskProgress, usages, prCache } = data;
+  const summaries = useSessionSummaries(rows);
+  const { dirty, reset: resetDirty } = useFreeDirty(screen, free);
+  // The client pane as last read, listed or not, and whether the agent rows
+  // held it then. Following only a change of it, not the pane itself, is what
+  // keeps a j/k from being pulled back on the next tick while the client stays
+  // where it was. Against the pane last followed instead, a return through a
+  // shell window or an agent restarted under the client was no change.
+  const seenClient = useRef<{ pane: string | null; inRows: boolean }>({
+    pane: null,
+    inRows: false,
+  });
+  // A client pane that changed and is not listed yet (a shell window, hidden
+  // by `w`), to follow once it is.
+  const followTarget = useRef<string | null>(null);
+  // `now` re-reads Date.now() on every render; the tick re-renders every
+  // TICK_INTERVAL_MS, so elapsed time advances without a state of its own.
+  const now = Math.floor(Date.now() / 1000);
+  const stopAutoCycle = () => ui.set({ autoRemaining: null, autoMove: null });
+
+  // Filter-on-demand: pressing `w` toggles filterEnabled. derivedRows is the
+  // source of truth for everything visible (selection, navigation, layout).
+  const derivedRows = screen === "free"
+    ? free.map((s: FreeWindow) => s.row)
+    : filterEnabled
+    ? rows.filter((r: PaneRow) => matchesWaitFilter(r, labeledInFilter.current))
+    : rows;
+
+  const freeLoading = useRef(false);
   const toggleScreen = () => {
-    if (screenRef.current === "free") {
-      screenRef.current = "agents";
-      setScreen("agents");
-      setSelectedPaneId(agentSelection.current);
+    if (ui.get().screen === "free") {
+      ui.set((s) => ({ screen: "agents", selectedPaneId: s.agentSelection }));
       return;
     }
     if (freeLoading.current) return;
@@ -1692,36 +1884,39 @@ function App({
     fetchPanes(true)
       .then(({ free: next, tmuxError: error }) => {
         if (!next) return;
-        setTmuxError(error);
-        agentSelection.current = selectedRef.current;
-        screenRef.current = "free";
-        setScreen("free");
-        setFree(next);
-        dirtyEpoch.current += 1;
-        setDirty(new Map());
-        setSelectedPaneId(next[0]?.row.paneId ?? "");
+        setData((d) => ({ ...d, tmuxError: error, free: next }));
+        resetDirty();
+        ui.set((s) => ({
+          screen: "free",
+          agentSelection: s.selectedPaneId,
+          selectedPaneId: next[0]?.row.paneId ?? "",
+        }));
       })
       .catch((e) => console.error("agentower: free windows failed:", e))
       .finally(() => {
         freeLoading.current = false;
       });
   };
-  const foundIdx = derivedRows.findIndex((r: PaneRow) =>
-    r.paneId === selectedPaneId
-  );
+
   // A selected pane that leaves the list (closed, or hidden by the filter) hands
   // the selection to whatever now sits where it was, and the effect below makes
   // that row the selection. Leaving selectedPaneId on the missing pane instead
   // pulls the cursor back to it the moment it reappears, under a reader who may
   // be pressing Enter on the row they were shown.
-  const index = foundIdx >= 0
-    ? foundIdx
-    : Math.max(0, Math.min(lastIndex.current, derivedRows.length - 1));
+  const indexOf = (paneId: string) => {
+    const found = derivedRows.findIndex((r: PaneRow) => r.paneId === paneId);
+    return found >= 0
+      ? found
+      : Math.max(0, Math.min(lastIndex.current, derivedRows.length - 1));
+  };
+  const index = indexOf(selectedPaneId);
   lastIndex.current = index;
+  // Where the handlers of this stdin read left the selection.
+  const currentIndex = () => indexOf(ui.get().selectedPaneId);
   const shownPaneId = derivedRows[index]?.paneId;
   useEffect(() => {
     if (shownPaneId !== undefined && shownPaneId !== selectedPaneId) {
-      setSelectedPaneId(shownPaneId);
+      ui.set({ selectedPaneId: shownPaneId });
     }
   }, [shownPaneId, selectedPaneId]);
   // A failed or clientless read (null) is no observation, so a read that
@@ -1742,86 +1937,53 @@ function App({
     if (!followListed || follow === null) return;
     stopAutoCycle();
     followTarget.current = null;
-    setSelectedPaneId(follow);
+    ui.set({ selectedPaneId: follow });
   }, [follow, followListed]);
 
-  // The selection and the preview as the handlers of one stdin read left them.
-  // Ink dispatches every event of a read before React re-renders, so `index`
-  // and `previewOverride` are still this render's values for all of them: a
-  // `j` then Enter would jump to the row `j` left, and `pp` would open twice.
-  // Each render starts it over from state; each handler reads and writes it.
-  const live = useRef({ index, previewOverride });
-  live.current = { index, previewOverride };
   const selectIndex = (i: number) => {
     const row = derivedRows[i];
-    if (!row) return;
-    live.current.index = i;
-    setSelectedPaneId(row.paneId);
+    if (row) ui.set({ selectedPaneId: row.paneId });
   };
   const updateSelection = (next: SelectionResolver) => {
     if (derivedRows.length === 0) return;
-    selectIndex(next(live.current.index, derivedRows));
-  };
-  const overridePreview = (shown: boolean) => {
-    live.current.previewOverride = shown;
-    setPreviewOverride(shown);
+    selectIndex(next(currentIndex(), derivedRows));
   };
 
-  // Re-assigned every render so the interval below, which never re-subscribes,
-  // advances from the rows and the selection on screen.
-  const advanceAutoCycle = useRef(() => {});
-  advanceAutoCycle.current = () => {
-    const next = nextCycleIndex(derivedRows, index);
-    if (next === index) return;
-    autoMove.current = { at: Date.now(), from: derivedRows[index].paneId };
-    selectIndex(next);
-  };
-  useEffect(() => {
-    if (!autoCycle) return;
-    let remaining = AUTO_CYCLE_SECONDS;
-    const timerId = setInterval(() => {
-      if (!autoOn.current) return;
-      remaining -= 1;
-      if (remaining <= 0) {
-        advanceAutoCycle.current();
-        remaining = AUTO_CYCLE_SECONDS;
-      }
-      setAutoRemaining(remaining);
-    }, 1000);
-    return () => clearInterval(timerId);
-  }, [autoCycle]);
+  useAutoCycle(ui, () => {
+    const from = currentIndex();
+    const next = nextCycleIndex(derivedRows, from);
+    if (next === from) return;
+    ui.set({
+      autoMove: { at: Date.now(), from: derivedRows[from].paneId },
+      selectedPaneId: derivedRows[next].paneId,
+    });
+  });
 
   const writeUserLabel = (
     paneId: string,
     label: UserLabel,
     sessionId: string,
   ) => {
-    // Labels belong to agent sessions; a free window's pane has none to bind to.
-    if (screenRef.current === "free") return;
     if (rows.find((row: PaneRow) => row.paneId === paneId)?.startup) return;
-    // Optimistic local update + pending guard. The tick's merge keeps showing
-    // `label` until tmux SSOT acknowledges it, so a fetchPanes that races
-    // ahead of the in-flight tmuxRun cannot revert the visible value. The
-    // .catch below only fires on a spawn-level failure (tmuxRun resolves on a
-    // non-zero tmux exit, logging stderr); in that case the guard is dropped
-    // so the next tick self-heals to the canonical (unchanged) tmux value.
-    //
-    // @pane_user_label_session records the session the label is bound to.
-    // parseRow gates display on it matching the pane's current session, so a
-    // new agent session (fresh @pane_session_id) drops the stale label
-    // automatically. Both keys are written together; on label="" the session
-    // value is irrelevant but writing it keeps the path uniform.
+    // Optimistic local update + pending guard. The .catch below only fires on
+    // a spawn-level failure (tmuxRun resolves on a non-zero tmux exit, logging
+    // stderr); it drops the guard so the next tick self-heals to the canonical
+    // (unchanged) tmux value.
     const entry = { label, sessionId };
     pendingLabelWrites.current.set(paneId, entry);
-    if (filterEnabled) labeledInFilter.current.add(paneId);
-    setRows((prev: PaneRow[]) =>
-      prev.map((r: PaneRow) =>
+    if (ui.get().filterEnabled) labeledInFilter.current.add(paneId);
+    setData((d) => ({
+      ...d,
+      rows: d.rows.map((r: PaneRow) =>
         r.paneId === paneId ? { ...r, userLabel: label } : r
-      )
-    );
-    // Chained: two presses in one stdin read start their writes together, and
-    // the first to land last would leave its label in tmux while the guard
-    // keeps showing the second.
+      ),
+    }));
+    // @pane_user_label_session records the session the label is bound to.
+    // parseRow gates display on it matching the pane's current session, so a
+    // new agent session (fresh @pane_session_id) drops the stale label. Both
+    // keys are written together, chained: two presses in one stdin read start
+    // their writes together, and the first to land last would leave its label
+    // in tmux while the guard keeps showing the second.
     const written = labelWrites.current.then(() =>
       Promise.all([
         tmuxRun(["set-option", "-p", "-t", paneId, "@pane_user_label", label]),
@@ -1860,6 +2022,120 @@ function App({
       layout: surface.layout,
     });
 
+  // From the label the last press left rather than the row's: a second press in
+  // the same stdin read would otherwise step from the same label again.
+  const labelOf = (row: PaneRow) =>
+    labelWithPending(row, pendingLabelWrites.current.get(row.paneId));
+  const stepUserLabel = (target: PaneRow, step: 1 | -1) => {
+    writeUserLabel(
+      target.paneId,
+      nextUserLabel(labelOf(target), step),
+      target.sessionId,
+    );
+  };
+  const stepSelectedLabel = (step: 1 | -1) => {
+    const target = derivedRows[currentIndex()];
+    if (target) stepUserLabel(target, step);
+    return false;
+  };
+  const close = () => {
+    onSelect(null);
+    exit();
+    return true;
+  };
+  const previewClosed = () =>
+    !geometryNow(ui.get().previewOverride).previewShown;
+
+  // Each returns true when the rest of a burst must not be acted on:
+  // Agentower is closing or changing screens.
+  const handlers: Record<KeyAction, () => boolean> = {
+    quit: close,
+    // A stray Escape must not take down a surface meant to stay on screen.
+    escape: () => surface.escapeCloses && close(),
+    jump: () => {
+      onSelect(
+        enterTarget(
+          derivedRows,
+          currentIndex(),
+          ui.get().autoMove,
+          Date.now(),
+        ),
+      );
+      if (surface.onJump !== "close") return false;
+      exit();
+      return true;
+    },
+    up: () => {
+      stopAutoCycle();
+      updateSelection(wrapStep(-1));
+      return false;
+    },
+    down: () => {
+      stopAutoCycle();
+      updateSelection(wrapStep(1));
+      return false;
+    },
+    // The free screen arrives only after fetchPanes, so the keys after `f`
+    // in this read would act on the agents it is leaving.
+    screen: () => {
+      stopAutoCycle();
+      toggleScreen();
+      return true;
+    },
+    preview: () => {
+      if (derivedRows.length > 0) {
+        const shown = previewClosed();
+        if (!shown) stopAutoCycle();
+        ui.set({ previewOverride: shown });
+        onPreviewChange?.(shown);
+      }
+      return false;
+    },
+    nextWait: () => {
+      stopAutoCycle();
+      // With the labels earlier keys of this read wrote, which the rows of
+      // this render do not hold yet.
+      updateSelection((cur, rows) =>
+        nextWaitingIndex(
+          rows.map((row) => ({ ...row, userLabel: labelOf(row) })),
+          cur,
+        )
+      );
+      return false;
+    },
+    auto: () => {
+      if (ui.get().autoRemaining !== null) {
+        stopAutoCycle();
+        return false;
+      }
+      // Not through onPreviewChange: the preview choice the popup keeps is
+      // the one made with `p`, and `a` is forgotten with the popup.
+      ui.set({
+        autoRemaining: AUTO_CYCLE_SECONDS,
+        ...(previewClosed() ? { previewOverride: true } : {}),
+      });
+      return false;
+    },
+    filter: () => {
+      labeledInFilter.current.clear();
+      ui.set((s) => ({ filterEnabled: !s.filterEnabled }));
+      return false;
+    },
+    labelNext: () => stepSelectedLabel(1),
+    labelPrev: () => stepSelectedLabel(-1),
+    // The counterpart to `m`'s cycle: back to no label.
+    labelClear: () => {
+      const target = derivedRows[currentIndex()];
+      if (target) writeUserLabel(target.paneId, "", target.sessionId);
+      return false;
+    },
+  };
+  const dispatch = (input: string, key: KeyFlags): boolean => {
+    const action = keyActionFor(input, key);
+    if (action === null || !KEYMAP[action].on[ui.get().screen]) return false;
+    return handlers[action]();
+  };
+
   const handleMouse = (mouse: MouseReport) => {
     if (derivedRows.length === 0) return;
     const geometry = geometryNow();
@@ -1875,7 +2151,7 @@ function App({
     if (hit === null) return;
     const target = derivedRows[hit];
     if (mouse.button === MOUSE_LEFT) {
-      if (hit === live.current.index) {
+      if (hit === currentIndex()) {
         onSelect(target);
         if (surface.onJump === "close") exit();
       } else {
@@ -1883,129 +2159,11 @@ function App({
         selectIndex(hit);
       }
     } else if (mouse.button === MOUSE_RIGHT) {
-      // A free window has no label to step, so the click would only move the
-      // selection.
-      if (screenRef.current === "free") return;
+      // Where `m` does nothing, the click would only move the selection.
+      if (!KEYMAP.labelNext.on[ui.get().screen]) return;
       selectIndex(hit);
       stepUserLabel(target, 1);
     }
-  };
-
-  // From the label the last press left rather than the row's: a second press in
-  // the same stdin read would otherwise step from the same label again.
-  const labelOf = (row: PaneRow) =>
-    labelWithPending(row, pendingLabelWrites.current.get(row.paneId));
-  const stepUserLabel = (target: PaneRow, step: 1 | -1) => {
-    writeUserLabel(
-      target.paneId,
-      nextUserLabel(labelOf(target), step),
-      target.sessionId,
-    );
-  };
-
-  // Pick rather than a structural literal, so an Ink rename fails the build
-  // here instead of silently never matching. Returns true when the rest of a
-  // burst must not be acted on: Agentower is closing or changing screens.
-  const dispatch = (
-    input: string,
-    key: Pick<
-      Key,
-      "escape" | "return" | "upArrow" | "downArrow" | "leftArrow" | "rightArrow"
-    >,
-  ): boolean => {
-    // A stray Escape must not take down a surface meant to stay on screen.
-    if (input === "q" || (key.escape && surface.escapeCloses)) {
-      onSelect(null);
-      exit();
-      return true;
-    }
-    if (key.escape) return false;
-    if (key.return || input === "\r" || input === "\n") {
-      onSelect(
-        enterTarget(
-          derivedRows,
-          live.current.index,
-          autoMove.current,
-          Date.now(),
-        ),
-      );
-      if (surface.onJump !== "close") return false;
-      exit();
-      return true;
-    }
-    if (key.upArrow || input === "k") {
-      stopAutoCycle();
-      updateSelection(wrapStep(-1));
-    }
-    if (key.downArrow || input === "j") {
-      stopAutoCycle();
-      updateSelection(wrapStep(1));
-    }
-    if (input === "f") {
-      stopAutoCycle();
-      toggleScreen();
-      // The free screen arrives only after fetchPanes, so the keys after `f`
-      // in this read would act on the agents it is leaving.
-      return true;
-    }
-    if (input === "p") {
-      if (derivedRows.length > 0) {
-        const shown = !geometryNow(live.current.previewOverride).previewShown;
-        if (!shown) stopAutoCycle();
-        overridePreview(shown);
-        onPreviewChange?.(shown);
-      }
-      return false;
-    }
-    // The keys below act on an agent's state, which a free window lacks.
-    if (screenRef.current === "free") return false;
-    if (input === "n") {
-      stopAutoCycle();
-      // With the labels earlier keys of this read wrote, which the rows of
-      // this render do not hold yet.
-      updateSelection((cur, rows) =>
-        nextWaitingIndex(
-          rows.map((row) => ({ ...row, userLabel: labelOf(row) })),
-          cur,
-        )
-      );
-      return false;
-    }
-    if (input === "a") {
-      // The ref, not `autoCycle`, which stays this render's value for the
-      // rest of the read.
-      if (autoOn.current) {
-        stopAutoCycle();
-        return false;
-      }
-      // Not through onPreviewChange: the preview choice the popup keeps is
-      // the one made with `p`, and `a` is forgotten with the popup.
-      if (!geometryNow(live.current.previewOverride).previewShown) {
-        overridePreview(true);
-      }
-      autoOn.current = true;
-      setAutoRemaining(AUTO_CYCLE_SECONDS);
-      return false;
-    }
-    if (input === "w") {
-      labeledInFilter.current.clear();
-      setFilterEnabled((v: boolean) => !v);
-      return false;
-    }
-    if (input === "m" || key.rightArrow || key.leftArrow) {
-      // Cycle the user-defined label on the currently selected pane.
-      // writeUserLabel applies an optimistic local update + tmux write.
-      const target = derivedRows[live.current.index];
-      if (target) stepUserLabel(target, key.leftArrow ? -1 : 1);
-      return false;
-    }
-    if (input === "M") {
-      // Reset user label to none (counterpart to m's cycle).
-      const target = derivedRows[live.current.index];
-      if (target) writeUserLabel(target.paneId, "", target.sessionId);
-      return false;
-    }
-    return false;
   };
 
   useInput((chunk, key) => {
@@ -2026,8 +2184,7 @@ function App({
     if (prefixPending.current) {
       prefixPending.current = false;
       if (input === "e") {
-        onSelect(null);
-        exit();
+        close();
         return;
       }
     } else if (key.ctrl && input === prefixKey) {
@@ -2056,135 +2213,59 @@ function App({
     agents: rows.length,
     shown: derivedRows.length,
   });
-  const current = derivedRows[index];
-  const totalCols = size.columns;
   // A frame exactly as tall as the terminal is fine, but one TALLER is not:
   // Ink falls back to clearing the whole terminal between frames once the
   // output overflows the viewport, which inside a tmux popup blanks and
   // repaints every cell on each tick. Ink clips output to the root box height,
-  // so pinning the root to totalRows is what keeps overflow impossible.
-  const totalRows = size.rows;
-  const {
-    stacked,
-    listWidth,
-    previewWidth,
-    topRows,
-    bodyHeight,
-    previewRows,
-    previewShown,
-    view,
-  } = geometryNow();
-  const usageHeight = usageCardRows(usages);
-  const usageVisible = previewWidth > 0 && previewRows > 0 &&
-    showUsageCard(usages, previewRows, previewShown);
-  listOffset.current = view.offset;
-  const previewHeight = previewRows - (usageVisible ? usageHeight : 0);
-  // The empty message takes the whole body, so no row is drawn beside it: a
-  // stale tmuxError next to rows a later read found would stack both past
-  // bodyHeight, and Yoga would shrink them into each other.
+  // so pinning the root to the terminal's rows is what keeps overflow
+  // impossible.
+  const geometry = geometryNow();
+  listOffset.current = geometry.view.offset;
   const listBody = (
-    <Box flexDirection="column" height={bodyHeight} marginTop={topRows}>
-      {empty && (
-        <EmptyState
-          message={empty}
-          width={listWidth}
-          height={bodyHeight}
-        />
-      )}
-      {!empty && view.scrolling && (
-        <Text color={DOGRUN.muted}>
-          {view.above > 0 ? `  ↑ ${view.above} more` : " "}
-        </Text>
-      )}
-      <Box flexDirection="column">
-        {empty ? null : screen === "free"
-          ? free
-            .slice(view.offset, view.offset + view.count)
-            .map((entry: FreeWindow, i: number) => (
-              <FreeWindowLine
-                key={entry.row.paneId}
-                entry={entry}
-                dirty={dirty.get(entry.row.currentPath)}
-                now={now}
-                selected={view.offset + i === index}
-                listWidth={listWidth}
-              />
-            ))
-          : derivedRows
-            .slice(view.offset, view.offset + view.count)
-            .map((row: PaneRow, i: number) => {
-              const withSummary = {
-                ...row,
-                sessionSummary:
-                  summaries.get(`${row.agent}/${row.sessionId}`) ?? undefined,
-              };
-              return (
-                <surface.RowLine
-                  key={row.paneId}
-                  row={withSummary}
-                  selected={view.offset + i === index}
-                  taskProgress={taskProgressMap.get(row.paneId) ?? null}
-                  listWidth={listWidth}
-                />
-              );
-            })}
-      </Box>
-      {!empty && view.scrolling && (
-        <Text color={DOGRUN.muted}>
-          {view.below > 0 ? `  ↓ ${view.below} more` : " "}
-        </Text>
-      )}
-    </Box>
+    <ListBody
+      empty={empty}
+      geometry={geometry}
+      screen={screen}
+      rows={derivedRows}
+      free={free}
+      dirty={dirty}
+      summaries={summaries}
+      taskProgress={taskProgress}
+      index={index}
+      now={now}
+      RowLine={surface.RowLine}
+    />
   );
   const hintBar = (
     <HintBar
       filterEnabled={filterEnabled}
-      autoRemaining={screen === "agents" ? autoRemaining : null}
+      autoRemaining={KEYMAP.auto.on[screen] ? ui.get().autoRemaining : null}
       screen={screen}
       empty={empty !== null}
-      width={listWidth}
+      width={geometry.listWidth}
     />
   );
-  const previewCard = previewShown ? current : undefined;
-  // Preview's inner height floors at 3 rows, so a zero-row area must not draw
-  // it at all or the card would push the frame past totalRows.
-  const previewArea = previewWidth > 0 && previewRows > 0 &&
-    (previewCard || usageVisible) && (
-    <Box
-      marginLeft={stacked ? 0 : PREVIEW_GUTTER}
-      marginTop={stacked ? STACK_GUTTER : topRows}
-      flexDirection="column"
-      justifyContent="flex-end"
-      height={previewRows}
-    >
-      {previewCard && (
-        <Preview
-          row={previewCard}
-          initial={initialPreview}
-          width={previewWidth}
-          height={previewHeight}
-          footer={screen === "agents"
-            ? previewFooterTokens(previewCard, {
-              now,
-              stale: prCache !== null && prCacheStale(prCache, now),
-              budget: previewWidth - CARD_CHROME_COLS - 2,
-            })
-            : undefined}
-        />
-      )}
-      {usageVisible && (
-        <UsageCard
-          usages={usages}
-          now={now}
-          width={previewWidth}
-        />
-      )}
-    </Box>
+  const previewArea = (
+    <PreviewColumn
+      geometry={geometry}
+      row={geometry.previewShown ? derivedRows[index] : undefined}
+      usages={usages}
+      initialPreview={initialPreview}
+      now={now}
+      footer={(row) =>
+        SCREENS[screen].footer
+          ? previewFooterTokens(row, {
+            now,
+            stale: prCache !== null && prCacheStale(prCache, now),
+            budget: geometry.previewWidth - CARD_CHROME_COLS - 2,
+          })
+          : undefined}
+    />
   );
 
-  if (stacked) {
+  if (geometry.stacked) {
     return (
-      <Box flexDirection="column" width={totalCols} height={totalRows}>
+      <Box flexDirection="column" width={size.columns} height={size.rows}>
         {listBody}
         {previewArea}
         {hintBar}
@@ -2192,8 +2273,8 @@ function App({
     );
   }
   return (
-    <Box flexDirection="row" width={totalCols} height={totalRows}>
-      <Box flexDirection="column" width={listWidth}>
+    <Box flexDirection="row" width={size.columns} height={size.rows}>
+      <Box flexDirection="column" width={geometry.listWidth}>
         {listBody}
         {hintBar}
       </Box>
@@ -2306,11 +2387,15 @@ export async function main(): Promise<void> {
   process.stdout.write(MOUSE_REPORTING_ON);
   const { waitUntilExit } = render(
     <App
-      initialRows={rows}
-      initialTmuxError={tmuxError}
+      initial={{
+        rows,
+        tmuxError,
+        free: [],
+        taskProgress: initialTaskProgress,
+        usages,
+        prCache,
+      }}
       initialSelectedPaneId={initialSelectedPaneId}
-      initialTaskProgress={initialTaskProgress}
-      initialUsages={usages}
       prefixKey={prefixKey}
       surface={surface}
       onSelect={onSelect}
@@ -2318,7 +2403,6 @@ export async function main(): Promise<void> {
       onPreviewChange={onPreviewChange}
       clientTty={clientTty}
       initialClientPane={clientPane}
-      initialPrCache={prCache}
       initialPreview={initialPreview}
       labelWrites={labelWrites}
     />,

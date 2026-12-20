@@ -36,6 +36,12 @@ import {
 import { sliceToCells, stringCells, truncateToCells } from "./cell_width.ts";
 import { osc8, pullUrl, truncateLinked } from "./issue_links.ts";
 import {
+  hintKeys,
+  type HintState,
+  type ListScreen,
+  SCREENS,
+} from "./keymap.ts";
+import {
   type AgentUsage,
   isWindowExpired,
   type UsageWindow,
@@ -579,10 +585,6 @@ export const SidebarRowLine: React.FC<RowLineProps> = (
 
 // --- FreeWindowLine ---
 
-// "agents" lists the panes an agent runs in; "free" lists the tmux windows
-// none runs in.
-export type ListScreen = "agents" | "free";
-
 // What `git status` said about a free window's directory. "pending" until the
 // check returns; "unknown" when it failed or timed out, so that once the check
 // is back a blank mark never stands for a tree nobody could read.
@@ -1070,41 +1072,17 @@ export function chipTokens(
   ];
 }
 
-export interface HintState {
-  filterEnabled: boolean;
-  // Seconds until the auto-cycle's next move, or null while it is off.
-  autoRemaining: number | null;
-  screen: ListScreen;
-  empty: boolean;
-}
-
 // The bottom row: a pill naming the view when it is not the plain agent list
-// (the wait/idle filter, or the free windows), then each key as a chip
-// followed by what it does. Enter, j / k and q are left out: every list moves
-// and closes that way, and spending the row on them cut `p` and `a` off the
-// popup's list beside an open preview. An empty list keeps only the keys that
-// still act. A row wider than `width` is drawn compact, which fits all six
-// keys in the 48-column sidebar; whatever still does not fit is dropped whole
-// from the right, so the order is the priority.
-export function hintTokens(
-  { filterEnabled, autoRemaining, screen, empty }: HintState,
-  width = Infinity,
-): UsageToken[] {
-  const clear: [string, string][] = filterEnabled ? [["w", "clear"]] : [];
-  const preview: [string, string][] = empty ? [] : [["p", "preview"]];
-  const keys: [string, string][] = screen === "free"
-    ? [["f", "agents"], ...preview]
-    : empty
-    ? [...clear, ["f", "free"]]
-    : [
-      ["n", "next wait"],
-      ["w", filterEnabled ? "clear" : "filter"],
-      ["f", "free"],
-      ["m", "label"],
-      ...preview,
-      ["a", autoRemaining === null ? "auto" : "stop"],
-    ];
-  const pills = screen === "free" ? [" free windows "] : [
+// (the wait/idle filter, or the free windows), then each key KEYMAP names, as
+// a chip followed by what it does; spending the row on Enter, j / k and q cut
+// `p` and `a` off the popup's list beside an open preview. A row wider than
+// `width` is drawn compact, which fits all six keys in the 48-column sidebar;
+// whatever still does not fit is dropped whole from the right.
+export function hintTokens(state: HintState, width = Infinity): UsageToken[] {
+  const { filterEnabled, autoRemaining, screen } = state;
+  const keys = hintKeys(state);
+  const pill = SCREENS[screen].pill;
+  const pills = pill !== null ? [pill] : [
     ...(autoRemaining === null ? [] : [` auto ${autoRemaining}s `]),
     ...(filterEnabled ? [" wait/idle "] : []),
   ];
@@ -1115,7 +1093,7 @@ export function hintTokens(
     ...pillGroups,
     ...keys.map(([key, label]) => [
       ...chipTokens(key, DOGRUN.accent, DOGRUN.bgChip),
-      { text: " " + label, color: DOGRUN.fgDim },
+      { text: " " + label.full, color: DOGRUN.fgDim },
     ]),
   ];
   // The key on its chip colour without the rounded caps, one-word labels,
@@ -1124,10 +1102,7 @@ export function hintTokens(
     ...pillGroups,
     ...keys.map(([key, label]) => [
       { text: key, color: DOGRUN.accent, backgroundColor: DOGRUN.bgChip },
-      {
-        text: " " + (label === "next wait" ? "wait" : label),
-        color: DOGRUN.fgDim,
-      },
+      { text: " " + (label.compact ?? label.full), color: DOGRUN.fgDim },
     ]),
   ];
   const cells = (ts: UsageToken[]) =>

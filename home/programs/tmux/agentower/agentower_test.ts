@@ -11,7 +11,6 @@ import {
   clientPaneOf,
   enterTarget,
   inListArea,
-  isKeyBurst,
   isLivePaneCommand,
   labelWithPending,
   listGeometry,
@@ -30,6 +29,7 @@ import {
   parsePreviewOption,
   parseRow,
   type PendingLabel,
+  previewStack,
   readAllAgentUsage,
   readTaskProgress,
   readTaskProgressForRow,
@@ -45,7 +45,6 @@ import {
   DOGRUN,
   emptyMessage,
   ENTER_ICON,
-  type HintState,
   hintTokens,
   previewFooterTokens,
   prMark,
@@ -58,6 +57,7 @@ import {
 import type { AgentUsage } from "../shared/agent-usage.ts";
 import { stringCells } from "./cell_width.ts";
 import { agentowerMode, SURFACES } from "./surface.ts";
+import { type HintState, isKeyBurst } from "./keymap.ts";
 import {
   expireBackground,
   type FreeWindow,
@@ -1048,6 +1048,22 @@ test("showUsageCard: a shown preview keeps 8 rows under the card", () => {
 test("showUsageCard: a closed preview leaves the column to the card alone", () => {
   assertEquals(showUsageCard([mkUsage("claude")], 3, false), true);
   assertEquals(showUsageCard([mkUsage("claude")], 2, false), false);
+});
+
+test("previewStack: the Usage card takes its rows from the preview under it", () => {
+  const usages = [mkUsage("claude")];
+  const column = { previewWidth: 60, previewRows: 20, previewShown: true };
+  const shown = previewStack(column, usages);
+  assertEquals(shown.usageVisible, true);
+  assertEquals(shown.previewHeight, 20 - usageCardRows(usages));
+  assertEquals(previewStack(column, []), {
+    usageVisible: false,
+    previewHeight: 20,
+  });
+  assertEquals(previewStack({ ...column, previewWidth: 0 }, usages), {
+    usageVisible: false,
+    previewHeight: 20,
+  });
 });
 
 test("bodyHeightFor: a top blank row plus the key-hint bar and its margin take three rows", () => {
