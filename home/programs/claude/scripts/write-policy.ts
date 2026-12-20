@@ -29,10 +29,9 @@ const FIXTURE_DIR =
 const FIXTURE_NAME = /(_test\.|\.test\.|\.spec\.)/;
 
 export const SKILL_HINT = [
-  "[skill-design] This edit touches a skill. Two points from skill-design matter at edit time:",
-  "- The description is paid in every session's skill listing: in one or two sentences, most under 250 characters, say what the skill does and when to use it, front-loading the task and the domain's nouns, with no trigger-phrase list, list of what the body covers, workflow summary, or exclusion sentence.",
-  "- The body states principles with their reasons; fixed steps, stage tables, and reply templates belong only where one order is safe (destructive operations, strings a script parses). A rule that must hold every time goes in a script or hook, not prose.",
-  "When creating or restructuring a skill, load the skill-design skill: it holds the platform limits, the lessons behind these points, and how to compare a skill against a baseline.",
+  "[skill-design] This edit touches a skill. Load the `skill-design` skill before continuing if you have not read it in this session.",
+  "- Body: pass goals, constraints, verification, and reasons (Why)—not step-by-step recipes; cut scaffolding whose reason no longer holds, and keep env/path/privacy guards unless code covers every agent path.",
+  "- Frontmatter: keep `description` under ~250 chars as pure routing (task + domain nouns, no workflow summary or implementation names); use `[arg]`, not `<arg>`, and keep `argument-hint` where args apply.",
 ].join("\n");
 
 type HookInput = {
