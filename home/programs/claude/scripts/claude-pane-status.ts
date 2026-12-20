@@ -10,6 +10,7 @@
 // session when the log destination is unavailable.
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:os";
 import { text } from "node:stream/consumers";
 import { isEmbedded } from "../../tmux/shared/agent-presence.ts";
@@ -85,6 +86,12 @@ export interface PaneState {
   // @pane_permission_agents mirror: pipe-sep agent ids ("main" for the main
   // thread) whose permission dialog is open, "" = none.
   permissionAgents: string;
+  // @pane_schedule_prompts mirror: pipe-sep digests of the prompts the
+  // session's crons and /loop wakeups fire with, as the last Stop listed them.
+  schedulePrompts: string;
+  // @pane_user_turn mirror: the turn now running or last ended was started by
+  // the user's own prompt and armed no schedule.
+  userTurn: boolean;
 }
 
 // --- Constants ---
@@ -113,12 +120,18 @@ const STALE_AT_SESSION_START = [
   "@pane_background",
   "@pane_background_until",
   "@pane_permission_agents",
+  "@pane_schedule_prompts",
+  "@pane_user_turn",
 ] as const satisfies readonly PaneOptionKey[];
 
 // Prompts Claude Code submits on its own: a background task reporting back, a
 // message from another agent or teammate.
 const SELF_RESUME_RE =
   /^\s*<(?:task-notification|agent-message|teammate-message)\b/;
+
+// Tools that arm a schedule which resumes Claude on its own. A user turn that
+// calls one is asking for that wait, so its crons count.
+const SCHEDULE_TOOLS = new Set(["CronCreate", "ScheduleWakeup"]);
 
 // Tools that pause for user input. PreToolUse for these flips status to
 // "waiting" so Agentower no longer shows "run" while the agent is paused.
@@ -382,10 +395,19 @@ export interface BackgroundDecision {
   startedAtSec?: number;
 }
 
+// What started the turn that just ended. A cron or /loop wakeup left armed
+// while the user asks something else does not make the answer theirs to wait
+// on: it resumes Claude later, but the reply is for the user now.
+export interface TurnOrigin {
+  userTurn: boolean;
+}
+const NOT_USER_TURN: TurnOrigin = { userTurn: false };
+
 export function backgroundDecisions(
   data: HookData,
   probe: BackgroundProbe,
   nowSec: number,
+  turn: TurnOrigin = NOT_USER_TURN,
 ): BackgroundDecision[] {
   const tasks = Array.isArray(data.background_tasks)
     ? data.background_tasks
@@ -446,7 +468,9 @@ export function backgroundDecisions(
     const id = str(cron.id);
     const base = { id, kind: "cron", status: "" };
     const next = probe.cronNextSec.get(id);
-    if (next === undefined) {
+    if (turn.userTurn) {
+      out.push({ ...base, counted: false, why: "user's turn", untilSec: null });
+    } else if (next === undefined) {
       out.push({
         ...base,
         counted: true,
@@ -476,8 +500,9 @@ export function backgroundWait(
   data: HookData,
   probe: BackgroundProbe,
   nowSec: number,
+  turn: TurnOrigin = NOT_USER_TURN,
 ): { summary: string; untilSec: number | null } | null {
-  const counted = backgroundDecisions(data, probe, nowSec).filter((d) =>
+  const counted = backgroundDecisions(data, probe, nowSec, turn).filter((d) =>
     d.counted
   );
   if (counted.length === 0) return null;
@@ -488,6 +513,36 @@ export function backgroundWait(
     summary: [...counts].map(([label, n]) => `${label} ${n}`).join(" · "),
     untilSec: limits.includes(null) ? null : Math.max(...limits as number[]),
   };
+}
+
+// Cron prompts are kept as digests: a prompt can hold the `|` that separates
+// them, and newlines, and run long.
+export function promptDigest(prompt: string): string {
+  return createHash("sha256").update(prompt.trim()).digest("hex").slice(0, 16);
+}
+
+// The prompts the session's crons and /loop wakeups will fire with, for
+// UserPromptSubmit to tell their turns from the user's.
+export function schedulePromptsOp(data: HookData): Op {
+  const crons = Array.isArray(data.session_crons) ? data.session_crons : [];
+  const digests = new Set<string>();
+  for (const raw of crons) {
+    if (!raw || typeof raw !== "object") continue;
+    const prompt = str((raw as Record<string, unknown>).prompt);
+    if (prompt.trim()) digests.add(promptDigest(prompt));
+  }
+  return digests.size
+    ? {
+      kind: "set",
+      key: "@pane_schedule_prompts",
+      value: [...digests].join("|"),
+    }
+    : { kind: "unset", key: "@pane_schedule_prompts" };
+}
+
+function firesSchedule(state: PaneState, prompt: string): boolean {
+  return state.schedulePrompts !== "" &&
+    state.schedulePrompts.split("|").includes(promptDigest(prompt));
 }
 
 export function inBackgroundWait(state: PaneState): boolean {
@@ -505,7 +560,7 @@ function refreshBackgroundOps(
   nowSec: number,
 ): Op[] {
   if (!inBackgroundWait(state)) return [];
-  const wait = backgroundWait(data, probe, nowSec);
+  const wait = backgroundWait(data, probe, nowSec, state);
   if (!wait) return [];
   return [
     { kind: "set", key: "@pane_background", value: wait.summary },
@@ -762,14 +817,20 @@ function statusEventOps(
           { kind: "unset", key: "@pane_background_until" },
           { kind: "unset", key: "@pane_wait_reason" },
         ];
-        // A finished background task or another agent's message resumes the
-        // turn through this event too; the row keeps the user's own prompt
-        // and the time it was sent.
-        if (SELF_RESUME_RE.test(str(data.prompt))) {
+        // A finished background task, another agent's message, or a cron or
+        // /loop wakeup firing resumes the turn through this event too; the
+        // row keeps the user's own prompt and the time it was sent. A wakeup
+        // carries nothing that tells it from a typed prompt, so it is known
+        // by the prompt the last Stop listed for it.
+        if (
+          SELF_RESUME_RE.test(str(data.prompt)) ||
+          firesSchedule(state, str(data.prompt))
+        ) {
           return [
             { kind: "set", key: "@pane_status", value: "running" },
             { kind: "set", key: "@pane_last_activity_at", value: now },
             { kind: "unset", key: "@pane_main_stopped" },
+            { kind: "unset", key: "@pane_user_turn" },
             ...endWait,
           ];
         }
@@ -780,6 +841,7 @@ function statusEventOps(
           // New main invocation — clear any pending main-stopped marker so
           // the next SubagentStop does not spuriously flip us to idle.
           { kind: "unset", key: "@pane_main_stopped" },
+          { kind: "set", key: "@pane_user_turn", value: "1" },
         ];
         if (prompt) {
           ops.push({ kind: "set", key: "@pane_prompt", value: prompt });
@@ -788,10 +850,11 @@ function statusEventOps(
       }
 
       case "Stop": {
-        const wait = backgroundWait(data, probe, nowSec);
+        const wait = backgroundWait(data, probe, nowSec, state);
         const endWait: Op[] = [
           { kind: "unset", key: "@pane_background" },
           { kind: "unset", key: "@pane_background_until" },
+          schedulePromptsOp(data),
         ];
         // Work left running does not answer the question. The reason is one
         // subagent activity cannot turn back to running, and no main_stopped
@@ -823,6 +886,7 @@ function statusEventOps(
                 key: "@pane_background_until",
                 value: String(wait.untilSec),
               },
+            schedulePromptsOp(data),
           ];
         }
         if (count(state.subagents) > 0) {
@@ -980,8 +1044,12 @@ function statusEventOps(
             value: String(Math.floor(Date.now() / 1000)),
           },
         ];
+        const scheduleOps: Op[] = isMain && SCHEDULE_TOOLS.has(toolName)
+          ? [{ kind: "unset", key: "@pane_user_turn" }]
+          : [];
         return [
           ...statusOps,
+          ...scheduleOps,
           ...toolStartOps({ tool: toolName, subject: subject || undefined }),
         ];
       }
@@ -1553,6 +1621,8 @@ export function paneStateFrom(showOptionsOutput: string): PaneState {
     background: get("@pane_background"),
     backgroundUntil: get("@pane_background_until"),
     permissionAgents: get("@pane_permission_agents"),
+    schedulePrompts: get("@pane_schedule_prompts"),
+    userTurn: get("@pane_user_turn") === "1",
   };
 }
 
@@ -1702,6 +1772,7 @@ async function main(): Promise<void> {
         hookData,
         probe,
         Math.floor(Date.now() / 1000),
+        state,
       );
     }
     const ops = eventToOps(ctx.argv_event, hookData, state, probe ?? NO_PROBE);
