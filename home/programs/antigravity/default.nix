@@ -11,16 +11,21 @@ let
   paneStatus = dotfiles.pathHere ./scripts "agy-pane-status.ts";
   vocab = dotfiles.pathHere ../agents/scripts "vocab.ts";
   memo = dotfiles.pathHere ./scripts "agy-memo.ts";
-  handler = script: event: {
+  hook = timeout: script: event: {
     type = "command";
     command = "${lib.escapeShellArg script} ${event}";
-    timeout = 5;
+    inherit timeout;
   };
+  handler = hook 5;
+  # The pane writer can wait up to six seconds for the pane lock under
+  # parallel tool calls and subagents, and five seconds already ran out
+  # under load.
+  paneHandler = hook 15 paneStatus;
   # agy reads tool events as matcher groups and the other events as flat lists.
   grouped = event: [
     {
       matcher = "*";
-      hooks = [ (handler paneStatus event) ];
+      hooks = [ (paneHandler event) ];
     }
   ];
 
@@ -136,11 +141,11 @@ in
 {
   home.file.".gemini/config/hooks.json".text = builtins.toJSON {
     agentower = {
-      SessionStart = [ (handler paneStatus "SessionStart") ];
-      PreInvocation = [ (handler paneStatus "PreInvocation") ];
+      SessionStart = [ (paneHandler "SessionStart") ];
+      PreInvocation = [ (paneHandler "PreInvocation") ];
       PreToolUse = grouped "PreToolUse";
       PostToolUse = grouped "PostToolUse";
-      Stop = [ (handler paneStatus "Stop") ];
+      Stop = [ (paneHandler "Stop") ];
     };
     vocab.SessionStart = [ (handler vocab "hook agy") ];
     memo.Stop = [ (handler memo "Stop") ];

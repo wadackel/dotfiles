@@ -10,24 +10,32 @@
 // session when the log destination is unavailable.
 
 import { spawn } from "node:child_process";
-import { appendFile, mkdir, rename, stat } from "node:fs/promises";
 import { constants } from "node:os";
 import { text } from "node:stream/consumers";
-import { run } from "../../agents/lib/proc.ts";
+import { isEmbedded } from "../../tmux/shared/agent-presence.ts";
 import {
-  isEmbedded,
-  parsePsLine,
-  type PsRow,
-} from "../../tmux/shared/agent-presence.ts";
+  appendJsonlLog,
+  lockAndShowOptions,
+  type LockResult,
+  parseShowOptions,
+  processTableParents,
+  unlockArgs as sharedUnlockArgs,
+} from "../../tmux/shared/pane-writer-io.ts";
 import {
   ALL_PANE_OPTIONS_FOR_CLAUDE,
+  appendSubagent,
+  asksUser,
   chainSetArgs,
+  count,
   formatToolError,
+  hasSubagent,
   maskPrompt,
   type Op,
   type PaneOptionKey,
   PROMPT_MAX_CHARS,
   promptStartTrio,
+  removeSubagent,
+  sanitizeListToken,
   SESSION_ID_RE,
   sessionStartBody,
   TOOL_SUBJECT_MAX_CHARS,
@@ -205,58 +213,6 @@ export function formatElapsed(sec: number): string {
   return `${Math.floor(s / 3600)}h`;
 }
 
-// `|` and `:` are reserved by the list encoding, so strip them from caller-
-// supplied values to keep the list parsable. Input comes from Claude Code hook
-// data, not user free-text, so collision is rare — defensive only.
-function sanitizeListToken(raw: string): string {
-  return raw.replace(/[|:]/g, "-");
-}
-
-// Same ":id" suffix convention as removeSubagent. Matching the full "Type:id"
-// entry instead would let SubagentStart and tool-event self-heal register the
-// same agent under different types (e.g. "Explore:a1" vs "subagent:a1"), and
-// removeSubagent only deletes one entry per id — the leftover would keep
-// count() > 0 and Stop deferring forever.
-export function hasSubagent(list: string, id: string): boolean {
-  if (!list || !id) return false;
-  const target = sanitizeListToken(id);
-  return list.split("|").some((e) => e.endsWith(`:${target}`));
-}
-
-// Append "Type:id" to a pipe-sep list. Returns the new list string.
-// Dedupe is id-based (see hasSubagent) so a sequential re-append — a
-// named agent re-Started under the same id, or SubagentStart arriving after
-// tool-event self-heal already registered the id — cannot double-register.
-export function appendSubagent(list: string, type: string, id: string): string {
-  if (hasSubagent(list, id)) return list;
-  const t = sanitizeListToken(type);
-  const i = sanitizeListToken(id);
-  const entry = `${t}:${i}`;
-  return list ? `${list}|${entry}` : entry;
-}
-
-// Remove the first entry matching id from a pipe-sep list.
-export function removeSubagent(list: string, id: string): string {
-  if (!list) return "";
-  const target = sanitizeListToken(id);
-  const entries = list.split("|");
-  const filtered: string[] = [];
-  let removed = false;
-  for (const e of entries) {
-    if (!removed && e.endsWith(`:${target}`)) {
-      removed = true;
-      continue;
-    }
-    filtered.push(e);
-  }
-  return filtered.join("|");
-}
-
-// Count entries in a pipe-sep list. Empty list = 0.
-export function count(list: string): number {
-  return list ? list.split("|").filter(Boolean).length : 0;
-}
-
 function str(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
@@ -408,11 +364,6 @@ function isArtifactWatch(task: Record<string, unknown>): boolean {
 function leftForUser(p: ShellProbe): boolean {
   return !p.headlessClient &&
     p.ports.some((port) => port < EPHEMERAL_PORT_FIRST);
-}
-
-// A question at the end of the turn wants the user even while work runs on.
-function asksUser(message: string): boolean {
-  return /[?？][\s*_`」』)）"'。]*$/.test(message);
 }
 
 // How one background task or cron was judged at Stop. It goes to the hook log
@@ -1330,8 +1281,6 @@ export function buildLogRecord(
   };
 }
 
-const LOG_MAX_BYTES = 10 * 1024 * 1024;
-
 function logPath(): string | null {
   const home = process.env.HOME;
   if (!home) return null;
@@ -1340,25 +1289,7 @@ function logPath(): string | null {
 
 async function writeLogRecord(record: LogRecord): Promise<void> {
   const path = logPath();
-  if (!path) return;
-  const dir = path.substring(0, path.lastIndexOf("/"));
-  try {
-    await mkdir(dir, { recursive: true });
-    // Rotate: when file exceeds cap, move current → .old (drops the older .old)
-    // so a single prior segment is retained for debugging.
-    try {
-      const info = await stat(path);
-      if (info.size > LOG_MAX_BYTES) {
-        await rename(path, `${path}.old`);
-      }
-    } catch {
-      // no existing file — append will create it
-    }
-    const line = JSON.stringify(record) + "\n";
-    await appendFile(path, line);
-  } catch {
-    // Log destination unavailable — hook must not fail because of this.
-  }
+  if (path) await appendJsonlLog(path, record);
 }
 
 // --- Process ancestry ---
@@ -1390,25 +1321,7 @@ function capture(
   });
 }
 
-// One `ps` for the whole table: a `ps -p` per ancestor cost a spawn per level
-// on every tool call.
-let psTable: Promise<Map<number, PsRow>> | undefined;
-
-async function fetchParent(pid: number): Promise<PsRow | null> {
-  psTable ??= capture("ps", ["-A", "-o", "pid=,ppid=,comm="], "stdout")
-    .then(({ code, output }) => {
-      const rows = new Map<number, PsRow>();
-      if (code !== 0) return rows;
-      for (const line of output.split("\n")) {
-        const m = line.trim().match(/^(\d+)\s+(.+)$/);
-        const row = m ? parsePsLine(m[2]) : null;
-        if (m && row) rows.set(Number(m[1]), row);
-      }
-      return rows;
-    })
-    .catch(() => new Map<number, PsRow>());
-  return (await psTable).get(pid) ?? null;
-}
+const fetchParent = processTableParents();
 
 // --- Background shells ---
 
@@ -1624,67 +1537,7 @@ async function tmuxRun(
   return { code, stderr: output.trim() };
 }
 
-const ESCAPES: Record<string, string> = {
-  n: "\n",
-  t: "\t",
-  r: "\r",
-  e: "\x1b",
-};
-
-/**
- * `tmux show-options -p` prints `@key value`, with the value bare, in double
- * quotes (\" \$ \\ escaped), in single quotes, or with control characters
- * as \n / \t / \ooo. Read in one call instead of one `show -pv` per key; a
- * `display -p '#{@key}'` would also be one call but falls back to window,
- * session and server options of the same name.
- */
-export function parseShowOptions(output: string): Map<string, string> {
-  const options = new Map<string, string>();
-  for (const line of output.split("\n")) {
-    const space = line.indexOf(" ");
-    if (space <= 0) continue;
-    const raw = line.slice(space + 1);
-    let value = "";
-    let quote: "'" | '"' | null = null;
-    for (let i = 0; i < raw.length; i++) {
-      const c = raw[i];
-      if (quote === "'") {
-        if (c === "'") quote = null;
-        else value += c;
-      } else if (c === "\\" && i + 1 < raw.length) {
-        const octal = raw.slice(i + 1, i + 4);
-        if (/^[0-7]{3}$/.test(octal)) {
-          value += String.fromCharCode(parseInt(octal, 8));
-          i += 3;
-        } else {
-          value += ESCAPES[raw[i + 1]] ?? raw[i + 1];
-          i += 1;
-        }
-      } else if (c === '"' || (c === "'" && quote === null)) {
-        quote = quote === c ? null : c;
-      } else {
-        value += c;
-      }
-    }
-    options.set(line.slice(0, space), value);
-  }
-  return options;
-}
-
-async function readPaneState(pane: string): Promise<PaneState> {
-  // A pane that has none of the options set prints nothing and exits 0;
-  // a non-zero exit with stderr is a real failure (pane gone, server down).
-  const { code, stdout, stderr } = await run(
-    "tmux",
-    ["show-options", "-p", "-t", pane],
-  );
-  if (code !== 0 && stderr.trim().length > 0) {
-    console.error(
-      `claude-pane-status: tmux show-options failed: ${stderr.trim()}`,
-    );
-  }
-  return paneStateFrom(stdout);
-}
+export { appendSubagent, count, hasSubagent, parseShowOptions, removeSubagent };
 
 export function paneStateFrom(showOptionsOutput: string): PaneState {
   const options = parseShowOptions(showOptionsOutput);
@@ -1705,122 +1558,24 @@ export function paneStateFrom(showOptionsOutput: string): PaneState {
 
 // --- Pane lock ---
 
-// Hooks of parallel subagents run at once, and each reads the options,
-// decides, and writes them back: unlocked, the later write undid the other's.
-// tmux holds the lock as an option `set -o` will not overwrite, so taking it
-// rides on the read and releasing it on the write; a lock file costs calls of
-// its own, and a killed holder of `wait-for -L` keeps it locked for good.
 // No `@pane_` prefix, so nothing that lists the pane's state sees it.
 export const LOCK_KEY = "@claude_pane_status_lock";
-// A holder is done in tens of milliseconds, a few hundred when it probes for
-// a SubagentStop during a background wait (a Stop probes before locking). A
-// holder a waiter has watched this long is stuck or a reused pid, and loses
-// the lock.
-const LOCK_WAIT_MS = 2000;
-// How often a waiter checks whether the holder is still alive.
-const LOCK_STALE_CHECK_MS = 200;
-// Past this a waiter goes ahead unlocked: the lock keeps changing hands, so
-// the pane is busy rather than stuck, and the hook must still end.
-const LOCK_GIVE_UP_MS = 3 * LOCK_WAIT_MS;
+const LOG_LABEL = "claude-pane-status";
 
-export type LockResult = "held" | "timeout" | "unavailable";
-
-export function lockReadArgs(pane: string, token: string): string[] {
-  return [
-    "set",
-    "-p",
-    "-o",
-    "-t",
-    pane,
-    LOCK_KEY,
-    token,
-    ";",
-    "show-options",
-    "-p",
-    "-t",
-    pane,
-  ];
-}
-
-// Releases the lock only while `holder` still holds it: a holder whose lock
-// a waiter broke must not release the next one's.
 export function unlockArgs(pane: string, holder: string): string[] {
-  return [
-    "if-shell",
-    "-t",
-    pane,
-    "-F",
-    `#{==:#{${LOCK_KEY}},${holder}}`,
-    `set -t ${pane} -p -u ${LOCK_KEY}`,
-  ];
-}
-
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as { code?: string }).code === "EPERM";
-  }
-}
-
-async function lockHolder(pane: string): Promise<string> {
-  const { code, stdout } = await run(
-    "tmux",
-    ["show-options", "-p", "-v", "-t", pane, LOCK_KEY],
-  );
-  const holder = stdout.trim();
-  return code === 0 && /^\d+$/.test(holder) ? holder : "";
+  return sharedUnlockArgs(LOCK_KEY, pane, holder);
 }
 
 async function lockAndReadState(
   pane: string,
 ): Promise<{ state: PaneState; lock: LockResult; waitedMs: number }> {
-  const start = Date.now();
-  let nextCheckMs = LOCK_STALE_CHECK_MS;
-  // The holder this waiter has watched, and since when. Breaking a live lock
-  // on the total wait instead let waiters queued behind one slow holder
-  // break each other's freshly taken locks in turn.
-  let watched = { holder: "", sinceMs: 0 };
-  for (;;) {
-    const { code, stdout, stderr } = await run(
-      "tmux",
-      lockReadArgs(pane, String(process.pid)),
-    );
-    const waitedMs = Date.now() - start;
-    if (code === 0) {
-      return { state: paneStateFrom(stdout), lock: "held", waitedMs };
-    }
-    // A gone pane or a stopped server fails the same call; the plain read
-    // reports it as it always has.
-    if (!stderr.includes("already set")) {
-      return {
-        state: await readPaneState(pane),
-        lock: "unavailable",
-        waitedMs,
-      };
-    }
-    if (waitedMs >= LOCK_GIVE_UP_MS) {
-      return { state: await readPaneState(pane), lock: "timeout", waitedMs };
-    }
-    if (waitedMs >= nextCheckMs) {
-      nextCheckMs = waitedMs + LOCK_STALE_CHECK_MS;
-      const holder = await lockHolder(pane);
-      if (holder !== watched.holder) watched = { holder, sinceMs: waitedMs };
-      // A hook killed while it held the lock (Claude Code's hook timeout)
-      // leaves it set.
-      if (
-        holder &&
-        (!processAlive(Number(holder)) ||
-          waitedMs - watched.sinceMs >= LOCK_WAIT_MS)
-      ) {
-        await tmuxRun(unlockArgs(pane, holder));
-      }
-    }
-    await new Promise((r) => setTimeout(r, 5 + Math.random() * 15));
-  }
+  const { output, lock, waitedMs } = await lockAndShowOptions({
+    key: LOCK_KEY,
+    pane,
+    label: LOG_LABEL,
+  });
+  return { state: paneStateFrom(output), lock, waitedMs };
 }
-
 // With `unlock`, the lock is released in the same call; a failed call stops
 // before the release, so the caller releases it on its own then.
 async function applyOps(

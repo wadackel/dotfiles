@@ -127,6 +127,9 @@ export const ALL_PANE_OPTIONS_FOR_AGY = [
   "@pane_last_tool_subject",
   "@pane_last_tool_error",
   "@pane_last_activity_at",
+  "@pane_subagents",
+  "@pane_background",
+  "@pane_last_edit_file",
 ] as const satisfies readonly PaneOptionKey[];
 
 // Keys that belong to claude only. codex resume path uses
@@ -178,6 +181,65 @@ export const TOOL_ERROR_MAX_CHARS = 40;
 // the `sessionId = "../something"` directory traversal class at every
 // boundary that consumes it (writer selfHealOps + Agentower reader).
 export const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+// --- @pane_subagents list ---
+
+// `|` and `:` are reserved by the list encoding, so strip them from caller-
+// supplied values to keep the list parsable. Input comes from agent hook data,
+// not user free-text, so collision is rare — defensive only.
+export function sanitizeListToken(raw: string): string {
+  return raw.replace(/[|:]/g, "-");
+}
+
+// Same ":id" suffix convention as removeSubagent. Matching the full "Type:id"
+// entry instead would let SubagentStart and tool-event self-heal register the
+// same agent under different types (e.g. "Explore:a1" vs "subagent:a1"), and
+// removeSubagent only deletes one entry per id — the leftover would keep
+// count() > 0 and Stop deferring forever.
+export function hasSubagent(list: string, id: string): boolean {
+  if (!list || !id) return false;
+  const target = sanitizeListToken(id);
+  return list.split("|").some((e) => e.endsWith(`:${target}`));
+}
+
+// Append "Type:id" to a pipe-sep list. Returns the new list string.
+// Dedupe is id-based (see hasSubagent) so a sequential re-append — a
+// named agent re-Started under the same id, or SubagentStart arriving after
+// tool-event self-heal already registered the id — cannot double-register.
+export function appendSubagent(list: string, type: string, id: string): string {
+  if (hasSubagent(list, id)) return list;
+  const t = sanitizeListToken(type);
+  const i = sanitizeListToken(id);
+  const entry = `${t}:${i}`;
+  return list ? `${list}|${entry}` : entry;
+}
+
+// Remove the first entry matching id from a pipe-sep list.
+export function removeSubagent(list: string, id: string): string {
+  if (!list) return "";
+  const target = sanitizeListToken(id);
+  const entries = list.split("|");
+  const filtered: string[] = [];
+  let removed = false;
+  for (const e of entries) {
+    if (!removed && e.endsWith(`:${target}`)) {
+      removed = true;
+      continue;
+    }
+    filtered.push(e);
+  }
+  return filtered.join("|");
+}
+
+// Count entries in a pipe-sep list. Empty list = 0.
+export function count(list: string): number {
+  return list ? list.split("|").filter(Boolean).length : 0;
+}
+
+// A question at the end of the turn wants the user even while work runs on.
+export function asksUser(message: string): boolean {
+  return /[?？][\s*_`」』)）"'。]*$/.test(message);
+}
 
 // --- Pure formatters ---
 

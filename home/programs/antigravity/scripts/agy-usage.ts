@@ -2,7 +2,8 @@
 
 // Writes agy's account quota to the agent-usage files Agentower's Usage card
 // reads, one file per quota group. agy-pane-status.ts starts it detached at
-// each Stop: `agy -p "/usage"` takes about five seconds, past the hook's limit.
+// each Stop: `agy -p "/usage"` takes about five seconds, and agy would wait on
+// a hook whose child kept its stdout.
 //
 // Not a custom statusLine, which Claude's writer uses: it would take over agy's
 // own status line. The headless /usage command reports both quota groups and
