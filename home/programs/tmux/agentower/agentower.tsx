@@ -100,9 +100,6 @@ import {
   type TaskProgress,
   UsageCard,
   usageCardRows,
-  usageLayout,
-  usageRowWidth,
-  usageStackedCardRows,
   type UsageToken,
 } from "./components.tsx";
 import {
@@ -156,29 +153,17 @@ const RESIZE_SETTLE_MS = 150;
 // preview is mostly opened for.
 const MIN_PREVIEW_CARD_ROWS = 8;
 
-// The Usage card sits under the preview, so it needs a preview column wide
-// enough for a bar-less row (42 cells for the 5h / 7d labels). Anything
-// narrower would clip the columns the rows are laid out on.
-function usageFits(usages: AgentUsage[], previewWidth: number): boolean {
-  const inner = previewWidth - CARD_CHROME_COLS;
-  const layout = usageLayout(usages, inner);
-  return layout !== null && usageRowWidth(layout) <= inner;
-}
-
-// Rows the Usage card takes at `width`, or 0 when it does not fit there.
-function usageRowsFor(usages: AgentUsage[], width: number): number {
-  return usageFits(usages, width) ? usageCardRows(usages.length) : 0;
-}
-
-// Whether the preview sits beside or under the list, the Usage card must also
-// leave it its minimum.
+// No width gate: a row too wide for the card loses its tail, which beats
+// losing the card. Whether the preview sits beside or under the list, a shown
+// preview keeps its minimum; a closed one leaves the column to the card.
 export function showUsageCard(
   usages: AgentUsage[],
-  previewWidth: number,
   columnHeight: number,
+  previewShown: boolean,
 ): boolean {
-  return usageFits(usages, previewWidth) &&
-    columnHeight >= usageCardRows(usages.length) + MIN_PREVIEW_CARD_ROWS;
+  const rows = usageCardRows(usages);
+  return rows > 0 &&
+    columnHeight - rows >= (previewShown ? MIN_PREVIEW_CARD_ROWS : 0);
 }
 
 // Blank row above the list and the preview column, keeping the first card off
@@ -1874,9 +1859,7 @@ function App({
       total: derivedRows.length,
       selected: index,
       prevOffset: listOffset.current,
-      usageRows: sidebar
-        ? usageStackedCardRows(usages)
-        : usageRowsFor(usages, size.columns),
+      usageRows: usageCardRows(usages),
       previewOverride: override,
       sidebar,
     });
@@ -2096,18 +2079,9 @@ function App({
     previewShown,
     view,
   } = geometryNow();
-  // A stacked list with no preview under it only leaves rows for the Usage
-  // card, which is too few for showUsageCard's preview minimum. The sidebar's
-  // stacked card always fits its width, so only its height decides.
-  const usageHeight = sidebar
-    ? usageStackedCardRows(usages)
-    : usageCardRows(usages.length);
+  const usageHeight = usageCardRows(usages);
   const usageVisible = previewWidth > 0 && previewRows > 0 &&
-    (sidebar
-      ? usageHeight > 0 &&
-        previewRows - usageHeight >= (previewShown ? MIN_PREVIEW_CARD_ROWS : 0)
-      : (stacked && !previewShown) ||
-        showUsageCard(usages, previewWidth, previewRows));
+    showUsageCard(usages, previewRows, previewShown);
   listOffset.current = view.offset;
   const previewHeight = previewRows - (usageVisible ? usageHeight : 0);
   // The empty message takes the whole body, so no row is drawn beside it: a
@@ -2218,7 +2192,6 @@ function App({
           usages={usages}
           now={now}
           width={previewWidth}
-          stacked={sidebar}
         />
       )}
     </Box>

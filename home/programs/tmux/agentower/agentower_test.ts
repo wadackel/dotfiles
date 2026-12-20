@@ -52,11 +52,8 @@ import {
   prMark,
   type Row2Seg,
   truncateTopSegBody,
-  usageLayout,
+  usageCardRows,
   usageRows,
-  usageRowWidth,
-  usageStackedCardRows,
-  usageStackedRows,
   type UsageToken,
 } from "./components.tsx";
 import type { AgentUsage } from "../shared/agent-usage.ts";
@@ -1027,44 +1024,30 @@ function mkCodex7d(overrides: Partial<AgentUsage> = {}): AgentUsage {
   });
 }
 
-// Wide enough that every layout keeps its bars.
 const WIDE = 200;
-
-// Same literal the e2e assertions use; components.tsx keeps its own copy
-// private.
-const COUNTDOWN_ICON = "\u{F0450}";
 
 function rowText(row: UsageToken[]): string {
   return row.map((t) => t.text).join("");
 }
 
-function colStart(row: UsageToken[], label: string): number {
-  const text = rowText(row);
-  const at = text.indexOf(label);
-  // split()[0] on a missing label returns the whole row, so two rows that never
-  // carry the label would compare equal and the alignment assertion would pass
-  // without observing anything.
-  if (at < 0) throw new Error(`no ${label} column in row: ${text}`);
-  return stringCells(text.slice(0, at));
-}
-
 test("showUsageCard: hidden without data regardless of size", () => {
-  assertEquals(showUsageCard([], 74, 48), false);
-  assertEquals(showUsageCard([mkUsage("claude")], 74, 48), true);
+  assertEquals(showUsageCard([], 48, true), false);
+  assertEquals(showUsageCard([mkUsage("claude")], 48, true), true);
 });
 
-test("showUsageCard: needs an inner width that fits a bar-less row", () => {
-  const usages = [mkUsage("claude"), mkCodex7d()];
-  // Preview 46 leaves 42 inside the card, the bar-less row width.
-  assertEquals(showUsageCard(usages, 45, 48), false);
-  assertEquals(showUsageCard(usages, 46, 48), true);
+test("showUsageCard: a shown preview keeps 8 rows under the card", () => {
+  assertEquals(showUsageCard([mkUsage("claude")], 10, true), false);
+  assertEquals(showUsageCard([mkUsage("claude")], 11, true), true);
+  assertEquals(
+    showUsageCard([mkUsage("claude"), mkCodex7d()], 11, true),
+    false,
+  );
+  assertEquals(showUsageCard([mkUsage("claude"), mkCodex7d()], 12, true), true);
 });
 
-test("showUsageCard: the preview keeps 8 rows under the card", () => {
-  assertEquals(showUsageCard([mkUsage("claude")], 74, 10), false);
-  assertEquals(showUsageCard([mkUsage("claude")], 74, 11), true);
-  assertEquals(showUsageCard([mkUsage("claude"), mkCodex7d()], 74, 11), false);
-  assertEquals(showUsageCard([mkUsage("claude"), mkCodex7d()], 74, 12), true);
+test("showUsageCard: a closed preview leaves the column to the card alone", () => {
+  assertEquals(showUsageCard([mkUsage("claude")], 3, false), true);
+  assertEquals(showUsageCard([mkUsage("claude")], 2, false), false);
 });
 
 test("bodyHeightFor: a top blank row plus the key-hint bar and its margin take three rows", () => {
@@ -1391,40 +1374,6 @@ test("splitLayout: preview drops once the width is too thin", () => {
   });
 });
 
-test("usageRowWidth: the sub-slot sum is 60 with bars and 42 without", () => {
-  const base = { cols: ["5h", "7d"], agentW: 8, labelW: 2 };
-  assertEquals(usageRowWidth({ ...base, bars: true }), 60);
-  assertEquals(usageRowWidth({ ...base, bars: false }), 42);
-});
-
-test("usageLayout: bars survive at the exact row width and drop one cell under", () => {
-  const usages = [mkUsage("claude"), mkCodex7d()];
-  assertEquals(usageLayout(usages, 60)?.bars, true);
-  assertEquals(usageLayout(usages, 59)?.bars, false);
-});
-
-test("usageLayout: columns are the union in encounter order", () => {
-  assertEquals(usageLayout([mkCodex7d(), mkUsage("claude")], WIDE)?.cols, [
-    "7d",
-    "5h",
-  ]);
-  assertEquals(usageLayout([mkUsage("claude"), mkCodex7d()], WIDE)?.cols, [
-    "5h",
-    "7d",
-  ]);
-});
-
-test("usageLayout: agent and label columns size to their widest member", () => {
-  const layout = usageLayout([mkUsage("claude"), mkCodex7d()], WIDE);
-  assertEquals(layout?.agentW, 8);
-  assertEquals(layout?.labelW, 2);
-});
-
-test("usageLayout: no agent with windows yields no layout", () => {
-  assertEquals(usageLayout([], WIDE), null);
-  assertEquals(usageLayout([mkUsage("claude", { windows: [] })], WIDE), null);
-});
-
 test("usageRows: one row per agent, agents without windows skipped", () => {
   const rows = usageRows(
     [mkUsage("claude"), mkUsage("opencode", { windows: [] }), mkCodex7d()],
@@ -1436,36 +1385,7 @@ test("usageRows: one row per agent, agents without windows skipped", () => {
   assertEquals(rowText(rows[1]).startsWith("codex"), true);
 });
 
-test("usageRows: a missing window leaves a same-width gap so 7d stays aligned", () => {
-  const [claude, codex] = usageRows(
-    [mkUsage("claude"), mkCodex7d()],
-    USAGE_NOW,
-    WIDE,
-  );
-  assertEquals(colStart(claude, "7d"), 34);
-  assertEquals(colStart(codex, "7d"), 34);
-});
-
-test("usageRows: the 7d column stays aligned once bars are dropped", () => {
-  const [claude, codex] = usageRows(
-    [mkUsage("claude"), mkCodex7d()],
-    USAGE_NOW,
-    59,
-  );
-  assertEquals(colStart(claude, "7d"), 25);
-  assertEquals(colStart(codex, "7d"), 25);
-});
-
-test("usageRows: bars appear only when the row width fits the budget", () => {
-  const withBars = usageRows([mkUsage("claude")], USAGE_NOW, WIDE);
-  const without = usageRows([mkUsage("claude")], USAGE_NOW, 59);
-  assertEquals(rowText(withBars[0]).includes("━"), true);
-  assertEquals(rowText(withBars[0]).includes("─"), true);
-  assertEquals(rowText(without[0]).includes("━"), false);
-  assertEquals(rowText(without[0]).includes("─"), false);
-});
-
-// --- Stacked Usage card (sidebar) ---
+// --- Usage card ---
 
 // The sidebar's 48-column card leaves 44 cells inside the border.
 const SIDEBAR_INNER = 44;
@@ -1492,8 +1412,8 @@ function mkSidebarUsages(): AgentUsage[] {
   ];
 }
 
-test("usageStackedRows: one row per agent, the 7d bar taking what is left", () => {
-  const rows = usageStackedRows(mkSidebarUsages(), USAGE_NOW, SIDEBAR_INNER);
+test("usageRows: one row per agent, the 7d bar taking what is left", () => {
+  const rows = usageRows(mkSidebarUsages(), USAGE_NOW, SIDEBAR_INNER);
   assertEquals(rows.map(rowText), [
     "claude     " + "━".repeat(10) + "─".repeat(6) + "  62% 5h" + " ".repeat(9),
     "codex      " + "━".repeat(16) + " 100% 5h 100% 42m",
@@ -1504,8 +1424,8 @@ test("usageStackedRows: one row per agent, the 7d bar taking what is left", () =
   }
 });
 
-test("usageStackedRows: an agent without a 5h window leaves its slots blank", () => {
-  const [claude] = usageStackedRows(
+test("usageRows: an agent without a 5h window leaves its slots blank", () => {
+  const [claude] = usageRows(
     mkSidebarUsages(),
     USAGE_NOW,
     SIDEBAR_INNER,
@@ -1514,7 +1434,7 @@ test("usageStackedRows: an agent without a 5h window leaves its slots blank", ()
   assertEquals(rowText(claude).includes("–"), false);
 });
 
-test("usageStackedRows: an expired window shows -- with no bar and no time", () => {
+test("usageRows: an expired window shows -- with no bar and no time", () => {
   const expired = mkUsage("codex", {
     windows: [
       { label: "5h", usedPct: 42, resetsAt: USAGE_NOW - 10 },
@@ -1522,37 +1442,57 @@ test("usageStackedRows: an expired window shows -- with no bar and no time", () 
     ],
   });
   const text = rowText(
-    usageStackedRows([expired], USAGE_NOW, SIDEBAR_INNER)[0],
+    usageRows([expired], USAGE_NOW, SIDEBAR_INNER)[0],
   );
   assertEquals(text.includes("━"), false);
   assertEquals(text.includes("─"), false);
   assertEquals(text.endsWith("  -- 5h   --    "), true, text);
 });
 
-test("usageStackedRows: alert colour from 80 % up on both numbers, time one step dimmer", () => {
+test("usageRows: alert colour from 80 % up on both numbers, time one step dimmer", () => {
   const usage = mkUsage("codex", {
     windows: [
       { label: "5h", usedPct: 79, resetsAt: USAGE_NOW + 6420 },
       { label: "7d", usedPct: 80, resetsAt: USAGE_NOW + 300000 },
     ],
   });
-  const [row] = usageStackedRows([usage], USAGE_NOW, SIDEBAR_INNER);
+  const [row] = usageRows([usage], USAGE_NOW, SIDEBAR_INNER);
   assertEquals(row.find((t) => t.text === " 80%")?.color, DOGRUN.err);
   assertEquals(row.find((t) => t.text.startsWith("━"))?.color, DOGRUN.err);
   assertEquals(row.find((t) => t.text === " 79%")?.color, DOGRUN.fgDim);
   assertEquals(row.find((t) => t.text === "  2h")?.color, DOGRUN.muted);
 });
 
-test("usageStackedRows: no staleness suffix", () => {
+test("usageRows: the 7d bar stretches to fill a wider card", () => {
+  // A 152-column popup leaves 55 cells inside the preview's card.
+  const rows = usageRows(mkSidebarUsages(), USAGE_NOW, 55);
+  for (const row of rows) assertEquals(stringCells(rowText(row)), 55);
+  assertEquals(
+    rowText(rows[1]).startsWith("codex      " + "━".repeat(27) + " 100%"),
+    true,
+  );
+});
+
+test("usageRows: below the gauge floor the row runs past the card for UsageCard to cut", () => {
+  const [row] = usageRows([mkCodex7d()], USAGE_NOW, 20);
+  const text = rowText(row);
+  assertEquals(text.startsWith("codex " + "━" + "───"), true, text);
+  assertEquals(stringCells(text) > 20, true);
+  const clamped = clampUsageTokens(row, 20).map((t) => t.text).join("");
+  assertEquals(stringCells(clamped), 20);
+  assertStringIncludes(clamped, "━───");
+});
+
+test("usageRows: no staleness suffix", () => {
   const old = mkCodex7d({ updatedAt: USAGE_NOW - 3 * 86400 });
-  const [row] = usageStackedRows([old], USAGE_NOW, SIDEBAR_INNER);
+  const [row] = usageRows([old], USAGE_NOW, SIDEBAR_INNER);
   assertEquals(rowText(row).includes("ago"), false);
 });
 
-test("usageStackedCardRows: edges plus one row per agent", () => {
-  assertEquals(usageStackedCardRows(mkSidebarUsages()), 5);
-  assertEquals(usageStackedCardRows([]), 0);
-  assertEquals(usageStackedCardRows([mkUsage("claude", { windows: [] })]), 0);
+test("usageCardRows: edges plus one row per agent", () => {
+  assertEquals(usageCardRows(mkSidebarUsages()), 5);
+  assertEquals(usageCardRows([]), 0);
+  assertEquals(usageCardRows([mkUsage("claude", { windows: [] })]), 0);
 });
 
 // --- Preview footer (sidebar) ---
@@ -1694,51 +1634,17 @@ test("prMark: the colour of the most urgent state, merged and draft by shape", (
   assertEquals(prMark(mkRowPr({ state: "MERGED" }).primary).icon, "\u{F419}");
 });
 
-test("usageRows: a countdown rides the 5h window alone", () => {
-  const [row] = usageRows([mkUsage("claude")], USAGE_NOW, WIDE);
-  const text = rowText(row);
-  assertEquals(text.split(COUNTDOWN_ICON).length - 1, 1);
-  assertStringIncludes(text, `${COUNTDOWN_ICON} 1h47m`);
-});
-
 test("usageRows: a used window lights at least one cell", () => {
   const barOf = (pct: number) => {
     const usage = mkUsage("claude", {
-      windows: [{ label: "5h", usedPct: pct, resetsAt: USAGE_NOW + 6420 }],
+      windows: [{ label: "7d", usedPct: pct, resetsAt: USAGE_NOW + 500000 }],
     });
-    return rowText(usageRows([usage], USAGE_NOW, WIDE)[0]);
+    // "claude " leaves a 20-cell gauge in the sidebar's 44.
+    return rowText(usageRows([usage], USAGE_NOW, SIDEBAR_INNER)[0]);
   };
-  assertStringIncludes(barOf(1), "5h ━─────── ");
-  assertStringIncludes(barOf(0), "5h ──────── ");
-  assertStringIncludes(barOf(100), "5h ━━━━━━━━ ");
-});
-
-test("usageRows: an expired window drops its bar and countdown but keeps the slots", () => {
-  const expired = mkUsage("claude", {
-    windows: [
-      { label: "5h", usedPct: 42, resetsAt: USAGE_NOW - 10 },
-      { label: "7d", usedPct: 13, resetsAt: USAGE_NOW + 500000 },
-    ],
-  });
-  const [row] = usageRows([expired, mkCodex7d()], USAGE_NOW, WIDE);
-  const text = rowText(row);
-  assertStringIncludes(text, "--");
-  assertEquals(text.includes(COUNTDOWN_ICON), false);
-  // The reserved bar and countdown slots keep the later column in place.
-  assertEquals(colStart(row, "7d"), 34);
-});
-
-test("usageRows: only a percentage at or above 80 takes the alert color", () => {
-  const usage = mkUsage("claude", {
-    windows: [
-      { label: "5h", usedPct: 79, resetsAt: USAGE_NOW + 6420 },
-      { label: "7d", usedPct: 80, resetsAt: USAGE_NOW + 500000 },
-    ],
-  });
-  const [row] = usageRows([usage], USAGE_NOW, WIDE);
-  const alerted = row.filter((t) => t.color === DOGRUN.err).map((t) => t.text);
-  assertEquals(alerted, ["━━━━━━", " 80%"]);
-  assertEquals(row.find((t) => t.text === " 79%")?.color, DOGRUN.fgDim);
+  assertStringIncludes(barOf(1), "claude ━" + "─".repeat(19) + " ");
+  assertStringIncludes(barOf(0), "claude " + "─".repeat(20) + " ");
+  assertStringIncludes(barOf(100), "claude " + "━".repeat(20) + " ");
 });
 
 test("usageRows: the unused track is dimmer than the filled run", () => {
@@ -1747,18 +1653,6 @@ test("usageRows: the unused track is dimmer than the filled run", () => {
   const filled = row.find((t) => t.text.startsWith("━"));
   assertEquals(track?.color, DOGRUN.dim);
   assertEquals(filled?.color, DOGRUN.fgDim);
-});
-
-test("usageRows: stale data carries an age suffix, fresh data does not", () => {
-  const stale = mkUsage("claude", { updatedAt: USAGE_NOW - 29 * 86400 });
-  assertStringIncludes(
-    rowText(usageRows([stale], USAGE_NOW, WIDE)[0]),
-    "(29d ago)",
-  );
-  assertEquals(
-    rowText(usageRows([mkUsage("claude")], USAGE_NOW, WIDE)[0]).includes("ago"),
-    false,
-  );
 });
 
 test("clampUsageTokens: budget with slack keeps every token", () => {
@@ -1780,10 +1674,7 @@ test("clampUsageTokens: zero budget yields nothing", () => {
 });
 
 test("clampUsageTokens: a row one cell over budget is truncated, not wrapped", () => {
-  // usageRows reserves the stale suffix on every row but only emits it when the
-  // file is actually stale, so the over-budget case has to be built by hand.
-  const stale = mkUsage("claude", { updatedAt: USAGE_NOW - 29 * 86400 });
-  const [row] = usageRows([stale], USAGE_NOW, 60);
+  const [row] = usageRows([mkUsage("claude")], USAGE_NOW, 60);
   const full = stringCells(rowText(row));
   assertEquals(full, 60);
   const text = clampUsageTokens(row, full - 1).map((t) => t.text).join("");

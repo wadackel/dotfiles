@@ -1790,9 +1790,7 @@ function footerLines(out: string): string[] {
   });
 }
 
-// The countdown glyph is a supplementary-plane code point, so a raw indexOf
-// reports the claude row one unit further right than the codex row even when
-// the two are perfectly aligned.
+// Measured in cells: an agent name or a time may one day carry a wide glyph.
 function columnStart(line: string, label: string): number {
   const at = line.indexOf(label);
   // split()[0] on a missing label returns the whole line, which would let two
@@ -1805,15 +1803,14 @@ test("S31: usage card gives each agent its own row with aligned columns", async 
   await setupServer();
   try {
     await createClaudePane({ status: "running", prompt: "footer-row-xxx" });
-    // 6450, not 6420: the assertion below pins "1h47m", and 6420 is the exact
-    // bottom of that bucket — one second of drift between writing the fixture
-    // and the first render would flip it to 1h46m. 6450 leaves 30s of slack.
+    // 1h47m left rounds to 2h, well clear of the 1h30m boundary.
     await writeUsageFixture("claude", [
       { label: "5h", usedPct: 42, resetsInSec: 6450 },
       { label: "7d", usedPct: 13, resetsInSec: 500000 },
     ]);
     await writeUsageFixture("codex", [
-      { label: "5h", usedPct: 7, resetsInSec: 3000 },
+      // 3030, not 3000: 50m with 30s of slack before it floors to 49m.
+      { label: "5h", usedPct: 7, resetsInSec: 3030 },
       { label: "7d", usedPct: 2, resetsInSec: 400000 },
     ]);
     const agentower = await spawnAgentower();
@@ -1822,12 +1819,13 @@ test("S31: usage card gives each agent its own row with aligned columns", async 
     const lines = footerLines(out);
     assertEquals(lines.length, 2);
     assertStringIncludes(lines[0], "claude");
-    assertStringIncludes(lines[0], `42% \u{F0450} 1h47m`);
+    assertStringIncludes(lines[0], "13% 5h  42%  2h");
     assertStringIncludes(lines[1], "codex");
-    // At cols 200 the card is 74 cells wide inside, enough for the gauges.
+    assertStringIncludes(lines[1], " 2% 5h   7% 50m");
+    // One bar per agent, the 7d window's; the 5h window is numbers only.
     assertStringIncludes(lines[0], "━");
     assertStringIncludes(lines[1], "━");
-    assertEquals(columnStart(lines[0], "7d"), columnStart(lines[1], "7d"));
+    assertEquals(columnStart(lines[0], "% 5h"), columnStart(lines[1], "% 5h"));
     // The pane row has to survive the rows the card takes off the preview.
     assertStringIncludes(out, "footer-row-xxx");
 
@@ -1852,10 +1850,9 @@ test("S32: expired window renders -- instead of a percentage", async () => {
     const line = footerLines(out)[0];
     assertStringIncludes(line, "--");
     assertStringIncludes(line, "13%");
-    // An expired window drops its countdown and its bar along with its
-    // percentage, but keeps both slots so 7d does not slide left.
-    assertFalse(line.includes("\u{F0450}"));
-    assertEquals(columnStart(line, "7d"), 34);
+    // An expired 5h window leaves its time blank; the live 7d keeps its bar.
+    assertEquals(line.endsWith("13% 5h   --"), true, line);
+    assertStringIncludes(line, "━");
 
     await sendKey(agentower, "Escape");
     await waitForExit();
@@ -1894,7 +1891,7 @@ test("S128: agy groups get their own rows; an agent whose windows all reset leav
     assertStringIncludes(lines[0], "claude");
     assertStringIncludes(lines[1], "agy gemini");
     assertStringIncludes(lines[1], "12%");
-    assertEquals(columnStart(lines[0], "7d"), columnStart(lines[1], "7d"));
+    assertEquals(columnStart(lines[0], "% 5h"), columnStart(lines[1], "% 5h"));
 
     await sendKey(agentower, "Escape");
     await waitForExit();
@@ -1923,8 +1920,10 @@ test("S33: no usage files → no usage card, body keeps its rows", async () => {
   }
 });
 
-test("S34: narrow width suppresses the usage card and draws no title row", async () => {
-  await setupServer({ cols: 40, rows: 30 });
+test("S34: a narrow popup cuts the usage rows instead of hiding the card", async () => {
+  // 30 columns leave 26 inside the card, under the 32 a row takes with the
+  // shortest bar.
+  await setupServer({ cols: 30, rows: 30 });
   try {
     await createClaudePane({ status: "running", prompt: "narrow-xxx" });
     await writeUsageFixture("claude", [
@@ -1932,12 +1931,11 @@ test("S34: narrow width suppresses the usage card and draws no title row", async
       { label: "7d", usedPct: 13, resetsInSec: 500000 },
     ]);
     const agentower = await spawnAgentower();
-    // spawnAgentower already waited for the hint bar, so the frame is up. Give it
-    // two more ticks: a card that only appeared on refresh would surface by now.
-    await new Promise((r) => setTimeout(r, 2200));
-    const out = await captureOutput(agentower);
+    const out = await waitFor(agentower, (o) => footerLines(o).length === 1);
 
-    assertEquals(footerLines(out).length, 0);
+    const line = footerLines(out)[0];
+    assertEquals(line.startsWith("claude ━───  13%"), true, line);
+    assertEquals(line.endsWith("…"), true, line);
     // The title lives on the popup border (tmux.conf's `-T`), so Agentower
     // itself must not spend a row on it.
     assertFalse(out.includes("Agentower"), `title row drawn:\n${out}`);
@@ -1949,15 +1947,14 @@ test("S34: narrow width suppresses the usage card and draws no title row", async
   }
 });
 
-test("S35: the 152-column popup drops the bars and keeps one line per agent", async () => {
+test("S35: the 152-column popup draws the 7d bar", async () => {
   // cols 150 is the inner width of the narrowest 152-column popup: the preview
-  // is 58 wide, 54 inside the card — room for bar-less rows (42) but not for
-  // the gauges (60).
+  // is 58 wide, 54 inside the card. The old two-bar layout needed 60 there and
+  // drew none.
   await setupServer({ cols: 150, rows: 20 });
   try {
     await createClaudePane({ status: "running", prompt: "widest-xxx" });
-    // Worst case the renderer can produce: both agents present, every window
-    // populated, and both carrying a staleness suffix.
+    // Every window populated and the files a month old: the card shows no age.
     await writeUsageFixture("claude", [
       { label: "5h", usedPct: 100, resetsInSec: 17999 },
       { label: "7d", usedPct: 100, resetsInSec: 500000 },
@@ -1971,11 +1968,10 @@ test("S35: the 152-column popup drops the bars and keeps one line per agent", as
 
     const lines = footerLines(out);
     assertEquals(lines.length, 2);
-    // The layout falls back to numbers while keeping the per-agent rows and
-    // the column grid.
-    assertFalse(lines[0].includes("━"));
-    assertFalse(lines[0].includes("─"));
-    assertEquals(columnStart(lines[0], "7d"), columnStart(lines[1], "7d"));
+    assertStringIncludes(lines[0], "━");
+    assertStringIncludes(lines[1], "━");
+    assertFalse(lines[0].includes("ago"));
+    assertEquals(columnStart(lines[0], "% 5h"), columnStart(lines[1], "% 5h"));
     // The pane row survives the rows the card takes.
     assertStringIncludes(out, "widest-xxx");
 
@@ -2003,11 +1999,11 @@ test("S37: an agent missing a window leaves the column blank, not shifted", asyn
     const out = await waitFor(agentower, (o) => footerLines(o).length === 2);
 
     const [claude, codex] = footerLines(out);
-    assertStringIncludes(claude, "5h");
-    // The gap is what makes the missing window legible; a left-packed codex row
-    // would put its 7d where claude's 5h sits.
-    assertFalse(codex.includes("5h"));
-    assertEquals(columnStart(claude, "7d"), columnStart(codex, "7d"));
+    assertStringIncludes(claude, "42%");
+    // The gap is what makes the missing window legible: codex keeps the 5h
+    // tag but no number or time after it.
+    assertEquals(codex.endsWith("17% 5h"), true, codex);
+    assertEquals(columnStart(claude, "% 5h"), columnStart(codex, "% 5h"));
     assertStringIncludes(out, "asymmetric-xxx");
 
     await sendKey(agentower, "Escape");

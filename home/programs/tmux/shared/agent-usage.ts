@@ -40,16 +40,8 @@ export interface AgentUsage {
 
 // --- Freshness ---
 
-// A 5h window advances ~1% every 3 minutes, so anything coarser than this is
-// old enough that showing the number without a caveat would mislead.
-export const STALE_AFTER_SEC = 15 * 60;
-
 export function isWindowExpired(w: UsageWindow, nowSec: number): boolean {
   return w.resetsAt <= nowSec;
-}
-
-export function isUsageStale(usage: AgentUsage, nowSec: number): boolean {
-  return nowSec - usage.updatedAt >= STALE_AFTER_SEC;
 }
 
 // An agent whose every window has reset has nothing current to say: it was

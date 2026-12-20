@@ -23,7 +23,6 @@ import {
   elapsedSource,
   fitLocation,
   formatElapsed,
-  formatRemaining,
   formatRemainingRounded,
   freeCommandLabel,
   LOCATION_SEP,
@@ -38,7 +37,6 @@ import { sliceToCells, stringCells, truncateToCells } from "./cell_width.ts";
 import { osc8, pullUrl, truncateLinked } from "./issue_links.ts";
 import {
   type AgentUsage,
-  isUsageStale,
   isWindowExpired,
   type UsageWindow,
 } from "../shared/agent-usage.ts";
@@ -693,101 +691,12 @@ function tokenText(t: UsageToken): string {
 // would keep pulling the eye back to a number that rarely matters.
 const USAGE_ALERT_PCT = 80;
 
-// The countdown rides the shortest window alone. A 7d reset is days out and
-// never changes what the reader does next.
-const COUNTDOWN_LABEL = "5h";
-
-// U+21BB ↻ read better on paper but is absent from CaskaydiaCove Nerd Font Mono,
-// so it fell through to the CJK fallback and drew a double-width glyph inside one
-// cell, bleeding over the digit next to it. Nerd Font PUA glyphs are patched to a
-// single-cell advance and never leave the primary font.
-const COUNTDOWN_ICON = "\u{F0450}"; // nf-md-refresh
-
-// Sub-slot widths. The row width is their sum, and the bar threshold is derived
-// from that sum rather than written as its own literal — a literal would keep
-// the old threshold when one of these constants moves.
-const AGENT_PAD = 2;
 const PCT_W = 4; // "100%" / "  1%" / "  --"
-const REMAIN_W = 5; // formatRemaining tops out at "4h59m"
-const COUNTDOWN_W = 3 + REMAIN_W; // " " + icon + " " + remaining
-const COL_GAP = 2;
-// Reserved on every row whether or not the file is currently stale. Staleness
-// flips with elapsed time, so deriving the row width from the actual suffix
-// would make the bar appear and vanish as a usage file crosses 15 minutes.
-// Sized for a two-digit age; past 99d the suffix runs one cell long and
-// clampUsageTokens trims its tail, which costs nothing that a column depends on
-// because the suffix is last on the row.
-const STALE_W = 10; // " (29d ago)"
-
-// Neither sibling formatter fits: formatElapsed caps at 99d and renders a
-// fresh file as seconds rather than "0m", and formatRemaining counts down
-// toward a deadline rather than up from a timestamp.
-function formatAge(sec: number): string {
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-  return `${Math.floor(sec / 86400)}d`;
-}
-
-export interface UsageLayout {
-  cols: string[];
-  agentW: number;
-  labelW: number;
-  bars: boolean;
-}
-
-// Union in encounter order rather than by parsed window duration. Both writers
-// already emit shortest-window-first, and USAGE_LABEL_RE admits any
-// [0-9a-z]{1,8}, so a parser would owe an ordering for labels it cannot rank.
-function usageColumns(usages: AgentUsage[]): string[] {
-  const out: string[] = [];
-  for (const u of usages) {
-    for (const w of u.windows) if (!out.includes(w.label)) out.push(w.label);
-  }
-  return out;
-}
-
-// The renderer and the bar threshold must agree on this to the cell: a second
-// copy would let a cap or label change move the drawn row without moving the
-// width the threshold reasons about, and the result is a wrapped row rather
-// than a type error.
-function usageCellW(layout: UsageLayout): number {
-  return layout.labelW + 1 + (layout.bars ? GAUGE_CELLS + 1 : 0) + PCT_W;
-}
-
-export function usageRowWidth(layout: UsageLayout): number {
-  const { cols, agentW } = layout;
-  const cellW = usageCellW(layout);
-  let w = agentW;
-  cols.forEach((label, i) => {
-    if (i > 0) w += COL_GAP;
-    w += cellW;
-    if (label === COUNTDOWN_LABEL) w += COUNTDOWN_W;
-  });
-  return w + STALE_W;
-}
 
 // Both entry points narrow to the same set; two copies of the predicate would
-// let agentW be sized off a different roster than the rows actually drawn.
+// let the name column be sized off a different roster than the rows drawn.
 function agentsWithWindows(usages: AgentUsage[]): AgentUsage[] {
   return usages.filter((u) => u.windows.length > 0);
-}
-
-export function usageLayout(
-  usages: AgentUsage[],
-  innerWidth: number,
-): UsageLayout | null {
-  const present = agentsWithWindows(usages);
-  if (present.length === 0) return null;
-  const cols = usageColumns(present);
-  const withBars: UsageLayout = {
-    cols,
-    agentW: Math.max(...present.map((u) => u.agent.length)) + AGENT_PAD,
-    labelW: Math.max(...cols.map((l) => l.length)),
-    bars: true,
-  };
-  return usageRowWidth(withBars) <= innerWidth
-    ? withBars
-    : { ...withBars, bars: false };
 }
 
 function barTokens(
@@ -805,104 +714,19 @@ function barTokens(
   ].filter((t) => t.text.length > 0);
 }
 
-function usageRowTokens(
-  usage: AgentUsage,
-  layout: UsageLayout,
-  nowSec: number,
-): UsageToken[] {
-  const { cols, agentW, labelW, bars } = layout;
-  const cellW = usageCellW(layout);
-  const byLabel = new Map(usage.windows.map((w) => [w.label, w]));
-  const out: UsageToken[] = [
-    { text: usage.agent.padEnd(agentW), color: DOGRUN.fgDim },
-  ];
-  cols.forEach((label, i) => {
-    if (i > 0) out.push({ text: " ".repeat(COL_GAP), color: DOGRUN.muted });
-    const w = byLabel.get(label);
-    if (w === undefined) {
-      out.push({ text: " ".repeat(cellW), color: DOGRUN.muted });
-      if (label === COUNTDOWN_LABEL) {
-        out.push({ text: " ".repeat(COUNTDOWN_W), color: DOGRUN.muted });
-      }
-      return;
-    }
-    const expired = isWindowExpired(w, nowSec);
-    const alert = !expired && w.usedPct >= USAGE_ALERT_PCT;
-    out.push({ text: label.padEnd(labelW) + " ", color: DOGRUN.fgDim });
-    if (bars) {
-      // An elapsed window says the quota reset, not that nothing was spent
-      // since — an empty track would assert 0%, which the file cannot support.
-      out.push(
-        ...(expired
-          ? [{ text: " ".repeat(GAUGE_CELLS), color: DOGRUN.muted }]
-          : barTokens(w.usedPct, alert)),
-      );
-      out.push({ text: " ", color: DOGRUN.muted });
-    }
-    out.push({
-      text: (expired ? "--" : `${w.usedPct}%`).padStart(PCT_W),
-      color: alert ? DOGRUN.err : DOGRUN.fgDim,
-    });
-    if (label !== COUNTDOWN_LABEL) return;
-    if (expired) {
-      // The slot stays reserved: collapsing it would slide only this row's
-      // later columns eight cells left.
-      out.push({ text: " ".repeat(COUNTDOWN_W), color: DOGRUN.muted });
-      return;
-    }
-    // Ink clips the tail of a <Text> holding "<supplementary-plane glyph>
-    // <body>" when a sibling <Text> follows, same as PaneRowLine's segments.
-    out.push({ text: " ", color: DOGRUN.fgDim });
-    out.push({ text: COUNTDOWN_ICON, color: DOGRUN.fgDim });
-    out.push({
-      // padEnd alone widens the slot when the writer reports a reset further out
-      // than the window name implies, and the columns after it slide right.
-      text: " " +
-        truncateToCells(formatRemaining(w.resetsAt, nowSec), REMAIN_W)
-          .padEnd(REMAIN_W),
-      color: DOGRUN.fgDim,
-    });
-  });
-  if (isUsageStale(usage, nowSec)) {
-    out.push({
-      text: ` (${formatAge(nowSec - usage.updatedAt)} ago)`,
-      color: DOGRUN.muted,
-    });
-  }
-  return out;
-}
+// One row per agent, and only the 7d window as a bar: that is the budget the
+// reader paces across the week. The 5h window is a percentage and the rounded
+// time to its reset, which is what decides whether a long task will be cut
+// off. A bar per window would need two fixed gauges side by side and vanish
+// together below their width, which hid both on most popup sizes. Every slot is
+// reserved whether or not the agent has the window, so the columns line up.
+const BAR_LABEL = "7d";
+const COUNTDOWN_LABEL = "5h";
+const COUNTDOWN_TAG = ` ${COUNTDOWN_LABEL} `;
+const TIME_W = 4; // " 42m" / "  5h"
+const GAUGE_MIN = 4;
 
-// One row per agent, columns keyed on the union of window labels so an agent
-// that lacks a window leaves a gap the eye can land on. Flat token lists rather
-// than formatted strings: the percentage and the filled run need their own
-// colour, and colouring a pre-joined line would mean re-finding them inside it.
-export function usageRows(
-  usages: AgentUsage[],
-  nowSec: number,
-  innerWidth: number,
-): UsageToken[][] {
-  const layout = usageLayout(usages, innerWidth);
-  if (layout === null) return [];
-  return agentsWithWindows(usages).map((u) =>
-    usageRowTokens(u, layout, nowSec)
-  );
-}
-
-// The sidebar's card is too narrow for usageRows' two bars per agent (60
-// cells), so it keeps one row per agent and draws only the 7d window as a bar:
-// that is the budget the reader paces across the week. The 5h window is a
-// percentage and the rounded time to its reset, which is what decides whether
-// a long task will be cut off. Every slot is reserved whether or not the agent
-// has the window, so the columns line up down the card.
-const STACKED_BAR_LABEL = "7d";
-const STACKED_COUNTDOWN_TAG = ` ${COUNTDOWN_LABEL} `;
-const STACKED_TIME_W = 4; // " 42m" / "  5h"
-const STACKED_GAUGE_MIN = 4;
-
-function stackedPctToken(
-  w: UsageWindow | undefined,
-  nowSec: number,
-): UsageToken {
+function pctToken(w: UsageWindow | undefined, nowSec: number): UsageToken {
   if (w === undefined) return { text: " ".repeat(PCT_W), color: DOGRUN.muted };
   const expired = isWindowExpired(w, nowSec);
   const alert = !expired && w.usedPct >= USAGE_ALERT_PCT;
@@ -912,7 +736,9 @@ function stackedPctToken(
   };
 }
 
-export function usageStackedRows(
+// Below GAUGE_MIN the row runs past innerWidth and UsageCard cuts its tail
+// rather than the card disappearing.
+export function usageRows(
   usages: AgentUsage[],
   nowSec: number,
   innerWidth: number,
@@ -921,13 +747,12 @@ export function usageStackedRows(
   if (present.length === 0) return [];
   const nameW = Math.max(...present.map((u) => u.agent.length)) + 1;
   const gaugeW = Math.max(
-    STACKED_GAUGE_MIN,
-    innerWidth - nameW - 1 - PCT_W - STACKED_COUNTDOWN_TAG.length - PCT_W -
-      STACKED_TIME_W,
+    GAUGE_MIN,
+    innerWidth - nameW - 1 - PCT_W - COUNTDOWN_TAG.length - PCT_W - TIME_W,
   );
   return present.map((usage) => {
     const byLabel = new Map(usage.windows.map((w) => [w.label, w]));
-    const week = byLabel.get(STACKED_BAR_LABEL);
+    const week = byLabel.get(BAR_LABEL);
     const short = byLabel.get(COUNTDOWN_LABEL);
     const weekLive = week !== undefined && !isWindowExpired(week, nowSec);
     const shortLive = short !== undefined && !isWindowExpired(short, nowSec);
@@ -939,26 +764,26 @@ export function usageStackedRows(
         ? barTokens(week.usedPct, week.usedPct >= USAGE_ALERT_PCT, gaugeW)
         : [{ text: " ".repeat(gaugeW), color: DOGRUN.muted }]),
       { text: " ", color: DOGRUN.muted },
-      stackedPctToken(week, nowSec),
-      { text: STACKED_COUNTDOWN_TAG, color: DOGRUN.muted },
-      stackedPctToken(short, nowSec),
+      pctToken(week, nowSec),
+      { text: COUNTDOWN_TAG, color: DOGRUN.muted },
+      pctToken(short, nowSec),
       {
         // Truncated to leave the leading space: a reset further out than the
         // window name implies must not run the time into the percentage.
         text: shortLive
           ? truncateToCells(
             formatRemainingRounded(short.resetsAt, nowSec),
-            STACKED_TIME_W - 1,
-          ).padStart(STACKED_TIME_W)
-          : " ".repeat(STACKED_TIME_W),
+            TIME_W - 1,
+          ).padStart(TIME_W)
+          : " ".repeat(TIME_W),
         color: DOGRUN.muted,
       },
     ];
   });
 }
 
-// Rows the stacked card takes, edges included; 0 when there is nothing to draw.
-export function usageStackedCardRows(usages: AgentUsage[]): number {
+// Rows the Usage card takes, edges included; 0 when there is nothing to draw.
+export function usageCardRows(usages: AgentUsage[]): number {
   const present = agentsWithWindows(usages);
   if (present.length === 0) return 0;
   return 2 + present.length;
@@ -1131,11 +956,6 @@ const CardFooter: React.FC<{ tokens: UsageToken[]; width: number }> = (
   );
 };
 
-// Rows the Usage card takes: top edge, one row per agent, bottom border.
-export function usageCardRows(usageCount: number): number {
-  return usageCount + 2;
-}
-
 // Border (2) + paddingX (2).
 export const CARD_CHROME_COLS = 4;
 
@@ -1143,17 +963,13 @@ interface UsageCardProps {
   usages: AgentUsage[];
   now: number;
   width: number;
-  // The sidebar's one-bar layout (usageStackedRows).
-  stacked?: boolean;
 }
 
 export const UsageCard: React.FC<UsageCardProps> = (
-  { usages, now, width, stacked = false }: UsageCardProps,
+  { usages, now, width }: UsageCardProps,
 ) => {
   const inner = Math.max(0, width - CARD_CHROME_COLS);
-  const rows = stacked
-    ? usageStackedRows(usages, now, inner)
-    : usageRows(usages, now, inner);
+  const rows = usageRows(usages, now, inner);
   return (
     <Card title={[{ text: "Usage", color: DOGRUN.fg }]} width={width}>
       {rows.map((row, ri) => (

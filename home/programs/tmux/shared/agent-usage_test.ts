@@ -14,11 +14,9 @@ import { join } from "node:path";
 import {
   type AgentUsage,
   hasLiveWindow,
-  isUsageStale,
   isWindowExpired,
   labelFromWindowMinutes,
   readAgentUsage,
-  STALE_AFTER_SEC,
   usageAgentLabel,
   usageDir,
   usageFilePath,
@@ -165,13 +163,6 @@ test("isWindowExpired: boundary is inclusive at resetsAt", () => {
   assert(isWindowExpired(w, NOW));
   assert(isWindowExpired(w, NOW + 1));
   assertFalse(isWindowExpired(w, NOW - 1));
-});
-
-test("isUsageStale: boundary at STALE_AFTER_SEC", () => {
-  const usage = sample("claude", NOW - STALE_AFTER_SEC);
-  assert(isUsageStale(usage, NOW));
-  assertFalse(isUsageStale(sample("claude", NOW - STALE_AFTER_SEC + 1), NOW));
-  assertFalse(isUsageStale(sample("claude", NOW), NOW));
 });
 
 test("hasLiveWindow: false only once every window has reset", () => {
