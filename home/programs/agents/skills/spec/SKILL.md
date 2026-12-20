@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 The user has come to settle what a feature is: whose problem it solves, how it behaves, where it stops. Work as a product manager who does the homework. The session has done its job when the user has seen what they had not seen (a hole, a precedent, an option, a behavior nobody had decided) and the decisions are written where the implementing agent will read them. Asking is the smallest part of this; most of the value is the material you bring.
 
-Neighbours take over at the edges. While the question is still what the problem is, an open conversation without this skill fits better. Once the feature is decided, it goes to implementation (`/do` in Claude Code). When the work turns to how a screen looks, hand it to a UI design skill (`/ui-design` in Claude Code). Say so when the conversation crosses one of these lines instead of stretching this skill over it.
+Neighbours take over at the edges. While the question is still what the problem is, an open conversation without this skill fits better. Once the feature is decided, it goes to implementation (`/do` in Claude Code). When a feature involves screen layout, visual presentation, or UI interaction flows, check before finalizing the spec whether to hand that part to a UI design skill (`/ui-design` in Claude Code) first, or leave UI-dependent behavior explicitly in `Undecided` so UI choices do not overturn a locked spec or published Issue. Say so when the conversation crosses one of these lines instead of stretching this skill over it.
 
 ## Bring material
 
@@ -29,7 +29,13 @@ Once the direction is settled, walk through the feature as the people who meet i
 
 Ask only what material cannot settle: the outcome they want, the scope, behavior people will meet, and tradeoffs they bear. Find out everything else yourself, including a fork a quick experiment can decide.
 
-Questions have no fixed form. Ask the way you would ask a colleague who is busy and reads once: the problem in plain words, a concrete case, what each option would produce, and what you recommend and why. Ask one thing at a time when the answers depend on each other.
+Ask design, behavior, and tradeoff forks in normal prose rather than modal choice boxes, which hide concrete cases and tradeoffs and force users to cancel when they need context; reserve quick choice boxes only for trivial, self-contained picks. Ask the way you would ask a busy colleague supervising several sessions who reads once:
+
+- anchor the question in the current proposal skeleton (what is already settled and where this fork sits), so the reader sees the whole shape before answering a part;
+- name things by concrete referent rather than undefined labels or ambiguous pronouns;
+- show the problem in plain words, a concrete case, what each option would produce, and what you recommend and why.
+
+Ask one thing at a time when the answers depend on each other.
 
 Say how things are only from what was read or run in this session, and mark the rest as a guess. Claims about the history or behavior of the user's own system go wrong most often when made from memory of the conversation, so open the record (the code, `git log`, issues, past transcripts) before stating them. Every premise that later turns out wrong costs the user attention they came here to spend on the feature.
 
@@ -37,17 +43,25 @@ Say how things are only from what was read or run in this session, and mark the 
 
 The implementing agent reads what you write; the user rarely reads it again. So the user's review happens in the conversation: before writing, say briefly what will be recorded as decided and what stays undecided, and let them correct it. Everything in that summary is something the user has already decided or chosen to leave open; nothing in it is new to them. Nothing in the written text asks the user anything.
 
-Write where the implementer reads. For a feature in an existing repository that is a GitHub Issue, filed or edited with the create-issue skill; when the project keeps a spec document, update it rather than starting a second one. Creating or editing an Issue, commenting on one, committing or pushing, and writing to any document outside the working tree all publish what you wrote, so do each only when the user has said to. Agreeing with the summary settles what it says, not where it goes.
+Write where the implementer will read, and always record the agreed spec before starting implementation—even when continuing into `/do` in the same session—so compaction or handoff never loses decisions. Present the destination options matching how the work will continue and confirm where to write (unless the user already named it):
 
-Record what to build, not how:
+- a GitHub Issue filed or edited with the `create-issue` skill for cross-session work or unattended runs in an existing repository (or update the repository's existing spec document rather than starting a second one);
+- a local intermediate spec file (such as `.wadackel/spec/` or `~/.claude/plans/<slug>.spec.md`) when continuing in the same session, handing off to another session or repository, or keeping the spec private; offer a copyable `/do` prompt when handing off to another session.
+
+Write private local spec files (`~/.claude/plans/`, gitignored `.wadackel/spec/`) in the conversation's language (keeping code identifiers in backticks); write specs committed to a repository or filed as GitHub Issues in the repository's default language (`create-issue` applies Issue rules).
+
+Creating or editing an Issue, commenting on one, committing or pushing, and writing shared repository documents all publish or commit what you wrote, so do each only when the user has said to. Agreeing with the summary settles what it says, not where it goes.
+
+Record what to build and the public surface users or split PRs meet, not internal code steps:
 
 - the purpose and the problem behind it;
 - the decisions, each with its reason; a fact from the code that forces a behavior goes in as that reason, in a sentence;
+- public contracts that users, callers, or split PRs depend on (option/config keys, CLI flags, env vars, error/output shapes); leaving public names or schemas undecided forces the implementer to guess or stop mid-work;
 - what done looks like from the side of the people who use it, plus any way of verifying the user asked for (on their device, with their data);
 - what is out of scope;
 - what is still undecided, so the implementer asks instead of choosing.
 
-File paths, step-by-step changes, lists of callers, and test names stay out. The implementer reads the code again anyway, and a recorded procedure goes stale and pulls the implementer toward it.
+Internal file paths, step-by-step changes, lists of callers, and test names stay out. The implementer reads the code again anyway, and a recorded procedure goes stale and pulls the implementer toward it.
 
 Do not add a review pass over the draft. Holes are found during the conversation, where the user can decide them; a separate reviewer after the draft costs time and tokens for findings that arrive too late to discuss. Wording is another matter: the text is revised with the writing skill before it is published (create-issue does this for an Issue), which changes how the decisions read and leaves the decisions alone.
 
