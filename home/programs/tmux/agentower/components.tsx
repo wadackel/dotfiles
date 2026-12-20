@@ -272,20 +272,22 @@ export function displayMeta(
 
 // --- PaneRowLine ---
 
-interface PaneRowLineProps {
+// What every surface hands its list card; a card that leaves a value out
+// declares it in its surface's `fields` (surface.ts).
+export interface RowLineProps {
   row: PaneRow;
   selected: boolean;
   taskProgress: TaskProgress | null;
   listWidth: number;
 }
 
-export const PaneRowLine: React.FC<PaneRowLineProps> = (
+export const PaneRowLine: React.FC<RowLineProps> = (
   {
     row,
     selected,
     taskProgress,
     listWidth,
-  }: PaneRowLineProps,
+  }: RowLineProps,
 ) => {
   const display = displayMeta(row);
   const marker = selected ? "▌ " : "  ";
@@ -510,19 +512,13 @@ export const PaneRowLine: React.FC<PaneRowLineProps> = (
 // Marker (2) + status icon (1) + space (1): where both rows' text starts.
 const SIDEBAR_ROW_INDENT = 4;
 
-interface SidebarRowLineProps {
-  row: PaneRow;
-  selected: boolean;
-  listWidth: number;
-}
-
 // The WezTerm sidebar's card: where (`repo(worktree) · branch`) with the PR
 // on its right, as on PaneRowLine's row 1, then what (the task line), between
 // the same blank rows as PaneRowLine's. The agent, state and context usage live on the
 // preview's bottom edge instead. Both content rows leave the last cell free so
 // text never touches the pane's edge.
-export const SidebarRowLine: React.FC<SidebarRowLineProps> = (
-  { row, selected, listWidth }: SidebarRowLineProps,
+export const SidebarRowLine: React.FC<RowLineProps> = (
+  { row, selected, listWidth }: RowLineProps,
 ) => {
   const display = displayMeta(row);
   const marker = selected ? "▌ " : "  ";

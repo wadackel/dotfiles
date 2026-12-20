@@ -3,7 +3,6 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  agentowerMode,
   bodyHeightFor,
   CARD_ROWS,
   cardIndexAt,
@@ -58,6 +57,7 @@ import {
 } from "./components.tsx";
 import type { AgentUsage } from "../shared/agent-usage.ts";
 import { stringCells } from "./cell_width.ts";
+import { agentowerMode, SURFACES } from "./surface.ts";
 import {
   expireBackground,
   type FreeWindow,
@@ -1118,7 +1118,7 @@ const sidebarAt = (
     prevOffset: 0,
     usageRows: 7,
     previewOverride: null,
-    sidebar: true,
+    layout: SURFACES.sidebar.layout,
     ...overrides,
   });
 
@@ -1140,12 +1140,13 @@ test("listGeometry sidebar: p opens the preview and caps the list at 65 %", () =
 });
 
 test("listGeometry: the same 48 × 60 outside the sidebar opens the preview", () => {
-  const g = sidebarAt({ sidebar: false, usageRows: 4 });
+  const g = sidebarAt({ layout: SURFACES.popup.layout, usageRows: 4 });
   assertEquals(g.previewShown, true);
 });
 
 test("listGeometry: a short stacked list keeps the rows of a scrolling one", () => {
   const g = listGeometry({
+    layout: SURFACES.popup.layout,
     columns: 121,
     rows: 40,
     total: 2,
@@ -1162,7 +1163,14 @@ test("listGeometry: a short stacked list keeps the rows of a scrolling one", () 
 test("listGeometry: a stacked preview never grows past a long list's", () => {
   for (const rows of [40, 45]) {
     const at = (total: number) =>
-      listGeometry({ columns: 121, rows, total, selected: 0, prevOffset: 0 })
+      listGeometry({
+        columns: 121,
+        rows,
+        total,
+        selected: 0,
+        prevOffset: 0,
+        layout: SURFACES.popup.layout,
+      })
         .previewRows;
     const long = at(10);
     for (let total = 1; total <= 10; total++) {
@@ -1180,6 +1188,7 @@ test("listGeometry sidebar: a short list opened with p still shrinks to its card
 
 test("listGeometry: a long stacked list scrolls within 40 % of the rows", () => {
   const g = listGeometry({
+    layout: SURFACES.popup.layout,
     columns: 121,
     rows: 40,
     total: 10,
@@ -1199,6 +1208,7 @@ test("listGeometry: a long stacked list scrolls within 40 % of the rows", () => 
 test("listGeometry: a short stacked popup shown with p keeps a scrolling list's rows", () => {
   const at = (total: number) => {
     const g = listGeometry({
+      layout: SURFACES.popup.layout,
       columns: 120,
       rows: 20,
       total,
@@ -1224,6 +1234,7 @@ test("listGeometry: the preview's 8 rows cap the sidebar list before its 65 %", 
 test("listGeometry: a scrolling stacked list gives its spare rows to the preview", () => {
   // avail 42 caps the list at 16 rows; three full cards and the indicators use 14.
   const g = listGeometry({
+    layout: SURFACES.popup.layout,
     columns: 121,
     rows: 45,
     total: 10,
@@ -1238,6 +1249,7 @@ test("listGeometry: a scrolling stacked list gives its spare rows to the preview
 
 test("listGeometry: too few rows for the preview leave the stacked list alone", () => {
   const g = listGeometry({
+    layout: SURFACES.popup.layout,
     columns: 120,
     rows: 12,
     total: 10,
@@ -1254,6 +1266,7 @@ test("listGeometry: too few rows for the preview leave the stacked list alone", 
 
 test("listGeometry: a stacked list too narrow for a preview takes every row", () => {
   const g = listGeometry({
+    layout: SURFACES.popup.layout,
     columns: 13,
     rows: 40,
     total: 2,
@@ -1269,6 +1282,7 @@ test("listGeometry: a stacked list too narrow for a preview takes every row", ()
 test("listGeometry: an empty stacked list leaves rows for the usage card only", () => {
   const at = (usageRows: number) => {
     const g = listGeometry({
+      layout: SURFACES.popup.layout,
       columns: 121,
       rows: 40,
       total: 0,
@@ -1285,6 +1299,7 @@ test("listGeometry: an empty stacked list leaves rows for the usage card only", 
 test("listGeometry: a stacked popup under 32 rows hides the preview", () => {
   const at = (rows: number, usageRows = 0) => {
     const g = listGeometry({
+      layout: SURFACES.popup.layout,
       columns: 121,
       rows,
       total: 10,
@@ -1313,6 +1328,7 @@ test("listGeometry: a stacked popup under 32 rows hides the preview", () => {
 
 test("listGeometry: a short side-by-side popup keeps its preview", () => {
   const g = listGeometry({
+    layout: SURFACES.popup.layout,
     columns: 200,
     rows: 20,
     total: 10,
@@ -1327,6 +1343,7 @@ test("listGeometry: a short side-by-side popup keeps its preview", () => {
 
 test("listGeometry: p hides a side-by-side preview and the list takes the width", () => {
   const g = listGeometry({
+    layout: SURFACES.popup.layout,
     columns: 200,
     rows: 50,
     total: 2,
@@ -1345,6 +1362,7 @@ test("listGeometry: p hides a side-by-side preview and the list takes the width"
 test("listGeometry: an empty list ignores the auto rule and p", () => {
   for (const previewOverride of [null, false]) {
     const g = listGeometry({
+      layout: SURFACES.popup.layout,
       columns: 121,
       rows: 20,
       total: 0,
@@ -2197,7 +2215,15 @@ const geometryAt = (
   rows: number,
   total: number,
   selected = 0,
-) => listGeometry({ columns, rows, total, selected, prevOffset: 0 });
+) =>
+  listGeometry({
+    columns,
+    rows,
+    total,
+    selected,
+    prevOffset: 0,
+    layout: SURFACES.popup.layout,
+  });
 
 test("cardIndexAt: full cards own their padding rows", () => {
   const g = geometryAt(200, 50, 2);

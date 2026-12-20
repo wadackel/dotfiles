@@ -94,9 +94,7 @@ import {
   FreeWindowLine,
   HintBar,
   type ListScreen,
-  PaneRowLine,
   previewFooterTokens,
-  SidebarRowLine,
   type TaskProgress,
   UsageCard,
   usageCardRows,
@@ -111,6 +109,13 @@ import {
 } from "../shared/agent-usage.ts";
 import { startupLogLine, trace } from "./trace.ts";
 import { registerFollower, steppedPaneFor } from "./followers.ts";
+import {
+  agentowerMode,
+  drawsTaskProgress,
+  type Surface,
+  type SurfaceLayout,
+  SURFACES,
+} from "./surface.ts";
 import { parseProcesses } from "../shared/agent-presence.ts";
 import {
   buildPrQuery,
@@ -190,13 +195,6 @@ const MIN_PREVIEW = 14;
 // line of a wider pane, so below this the preview goes under the list at full
 // width instead.
 const STACK_BELOW_COLS = 130;
-// A stacked list stops growing at this share of the rows and scrolls instead,
-// so a long list never squeezes the preview, and the preview a long list
-// leaves is as tall as it gets.
-const STACK_LIST_SHARE = 0.4;
-// The sidebar's preview is opened on purpose, so the list keeps more of the
-// column than the popup's does.
-const SIDEBAR_LIST_SHARE = 0.65;
 // Blank row between a stacked list and the card under it.
 const STACK_GUTTER = 1;
 // A stacked popup this short starts with the preview hidden.
@@ -312,8 +310,6 @@ function stackedRows(opts: {
   preview: boolean;
   usageRows: number;
   listShare: number;
-  // The sidebar's preview is opened on purpose, so a short list hands it
-  // every row it does not use.
   shrinkToCards: boolean;
 }): { bodyHeight: number; previewRows: number } {
   const { avail, total } = opts;
@@ -376,12 +372,10 @@ export function listGeometry(opts: {
   usageRows?: number;
   // What `p` chose; null leaves it to the height.
   previewOverride?: boolean | null;
-  // The WezTerm sidebar: one column at any width, and the preview closed
-  // until `p` opens it.
-  sidebar?: boolean;
+  layout: SurfaceLayout;
 }): ListGeometry {
-  const sidebar = opts.sidebar ?? false;
-  const split = sidebar
+  const { layout } = opts;
+  const split = layout.columns === "single"
     ? {
       stacked: true,
       listWidth: opts.columns,
@@ -393,7 +387,8 @@ export function listGeometry(opts: {
   // card with it where `p` cannot bring it back.
   const wanted = opts.total === 0 ||
     (opts.previewOverride ??
-      (!sidebar && !(stacked && opts.rows < STACK_HIDE_PREVIEW_BELOW_ROWS)));
+      (layout.previewDefault === "by-height" &&
+        !(stacked && opts.rows < STACK_HIDE_PREVIEW_BELOW_ROWS)));
   const listWidth = stacked || wanted ? split.listWidth : opts.columns;
   const previewWidth = stacked || wanted ? split.previewWidth : 0;
   const topRows = TOP_ROWS;
@@ -405,8 +400,8 @@ export function listGeometry(opts: {
       previewWidth,
       preview: wanted,
       usageRows: opts.usageRows ?? 0,
-      listShare: sidebar ? SIDEBAR_LIST_SHARE : STACK_LIST_SHARE,
-      shrinkToCards: sidebar,
+      listShare: layout.listShare,
+      shrinkToCards: layout.shrinkToCards,
     })
     : { bodyHeight: avail, previewRows: opts.rows - topRows };
   const previewShown = stacked
@@ -746,6 +741,22 @@ export async function readTaskProgressForRow(
     return await readTaskProgress(row.sessionId);
   }
   return null;
+}
+
+// Empty where no card draws the progress (the sidebar), so it reads no
+// session directory on start or on a tick.
+async function readAllTaskProgress(
+  surface: Surface,
+  rows: PaneRow[],
+): Promise<Map<string, TaskProgress | null>> {
+  if (!drawsTaskProgress(surface)) return new Map();
+  return new Map(
+    await Promise.all(
+      rows.map(async (row) =>
+        [row.paneId, await readTaskProgressForRow(row)] as const
+      ),
+    ),
+  );
 }
 
 // Per-agent live-pane allowlist + isLivePaneCommand live in pane_row.ts so
@@ -1345,15 +1356,6 @@ function Preview(
   );
 }
 
-// "popup" is the one-shot prefix+e picker. "sidebar" (--sidebar) runs in a
-// 48-column WezTerm pane beside tmux, outside it, with its own row layout, and
-// stays open after a jump, which moves the client beside it.
-export type AgentowerMode = "popup" | "sidebar";
-
-export function agentowerMode(args: string[]): AgentowerMode {
-  return args.includes("--sidebar") ? "sidebar" : "popup";
-}
-
 function App({
   initialRows,
   initialTmuxError,
@@ -1361,7 +1363,7 @@ function App({
   initialTaskProgress,
   initialUsages,
   prefixKey,
-  mode,
+  surface,
   onSelect,
   initialPreviewOverride,
   onPreviewChange,
@@ -1378,7 +1380,7 @@ function App({
   initialTaskProgress: Map<string, TaskProgress | null>;
   initialUsages: AgentUsage[];
   prefixKey: string | null;
-  mode: AgentowerMode;
+  surface: Surface;
   onSelect: (row: PaneRow | null) => void;
   initialPreviewOverride: boolean | null;
   onPreviewChange?: (shown: boolean) => void;
@@ -1594,14 +1596,9 @@ function App({
         );
         if (cancelled) return;
         const merged = mergePendingLabels(r, pendingLabelWrites.current);
-        // Fetch task progress for every supported pane in parallel. Failures are
-        // isolated (readTaskProgress swallows them) so one bad session dir does
-        // not block the whole tick.
-        const entries = await Promise.all(
-          r.map(async (row) =>
-            [row.paneId, await readTaskProgressForRow(row)] as const
-          ),
-        );
+        // Failures are isolated (readTaskProgress swallows them) so one bad
+        // session dir does not block the whole tick.
+        const entries = await readAllTaskProgress(surface, r);
         // A rejected usage read leaves the previous footer standing instead of
         // blanking it, which would resize the preview column for one tick.
         const [nextUsages, nextClientPane, nextPrCache] = await Promise.all([
@@ -1620,7 +1617,7 @@ function App({
           setTmuxError(tmuxError);
           setPrCache(prCacheRef.current);
           if (nextFree) setFree(nextFree);
-          setTaskProgressMap(new Map(entries));
+          setTaskProgressMap(entries);
           if (nextUsages) setUsages(nextUsages);
           // Read with no rows behind it, the client's pane would seem to come
           // back into the list on the next tick and pull a j/k back to it.
@@ -1851,7 +1848,6 @@ function App({
 
   // The render, the mouse handler and `p` all read the frame from here, so a
   // click and a toggle act on the layout that is on screen.
-  const sidebar = mode === "sidebar";
   const geometryNow = (override = previewOverride) =>
     listGeometry({
       columns: size.columns,
@@ -1861,7 +1857,7 @@ function App({
       prevOffset: listOffset.current,
       usageRows: usageCardRows(usages),
       previewOverride: override,
-      sidebar,
+      layout: surface.layout,
     });
 
   const handleMouse = (mouse: MouseReport) => {
@@ -1881,7 +1877,7 @@ function App({
     if (mouse.button === MOUSE_LEFT) {
       if (hit === live.current.index) {
         onSelect(target);
-        if (mode === "popup") exit();
+        if (surface.onJump === "close") exit();
       } else {
         stopAutoCycle();
         selectIndex(hit);
@@ -1917,9 +1913,8 @@ function App({
       "escape" | "return" | "upArrow" | "downArrow" | "leftArrow" | "rightArrow"
     >,
   ): boolean => {
-    // Escape closes only the popup: a stray press must not take down a
-    // sidebar that is meant to stay on screen.
-    if (input === "q" || (key.escape && mode === "popup")) {
+    // A stray Escape must not take down a surface meant to stay on screen.
+    if (input === "q" || (key.escape && surface.escapeCloses)) {
       onSelect(null);
       exit();
       return true;
@@ -1934,7 +1929,7 @@ function App({
           Date.now(),
         ),
       );
-      if (mode !== "popup") return false;
+      if (surface.onJump !== "close") return false;
       exit();
       return true;
     }
@@ -2123,25 +2118,15 @@ function App({
                 sessionSummary:
                   summaries.get(`${row.agent}/${row.sessionId}`) ?? undefined,
               };
-              const selected = view.offset + i === index;
-              return sidebar
-                ? (
-                  <SidebarRowLine
-                    key={row.paneId}
-                    row={withSummary}
-                    selected={selected}
-                    listWidth={listWidth}
-                  />
-                )
-                : (
-                  <PaneRowLine
-                    key={row.paneId}
-                    row={withSummary}
-                    selected={selected}
-                    taskProgress={taskProgressMap.get(row.paneId) ?? null}
-                    listWidth={listWidth}
-                  />
-                );
+              return (
+                <surface.RowLine
+                  key={row.paneId}
+                  row={withSummary}
+                  selected={view.offset + i === index}
+                  taskProgress={taskProgressMap.get(row.paneId) ?? null}
+                  listWidth={listWidth}
+                />
+              );
             })}
       </Box>
       {!empty && view.scrolling && (
@@ -2220,18 +2205,18 @@ function App({
 // ---- Main ----
 
 export async function main(): Promise<void> {
-  const mode = agentowerMode(process.argv.slice(2));
-  if (mode === "popup" && !process.env.TMUX) {
+  const surface = SURFACES[agentowerMode(process.argv.slice(2))];
+  if (surface.requiresTmux && !process.env.TMUX) {
     console.error("agentower must run inside tmux");
     process.exit(2);
   }
-  // Parallel with fetchPanes so the footer costs the popup no extra startup
-  // latency — the whole reason Agentower is AOT-compiled in the first place.
-  // The prefix chord exists to close a popup that swallows every key, so the
-  // sidebar skips it.
-  const clientTty = mode === "sidebar"
-    ? process.env.AGENTOWER_CLIENT_TTY || null
-    : null;
+  // The client a jump moves. bind-key e writes the pressing client's tty next
+  // to AGENTOWER_FROM_PANE: tmux does not count keys typed into a popup as its
+  // client's activity, so without -c a key typed into another window while the
+  // popup is open sends that window's client instead. Without the variable a
+  // jump names no client.
+  const jumpClient = process.env[surface.jumpClientEnv] || null;
+  const clientTty = surface.followsClient ? jumpClient : null;
   if (clientTty) registerFollower();
   // tmux.conf bind-key e writes AGENTOWER_FROM_PANE to the session environment via
   // `set-environment` BEFORE display-popup runs; the popup process inherits the value at spawn.
@@ -2240,7 +2225,11 @@ export async function main(): Promise<void> {
   // diagnostic samples captured in plan 20260429T1822-picker-cursor-from-pane-fix. Routing the
   // value through session env, set BEFORE display-popup, sidesteps that quirk.
   // Reserved TMUX_PANE is unsuitable: tmux overwrites it with the popup's own pane id at spawn.
-  const fromPane = process.env.AGENTOWER_FROM_PANE ?? null;
+  const fromPane = surface.fromPaneEnv
+    ? process.env[surface.fromPaneEnv] || null
+    : null;
+  // Parallel with fetchPanes so the footer costs the popup no extra startup
+  // latency — the whole reason Agentower is AOT-compiled in the first place.
   const [
     { rows: paneRows, tmuxError },
     usages,
@@ -2252,15 +2241,13 @@ export async function main(): Promise<void> {
   ] = await Promise.all([
     fetchPanes(false),
     readAllAgentUsage(),
-    mode === "popup" ? readPrefixKey() : null,
-    mode === "popup" ? readPreviewOption() : null,
+    surface.prefixCloses ? readPrefixKey() : null,
+    surface.previewMemory === "tmux-option" ? readPreviewOption() : null,
     readClientPane(clientTty),
     readPrCache(),
     // The pane the popup usually opens on, so its preview is in the first
     // frame rather than one capture later; wasted when the preview is closed.
-    mode === "popup" && fromPane
-      ? capturePane(fromPane).catch(() => null)
-      : null,
+    fromPane ? capturePane(fromPane).catch(() => null) : null,
   ]);
   const rows = withPrs(paneRows, prCache);
   trace("io-done");
@@ -2268,14 +2255,6 @@ export async function main(): Promise<void> {
     ? { paneId: fromPane, text: fromPaneCapture }
     : null;
 
-  // The client a jump moves. bind-key e writes the pressing client's tty next
-  // to AGENTOWER_FROM_PANE: tmux does not count keys typed into a popup as its
-  // client's activity, so without -c a key typed into another window while the
-  // popup is open sends that window's client instead. A sidebar started
-  // without AGENTOWER_CLIENT_TTY names none.
-  const jumpClient = mode === "popup"
-    ? process.env.AGENTOWER_FROM_CLIENT || null
-    : clientTty;
   const initialSelectedPaneId =
     [fromPane, clientPane].find((pane) =>
       pane && rows.some((r) => r.paneId === pane)
@@ -2285,13 +2264,7 @@ export async function main(): Promise<void> {
   // progress segments appear a full tick after the popup opens and shift the
   // row layout under the cursor; the reads are a readDir per pane against a
   // directory that is usually absent.
-  const initialTaskProgress = new Map(
-    await Promise.all(
-      rows.map(async (row) =>
-        [row.paneId, await readTaskProgressForRow(row)] as const
-      ),
-    ),
-  );
+  const initialTaskProgress = await readAllTaskProgress(surface, rows);
 
   const result: { value: PaneRow | null } = { value: null };
   // Chained so a second Enter cannot interleave its switch-client /
@@ -2299,7 +2272,7 @@ export async function main(): Promise<void> {
   // failing tmux command, so the catch is only for a failed spawn, which must
   // not end a process that is meant to stay up.
   let jumps = Promise.resolve();
-  const onSelect = mode === "popup"
+  const onSelect = surface.onJump === "close"
     ? (r: PaneRow | null) => {
       trace("select");
       result.value = r;
@@ -2315,7 +2288,7 @@ export async function main(): Promise<void> {
   // like `jumps`, so an Escape right after `p` does not cut the write.
   let previewWrites = Promise.resolve();
   const labelWrites = { current: Promise.resolve() };
-  const onPreviewChange = mode === "popup"
+  const onPreviewChange = surface.previewMemory === "tmux-option"
     ? (shown: boolean) => {
       previewWrites = previewWrites.then(async () => {
         await tmuxRun([
@@ -2339,7 +2312,7 @@ export async function main(): Promise<void> {
       initialTaskProgress={initialTaskProgress}
       initialUsages={usages}
       prefixKey={prefixKey}
-      mode={mode}
+      surface={surface}
       onSelect={onSelect}
       initialPreviewOverride={initialPreviewOverride}
       onPreviewChange={onPreviewChange}
@@ -2385,7 +2358,7 @@ export async function main(): Promise<void> {
     await jumpTo(picked.paneId, jumpClient);
     trace("jump-done");
   }
-  if (mode === "popup") {
+  if (surface.startupLog) {
     await appendStartupLog(startupLogLine(STARTUP_LOG_MARKS, [
       `rows=${rows.length}`,
     ]));
