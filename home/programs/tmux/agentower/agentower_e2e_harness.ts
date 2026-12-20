@@ -128,6 +128,14 @@ export interface ServerOpts {
 // user config.
 const TMUX_PREFIX = ["-f", "/dev/null", "-L", SOCKET] as const;
 
+// `-L` picks the socket, but a command without `-t` still takes its pane from
+// TMUX_PANE, and the one a suite started inside tmux inherits names a pane of
+// the developer's server: `display-message -c A -p '#{client_tty}'` then
+// answered for whichever sandbox pane had that id (S128 read client B's tty).
+// Every tmux call and every child of this process inherits the deletion.
+delete process.env.TMUX_PANE;
+delete process.env.TMUX;
+
 // Run a tmux command against the isolated socket. Non-zero exit throws with
 // stderr included (fail-fast; differs from agentower.tsx:tmuxRun which logs and
 // continues — tests want hard failures).

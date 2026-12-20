@@ -1861,7 +1861,7 @@ test("S32: expired window renders -- instead of a percentage", async () => {
   }
 });
 
-test("S128: agy groups get their own rows; an agent whose windows all reset leaves", async () => {
+test("S129: agy groups get their own rows; an agent whose windows all reset leaves", async () => {
   await setupServer();
   try {
     await createClaudePane({ status: "running", prompt: "agy-usage-xxx" });
