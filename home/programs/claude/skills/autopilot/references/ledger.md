@@ -27,9 +27,9 @@ Advisor: <agent id>
 
 ## Units
 
-| # | Unit | Agent | Branch | Start sha | Do file | Review | Check | PR | ALL_PASS head | Verified by | State |
-|---|------|-------|--------|-----------|---------|--------|-------|----|---------------|-------------|-------|
-| 1 | <unit> | <agent id> | <branch> | <sha> | <do file path> | PASS at <Review head> | CLEAR (check 2) | <url> | <full sha from the unit's report> | <how> | done / merged / in progress / parked / todo |
+| # | Unit | Agent | Model | Branch | Start sha | Do file | Review | Check | PR | ALL_PASS head | Verified by | State |
+|---|------|-------|-------|--------|-----------|---------|--------|-------|----|---------------|-------------|-------|
+| 1 | <unit> | <agent id> | sonnet / opus | <branch> | <sha> | <do file path> | PASS at <Review head> | CLEAR (check 2) | <url> | <full sha from the unit's report> | <how> | done / merged / in progress / parked / todo |
 
 ## Run rules
 
