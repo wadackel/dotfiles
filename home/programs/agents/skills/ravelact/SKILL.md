@@ -24,8 +24,8 @@ matches the installed version. Before running any other `ravelact` command,
 read the overview first, then the topic for each command you plan to run:
 
 ```sh
-ravelact skill            # 1. overview: conventions, exit codes, topic list
-ravelact skill <topic>    # 2. one command (e.g. `callers`) or guide (`findings`, `recipes`)
+ravelact skill get overview    # 1. overview: conventions, exit codes, topic list
+ravelact skill get <topic>     # 2. one command (e.g. `callers`) or guide (`findings`, `recipes`)
 ```
 
 If `ravelact` is not on PATH, or `skill` is an unrecognized subcommand, the
