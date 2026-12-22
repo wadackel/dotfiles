@@ -170,6 +170,37 @@ test("allows a no-Bash reviewer given a .gate.diff path", async () => {
   assertEquals(code, 0);
 });
 
+test("allows any .diff or .patch path on the Diff file line, and rejects non-diff paths", async () => {
+  for (
+    const diffPath of [
+      "/tmp/autopilot-u7/u7.gate2.diff",
+      "/tmp/autopilot-u2/review.diff",
+      "/tmp/autopilot-u4/diff.patch",
+    ]
+  ) {
+    const { code, stderr } = await runHook({
+      tool_name: "Agent",
+      tool_input: {
+        subagent_type: "code-reviewer",
+        prompt: `Diff file: ${diffPath}\n\n${RULE}`,
+      },
+    });
+    assertEquals(code, 0, `${diffPath}: ${stderr}`);
+  }
+  for (
+    const badPrompt of [
+      `Diff file: /tmp/notes.md\n\n${RULE}`,
+      `See review.diff for context.\n\n${RULE}`,
+    ]
+  ) {
+    const { code } = await runHook({
+      tool_name: "Agent",
+      tool_input: { subagent_type: "code-reviewer", prompt: badPrompt },
+    });
+    assertEquals(code, 2, `should block: ${badPrompt}`);
+  }
+});
+
 test("allows a no-Bash reviewer given inline diff hunks", async () => {
   const { code } = await runHook({
     tool_name: "Agent",

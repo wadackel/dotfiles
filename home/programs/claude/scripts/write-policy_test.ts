@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { run } from "../../agents/lib/proc.ts";
 import {
   findIdentifiers,
+  hasInlinePythonFileWrite,
   hintKey,
   isFixturePath,
   newContent,
@@ -177,6 +178,61 @@ test("entry point: the allow marker in the new content passes (exit 0)", async (
     },
   });
   assertEquals(code, 0);
+});
+
+test("hasInlinePythonFileWrite blocks inline python file edits and allows read-only or non-python heredocs", () => {
+  assertEquals(
+    hasInlinePythonFileWrite(
+      "cd ~/repo && python3 - <<'EOF'\np='src/a.ts'\ns=open(p).read()\nopen(p, 'w').write(s)\nEOF",
+    ),
+    true,
+  );
+  assertEquals(
+    hasInlinePythonFileWrite(
+      "python3 -c \"from pathlib import Path; Path('a.txt').write_text('x')\"",
+    ),
+    true,
+  );
+  assertEquals(
+    hasInlinePythonFileWrite(
+      "python3 - <<'PY'\nimport json\nprint(json.load(open('a.json')))\nPY",
+    ),
+    false,
+  );
+  assertEquals(
+    hasInlinePythonFileWrite("python3 scripts/generate.py --out a.json"),
+    false,
+  );
+  assertEquals(
+    hasInlinePythonFileWrite(
+      "git commit -F - <<'EOF'\nBlock python3 file writes\n\npython3 -c \"open('a', 'w').write('x')\"\nEOF",
+    ),
+    false,
+  );
+});
+
+test("entry point: inline python file writes in Bash are blocked unless allow-marked", async () => {
+  const blocked = await invokeHook({
+    tool_name: "Bash",
+    tool_input: {
+      command:
+        "cd ~/repo && python3 - <<'EOF'\nopen('a.ts', 'w').write('hi')\nEOF",
+    },
+  });
+  assertEquals(blocked.code, 2, blocked.stderr);
+  assertEquals(blocked.stdout, "");
+  assertStringIncludes(blocked.stderr, "Inline python file write in Bash");
+  assertStringIncludes(blocked.stderr, "Use Edit or Write instead");
+
+  const escaped = await invokeHook({
+    tool_name: "Bash",
+    tool_input: {
+      command:
+        "# write-policy: allow\npython3 -c \"open('/tmp/a.bin', 'wb').write(b'x')\"",
+    },
+  });
+  assertEquals(escaped.code, 0, escaped.stderr);
+  assertEquals(escaped.stdout, "");
 });
 
 test("entry point: other tools and malformed input are ignored (exit 0)", async () => {

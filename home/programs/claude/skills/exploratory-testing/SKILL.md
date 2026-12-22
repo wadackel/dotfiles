@@ -27,7 +27,7 @@ Each finding is one of four kinds, named this way in the ledger and the report (
 
 - Ledger: `~/.claude/plans/<YYYYMMDDTHHmm>-<slug>.explore.md`, written by you only. It holds `Status:` (`planning` / `running` / `done`), the target, the qa report it started from if any, the commit tested, the evidence and sandbox paths, the agreement, a charter table (id, mission, status), a finding table (id, kind, title, status, issue number), and the sessions spent. After compaction or a restart it is the truth, not the summary.
 - Evidence: `<repo>/.wadackel/explore/<YYYY-MM-DD_HH-MM>_<slug>/` (`.wadackel/` is ignored globally): `map.md`, `recipe.md`, `sessions/<id>/`, `findings/<id>-<n>/`, `report.md`.
-- Sandbox: a directory outside every repository (`mktemp -d "${TMPDIR:-/tmp}/explore.XXXXXX"`), made and run with `${CLAUDE_SKILL_DIR}/scripts/explore-sandbox.ts`; its `help` lists the commands and what `exec` isolates.
+- Sandbox: a directory outside every repository under `/tmp` (`mktemp -d "/tmp/explore.XXXXXX"` — not `$TMPDIR`, which resolves under `/var/folders` on macOS and hits `Edit(//var/**)` deny rules), made and run with `${CLAUDE_SKILL_DIR}/scripts/explore-sandbox.ts`; its `help` lists the commands and what `exec` isolates.
 
 ## Isolation
 

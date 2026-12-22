@@ -39,12 +39,53 @@ type HookInput = {
   agent_id?: string;
   tool_name?: string;
   tool_input?: {
+    command?: string;
     file_path?: string;
     content?: string;
     new_string?: string;
     edits?: Array<{ new_string?: string }>;
   };
 };
+
+const HEREDOC_HEADER = /<<-?\s*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_]\w*))/;
+const INLINE_PYTHON_CMD =
+  /(?:^|[;&|]\s*)(?:(?:[A-Za-z_]\w*=\S*|env(?:\s+-[a-zA-Z0-9]+|\s+[A-Za-z_]\w*=\S*)*)\s+)*python3?(?:\.\d+)?(?:\s+-[a-zA-Z0-9]+)*\s+(?:-c\b|-(?:\s|$)|<<)/;
+const INLINE_PYTHON_C =
+  /(?:^|[;&|]\s*)(?:(?:[A-Za-z_]\w*=\S*|env(?:\s+-[a-zA-Z0-9]+|\s+[A-Za-z_]\w*=\S*)*)\s+)*python3?(?:\.\d+)?(?:\s+-[a-zA-Z0-9]+)*\s+-c\b/;
+const PYTHON_FILE_WRITE =
+  /open\s*\([^)]*,\s*['"][wax+rbt]*[wax+][wax+rbt]*['"]|open\s*\([^)]*\bmode\s*=\s*['"][wax+rbt]*[wax+][wax+rbt]*['"]|\.write_text\s*\(|\.write_bytes\s*\(|fileinput\.input\s*\([^)]*\binplace\s*=\s*True/;
+
+// Inspects only inline python code (-c or heredoc body) rather than the full command
+// string, so non-python heredocs (git commit messages, docs) that quote python3 do not trip.
+export function hasInlinePythonFileWrite(command: string): boolean {
+  const lines = command.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const hd = HEREDOC_HEADER.exec(line);
+    const isPyLine = INLINE_PYTHON_CMD.test(line);
+    if (hd) {
+      const delim = hd[1] ?? hd[2] ?? hd[3];
+      const bodyStart = i + 1;
+      let bodyEnd = lines.length;
+      for (let j = bodyStart; j < lines.length; j++) {
+        if (lines[j].trim() === delim) {
+          bodyEnd = j;
+          break;
+        }
+      }
+      if (isPyLine) {
+        const body = lines.slice(bodyStart, bodyEnd).join("\n");
+        if (PYTHON_FILE_WRITE.test(body)) return true;
+      }
+      i = bodyEnd;
+      continue;
+    }
+    if (INLINE_PYTHON_C.test(line) && PYTHON_FILE_WRITE.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function isFixturePath(path: string): boolean {
   const base = path.slice(path.lastIndexOf("/") + 1);
@@ -110,6 +151,24 @@ if (import.meta.main) {
   try {
     input = JSON.parse(await text(process.stdin));
   } catch {
+    process.exit(0);
+  }
+  if (input.tool_name === "Bash") {
+    const command = input.tool_input?.command ?? "";
+    if (
+      command &&
+      !command.includes(ALLOW_MARKER) &&
+      hasInlinePythonFileWrite(command)
+    ) {
+      console.error(
+        [
+          "[write-policy] Inline python file write in Bash",
+          "Use Edit or Write instead (Bash python writes bypass write-policy and file-history, and trigger auto-mode denials).",
+          `Add "# ${ALLOW_MARKER}" to the command only if an inline python write is genuinely required.`,
+        ].join("\n"),
+      );
+      process.exit(2);
+    }
     process.exit(0);
   }
   if (!input.tool_name || !TOOLS.has(input.tool_name)) process.exit(0);
