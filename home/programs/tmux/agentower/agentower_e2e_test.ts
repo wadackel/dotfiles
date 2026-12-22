@@ -27,6 +27,7 @@ import {
   innerPaths,
   innerTmux,
   listCards,
+  LIVE_BIN_PATHS,
   paneExitCode,
   runInnerCli,
   sandboxEnv,
@@ -2881,7 +2882,7 @@ test("S60: the preview's last row is the pane's last row", async () => {
 test("S61: a pane in a session named with ':' previews and is jumped to", async () => {
   await setupServer({ cols: 120, rows: 40 });
   try {
-    const stub = `/tmp/agentower-e2e-bin-${process.pid}/.claude-wrapped`;
+    const stub = LIVE_BIN_PATHS.claude;
     const paneId = (await tmux([
       "new-session",
       "-d",
@@ -2930,7 +2931,7 @@ test("S61: a pane in a session named with ':' previews and is jumped to", async 
 // takes over. Printed by the pane itself: the suite's write scope does not
 // reach the pane's tty.
 async function printingClaudePane(script: string): Promise<string> {
-  const stub = `/tmp/agentower-e2e-bin-${process.pid}/.claude-wrapped`;
+  const stub = LIVE_BIN_PATHS.claude;
   if (script.includes("'")) throw new Error("script must not contain '");
   const paneId = (await tmux([
     "new-window",

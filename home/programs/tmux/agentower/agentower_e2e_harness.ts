@@ -18,12 +18,14 @@
 //   }
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmod,
   mkdir,
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -48,13 +50,6 @@ const POLL_INTERVAL_MS = 50;
 // /usr/bin/cc is the one path that reliably makes the kernel's p_comm match
 // the binary's basename. The opencode stub uses the 15-char form
 // `.opencode-wrapp` so MAXCOMLEN truncation is a no-op.
-const LIVE_BIN_DIR = `/tmp/agentower-e2e-bin-${process.pid}`;
-const LIVE_BIN_PATHS: Record<string, string> = {
-  claude: `${LIVE_BIN_DIR}/.claude-wrapped`,
-  opencode: `${LIVE_BIN_DIR}/.opencode-wrapp`,
-  "codex": `${LIVE_BIN_DIR}/.codex-wrapped`,
-  agy: `${LIVE_BIN_DIR}/agy`,
-};
 const LIVE_BIN_BASENAMES: Record<string, string> = {
   claude: ".claude-wrapped",
   opencode: ".opencode-wrapp",
@@ -111,6 +106,18 @@ int main(int argc, char **argv) {
   return 0;
 }
 `;
+// Named by what the stubs are built from. A name made from the pid came round
+// again and handed a run the stubs of an older source. Removing them at the end
+// is no way out: `bun test` fires no exit event.
+const LIVE_BIN_DIR = `/tmp/agentower-e2e-bin-${
+  createHash("sha256").update(LIVE_BIN_SOURCE).digest("hex").slice(0, 12)
+}`;
+export const LIVE_BIN_PATHS: Record<string, string> = {
+  claude: `${LIVE_BIN_DIR}/.claude-wrapped`,
+  opencode: `${LIVE_BIN_DIR}/.opencode-wrapp`,
+  "codex": `${LIVE_BIN_DIR}/.codex-wrapped`,
+  agy: `${LIVE_BIN_DIR}/agy`,
+};
 const DEFAULT_TIMEOUT_MS = (() => {
   const raw = process.env.AGENTOWER_E2E_TIMEOUT_MS;
   if (!raw) return 5000;
@@ -176,13 +183,29 @@ export interface ServerOpts {
 // user config.
 const TMUX_PREFIX = ["-f", "/dev/null", "-L", SOCKET] as const;
 
-// `-L` picks the socket, but a command without `-t` still takes its pane from
-// TMUX_PANE, and the one a suite started inside tmux inherits names a pane of
-// the developer's server: `display-message -c A -p '#{client_tty}'` then
-// answered for whichever sandbox pane had that id (S128 read client B's tty).
-// Every tmux call and every child of this process inherits the deletion.
-delete process.env.TMUX_PANE;
-delete process.env.TMUX;
+// Only these reach the sandbox: tmux hands the environment of whoever starts the
+// server to every pane. A value left in the caller has moved a popup to another
+// client (TMUX_PANE) and stopped Ink from drawing (CI). A variable a scenario
+// needs goes in its own `env`, not here.
+const INHERITED = new Set([
+  "HOME",
+  "LANG",
+  "LOGNAME",
+  "PATH",
+  "SHELL",
+  "TERM",
+  "TMPDIR",
+  "USER",
+  "BUN_RUNTIME_TRANSPILER_CACHE_PATH",
+  // Without it /etc/zshenv replaces PATH in a pane.
+  "__NIX_DARWIN_SET_ENVIRONMENT_DONE",
+  "AGENTOWER_E2E_BIN",
+  "AGENTOWER_E2E_TIMEOUT_MS",
+  "AGENTOWER_SUMMARY_CAPTURE",
+]);
+for (const key of Object.keys(process.env)) {
+  if (!INHERITED.has(key)) delete process.env[key];
+}
 
 // Run a tmux command against the isolated socket. Non-zero exit throws with
 // stderr included (fail-fast; differs from agentower.tsx:tmuxRun which logs and
@@ -270,25 +293,15 @@ export async function setupServer(opts: ServerOpts = {}): Promise<void> {
   await ensureLiveBin();
 }
 
-// Compile per-agent stubs used by liveCommand-mode panes. Idempotent across
-// setupServer calls within a single test run: each binary is compiled once
-// per process and cached across test cases on the same PID. What an earlier
-// process of the same PID left is removed: its stubs may not know an `ends`.
-let liveBinCleared = false;
+// Compile the per-agent stubs of liveCommand-mode panes that are not there yet.
+// Runs share the directory, so each stub arrives whole through a rename.
 async function ensureLiveBin(): Promise<void> {
-  if (!liveBinCleared) {
-    await rm(LIVE_BIN_DIR, { recursive: true, force: true });
-    liveBinCleared = true;
-  }
-  const mkdir = await run("mkdir", ["-p", LIVE_BIN_DIR]);
-  if (mkdir.code !== 0) {
-    const err = mkdir.stderr.trim();
-    throw new Error(`Failed to create ${LIVE_BIN_DIR}: ${err}`);
-  }
+  await mkdir(LIVE_BIN_DIR, { recursive: true });
   for (const path of Object.values(LIVE_BIN_PATHS)) {
     if (await runSilent("test", ["-f", path]) === 0) continue;
 
-    const { code, stderr } = await run("cc", ["-x", "c", "-o", path, "-"], {
+    const partial = `${path}.${process.pid}`;
+    const { code, stderr } = await run("cc", ["-x", "c", "-o", partial, "-"], {
       stdin: LIVE_BIN_SOURCE,
     });
     if (code !== 0) {
@@ -297,6 +310,7 @@ async function ensureLiveBin(): Promise<void> {
         `Failed to compile live stub ${path} with /usr/bin/cc: ${err}`,
       );
     }
+    await rename(partial, path);
   }
 }
 
@@ -693,11 +707,7 @@ export async function waitForExit(
 }
 
 // Kill the isolated server. Best-effort; safe to call multiple times.
-// The compiled LIVE_BIN_DIR stub is intentionally NOT removed here — it is
-// reused across every test within the same process (the file is
-// only 33 KB and recompiling per-test would add ~50ms * N overhead). The
-// `/tmp/agentower-e2e-bin-$PID` path is claimed by PID so concurrent test runs
-// do not collide; the OS reclaims /tmp on reboot.
+// The compiled stubs stay for the next test and the next run.
 export async function teardown(): Promise<void> {
   await teardownInner();
   await tmuxRunAllowFail(["kill-server"]);
