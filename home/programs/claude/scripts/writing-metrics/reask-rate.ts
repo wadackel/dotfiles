@@ -107,6 +107,15 @@ function userText(r: Record<string, unknown>): string | null {
   return null;
 }
 
+// 要約本文の先頭にタグが付く場合があり接頭辞だけでは漏れるため、`isCompactSummary` も見る
+function isCompactionContinuation(r: Record<string, unknown>): boolean {
+  if (r.type !== "user") return false;
+  return r.isCompactSummary === true ||
+    (userText(r)?.trimStart().startsWith(
+      "This session is being continued from a previous conversation",
+    ) ?? false);
+}
+
 function assistantText(r: Record<string, unknown>): string | null {
   if (r.type !== "assistant") return null;
   const blocks =
@@ -136,6 +145,11 @@ export function collectPairs(
       continue;
     }
     if (r.isSidechain) continue;
+    // isNoise で読み飛ばすだけだと圧縮前の返答が buf に残り、圧縮後の発話と組になる
+    if (isCompactionContinuation(r)) {
+      buf = [];
+      continue;
+    }
     if (r.type === "user" && r.isMeta) continue;
     const a = assistantText(r);
     if (a !== null) {

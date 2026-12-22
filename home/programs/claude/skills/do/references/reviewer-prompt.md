@@ -36,4 +36,4 @@ This change crosses: {boundaries}. `code-reviewer` reviews correctness, callers,
 
 ## Using the result
 
-Fix blocking (`MUST_FIX`) findings, then have `code-reviewer` check the fixes once; re-dispatch `security-auditor` only for a fix to its own `MUST_FIX`.
+Verify each blocking (`MUST_FIX`) finding against the code, tests, and intent before editing: fix valid defects and drop an invalid objection with concrete evidence. Then have `code-reviewer` check the fixes once; re-dispatch `security-auditor` only for a fix to its own `MUST_FIX`.

@@ -102,6 +102,32 @@ test("collectPairs: 組の境界と除外", () => {
   assert(pairs[2].replyEndsWithQuestion === true);
 });
 
+test("collectPairs: compaction 継続は除外し圧縮前の buf も切る", () => {
+  const log = [
+    user("最初の依頼", "2026-12-22T00:00:00.000Z"),
+    assistant("圧縮前の返答。", "2026-12-22T00:00:01.000Z"),
+    user(
+      "This session is being continued from a previous conversation that ran out of context. 次は何をしたらいい？",
+      "2026-12-22T00:01:00.000Z",
+    ),
+    user("圧縮後の新しい依頼", "2026-12-22T00:02:00.000Z"),
+    assistant("圧縮後の返答。", "2026-12-22T00:02:05.000Z"),
+    user("<artifact>summary どういう意味？", "2026-12-22T00:03:00.000Z", {
+      isCompactSummary: true,
+      isMeta: true,
+    }),
+    user("続きの依頼", "2026-12-22T00:04:00.000Z"),
+    assistant("最後の返答。", "2026-12-22T00:04:05.000Z"),
+    user("分かりやすく説明して", "2026-12-22T00:05:00.000Z"),
+  ].join("\n") + "\n";
+
+  const pairs = collectPairs(log, "sess-cmp", -Infinity);
+  assertEquals(pairs.length, 1);
+  assertEquals(pairs[0].user, "分かりやすく説明して");
+  assertEquals(pairs[0].category, "explain");
+  assertEquals(pairs[0].replyChars, "最後の返答。".length);
+});
+
 async function withFixture<T>(fn: (root: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), "reask-rate-"));
   try {

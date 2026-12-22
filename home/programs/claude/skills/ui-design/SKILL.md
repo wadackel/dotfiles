@@ -32,6 +32,8 @@ Even when the request names the component, open the problem before designing: wh
 
 Make each mock as close to the real thing as a browser allows: real size, the product's actual screens and content around it, and real behavior (it scrolls, it reacts to the thumb). Read the product's code, tokens and screenshots before drawing, and make it openable on the target device. Choose the page's form for what this round decides: switching between directions, options side by side, sliders for open values, a mode at the device's size. Build it directly or with subagents for independent directions, whichever gives the better mock, and look at it in a browser (agent-browser skill) before showing it.
 
+When converging on a polished mock or screen, you may have a fresh subagent critique its rendered screenshots for visual flaws and run up to two refinement rounds before showing the user. When given multiple visual or specification sources (existing screens, sketches, docs), call out any inconsistencies between them.
+
 When the remaining question is feel on the device, say so and propose a throwaway build there instead of more browser rounds.
 
 Each image read stays in context for every later turn, so read the screenshots a judgment needs, not every one.
