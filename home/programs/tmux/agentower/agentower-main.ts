@@ -8,7 +8,8 @@
 // snapshot must not load ink, and the restore loads its picker on its own.
 // `--fetch-prs` is the PR fetch an open Agentower starts in the background
 // (pr_status.ts); it has no tty to switch. `--next` / `--prev` run from a
-// tmux key binding (step.ts) and never draw.
+// tmux key binding (step.ts) and never draw. `--end` is what `x` / `X` start in
+// the background (end_session.ts).
 
 import { trace } from "./trace.ts";
 
@@ -22,6 +23,10 @@ if (argv.includes("--snapshot") || argv.includes("--restore")) {
 if (argv.includes("--next") || argv.includes("--prev")) {
   const { runStep } = await import("./step.ts");
   process.exit(await runStep(argv));
+}
+if (argv.includes("--end")) {
+  const { runEnd } = await import("./end_session.ts");
+  process.exit(await runEnd(argv));
 }
 if (argv.includes("--fetch-prs")) {
   const { runPrFetch } = await import("./agentower.tsx");

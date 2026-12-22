@@ -52,6 +52,7 @@ const BASE: RowInputs = {
   defaultBranch: undefined,
   issueSlug: undefined,
   pr: null,
+  stopping: false,
   taskProgress: null,
 };
 
@@ -114,6 +115,7 @@ const SAMPLES: {
   defaultBranch: { on: "zqmain", with: { worktreeBranch: "zqmain" } },
   issueSlug: { on: "zq/issues", with: { prompt: "fix #12" } },
   pr: { on: PR },
+  stopping: { on: true },
   taskProgress: { on: { done: 3, total: 7 } },
 };
 

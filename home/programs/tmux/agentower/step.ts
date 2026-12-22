@@ -6,12 +6,8 @@
 import { run } from "../../agents/lib/proc.ts";
 import { parseProcesses } from "../shared/agent-presence.ts";
 import { nudgeFollowers } from "./followers.ts";
-import {
-  isStartupCodex,
-  PANE_SNAPSHOT_FORMAT,
-  parsePaneSnapshot,
-  selectPaneRows,
-} from "./pane_row.ts";
+import { isStartupCodex, selectPaneRows } from "./pane_row.ts";
+import { readSnapshots, tmux } from "./snapshots.ts";
 
 // The pane `step` panes after `from` in `order` (every pane, in list-panes -a
 // order) that is an agent pane, wrapping at either end. Walking every pane
@@ -33,14 +29,6 @@ export function stepTarget(
   return null;
 }
 
-// -u: under run-shell the locale is whatever the server started with, and a
-// client without UTF-8 rewrites the \x1f separators to `_`.
-async function tmux(args: string[]): Promise<string> {
-  const { code, stdout, stderr } = await run("tmux", ["-u", ...args]);
-  if (code !== 0) throw new Error(`tmux ${args[0]}: ${stderr.trim()}`);
-  return stdout;
-}
-
 export async function runStep(argv: string[]): Promise<number> {
   const step = argv.includes("--prev") ? -1 : 1;
   const [clientTty, fromPane] = argv.filter((arg) => !arg.startsWith("--"));
@@ -48,13 +36,7 @@ export async function runStep(argv: string[]): Promise<number> {
     console.error("usage: agentower --next|--prev <client_tty> <pane_id>");
     return 2;
   }
-  const snapshots =
-    (await tmux(["list-panes", "-a", "-F", PANE_SNAPSHOT_FORMAT]))
-      .split("\n")
-      .flatMap((line) => {
-        const snapshot = parsePaneSnapshot(line);
-        return snapshot ? [snapshot] : [];
-      });
+  const snapshots = await readSnapshots();
   let procs = parseProcesses("");
   if (snapshots.some(isStartupCodex)) {
     const ps = await run("ps", ["-A", "-o", "pid=,ppid=,comm="]);

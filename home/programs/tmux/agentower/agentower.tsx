@@ -1,7 +1,7 @@
 // Agentower: the tmux prefix+e popup that lists AI agent panes.
 // ink + React on Bun. SSOT: @pane_* tmux pane options written by claude-pane-status.ts.
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import {
   appendFile,
   mkdir,
@@ -13,7 +13,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { readSessionSummary } from "../../agents/memo/summary-cache.ts";
 import { Box, render, Text, useApp, useInput, useStdout } from "ink";
 import { run } from "../../agents/lib/proc.ts";
@@ -92,6 +92,7 @@ import {
   type EmptyMessage,
   emptyMessage,
   EmptyState,
+  type EndMessage,
   FreeWindowLine,
   HintBar,
   previewFooterTokens,
@@ -120,6 +121,12 @@ import {
 } from "./keymap.ts";
 import { type LiveState, useLiveState } from "./live_state.ts";
 import { registerFollower, steppedPaneFor } from "./followers.ts";
+import {
+  END_EXIT,
+  type EndRequest,
+  lossTexts,
+  readEndPlan,
+} from "./end_session.ts";
 import {
   agentowerMode,
   drawsTaskProgress,
@@ -906,25 +913,32 @@ export function withPrs(rows: PaneRow[], cache: PrCache | null): PaneRow[] {
   );
 }
 
-// Detached, so a popup closed before `gh` answers still leaves the answer in
-// the cache for the next one. A compiled binary runs itself; the source entry
-// is run through the same Bun with the shebang's flags.
-function spawnPrFetch(): void {
+// Another Agentower that outlives this one. A compiled binary runs itself; the
+// source entry is run through the same Bun with the shebang's flags.
+function spawnSelf(args: string[]): ChildProcess {
   const script = process.argv[1] ?? "";
-  const args = script.startsWith("/$bunfs/") ? ["--fetch-prs"] : [
-    "--no-env-file",
-    "--no-install",
-    "--config=/dev/null",
-    script,
-    "--fetch-prs",
-  ];
+  const child = spawn(
+    process.execPath,
+    script.startsWith("/$bunfs/") ? args : [
+      "--no-env-file",
+      "--no-install",
+      "--config=/dev/null",
+      script,
+      ...args,
+    ],
+    // A sidebar can outlive the worktree it was opened in, and Bun does not
+    // start in a directory that is gone.
+    { detached: true, stdio: "ignore", cwd: "/" },
+  );
+  child.unref();
+  return child;
+}
+
+// Detached, so a popup closed before `gh` answers still leaves the answer in
+// the cache for the next one.
+function spawnPrFetch(): void {
   try {
-    const child = spawn(process.execPath, args, {
-      detached: true,
-      stdio: "ignore",
-    });
-    child.on("error", () => {});
-    child.unref();
+    spawnSelf(["--fetch-prs"]).on("error", () => {});
   } catch {
     // the next due tick tries again
   }
@@ -1392,7 +1406,28 @@ interface UiState {
   // this process only, so every popup opens with the cycle stopped.
   autoRemaining: number | null;
   autoMove: AutoMove | null;
+  // An `x` / `X` waiting for its `y`.
+  confirm: PendingEnd | null;
+  // How the last `x` / `X` ended, when not as asked.
+  notice: { message: EndMessage; untilMs: number } | null;
+  // Panes an `x` / `X` is under way on.
+  stopping: ReadonlySet<string>;
 }
+
+interface PendingEnd {
+  request: EndRequest;
+  paneIds: string[];
+  message: EndMessage;
+}
+
+const NOTICE_MS = 5000;
+
+const END_NOTICES: Record<number, string> = {
+  [END_EXIT.kept]: ": last window kept",
+  [END_EXIT.notStopped]: ": did not stop",
+  [END_EXIT.changed]: ": changed, nothing done",
+  [END_EXIT.stillUsed]: ": stopped, window in use",
+};
 
 // useStdout() does not re-render on resize, so this follows stdout's 'resize'
 // event and the frame follows tmux popup / window resizes.
@@ -1509,6 +1544,8 @@ interface PaneTickOptions {
 
 function usePaneTick(opts: PaneTickOptions) {
   const [data, setData] = useState(opts.initial);
+  // Reads now rather than at the next tick, and resolves once the rows are in.
+  const refresh = useRef<() => Promise<void>>(() => Promise.resolve());
   useEffect(() => {
     const { surface, clientTty, beginClientRead, freeScreen } = opts;
     let cancelled = false;
@@ -1528,7 +1565,14 @@ function usePaneTick(opts: PaneTickOptions) {
     startPrFetchIfDue();
     // Self-rescheduling setTimeout chain: at most one fetchPanes in-flight,
     // no out-of-order overwrite, and errors do not break the loop.
-    const tick = async () => {
+    let inFlight: Promise<void> | null = null;
+    const tick = () => {
+      inFlight = read().finally(() => {
+        inFlight = null;
+      });
+      return inFlight;
+    };
+    const read = async () => {
       const started = performance.now();
       const applyClientPane = beginClientRead();
       try {
@@ -1569,12 +1613,21 @@ function usePaneTick(opts: PaneTickOptions) {
       }
     };
     timerId = setTimeout(tick, TICK_INTERVAL_MS);
+    refresh.current = async () => {
+      // A read already going may have asked tmux before the change.
+      while (inFlight) await inFlight;
+      if (cancelled) return;
+      clearTimeout(timerId);
+      await tick();
+    };
     return () => {
       cancelled = true;
       if (timerId !== undefined) clearTimeout(timerId);
     };
   }, []);
-  return [data, setData] as const;
+  // Through the ref on every call: the first render has only the placeholder.
+  const refreshNow = useCallback(() => refresh.current(), []);
+  return [data, setData, refreshNow] as const;
 }
 
 // `git status` marks of the free windows' directories, keyed by directory.
@@ -1651,6 +1704,7 @@ function ListBody(
     dirty,
     summaries,
     taskProgress,
+    stopping,
     index,
     now,
     RowLine,
@@ -1664,6 +1718,7 @@ function ListBody(
     dirty: Map<string, DirtyState>;
     summaries: Map<string, string | null>;
     taskProgress: Map<string, TaskProgress | null>;
+    stopping: ReadonlySet<string>;
     index: number;
     now: number;
     RowLine: Surface["RowLine"];
@@ -1708,6 +1763,7 @@ function ListBody(
                   sessionSummary:
                     summaries.get(`${row.agent}/${row.sessionId}`) ??
                       undefined,
+                  stopping: stopping.has(row.paneId),
                 }}
                 selected={shown(i)}
                 taskProgress={taskProgress.get(row.paneId) ?? null}
@@ -1778,6 +1834,7 @@ function App({
   initialClientPane,
   initialPreview,
   labelWrites,
+  endStarts,
 }: {
   initial: PaneData;
   initialSelectedPaneId: string;
@@ -1793,6 +1850,8 @@ function App({
   initialPreview: InitialPreview | null;
   // main() awaits it before the process exits, as it does `previewWrites`.
   labelWrites: { current: Promise<void> };
+  // Likewise, so a popup closed right after `x` / `X` has started it.
+  endStarts: { current: Promise<void> };
 }) {
   const { exit } = useApp();
   const { write } = useStdout();
@@ -1813,6 +1872,9 @@ function App({
     filterEnabled: false,
     autoRemaining: null,
     autoMove: null,
+    confirm: null,
+    notice: null,
+    stopping: new Set(),
   }));
   // This render's values. A handler reads ui.get() instead, which holds what
   // the earlier handlers of its stdin read set.
@@ -1834,7 +1896,7 @@ function App({
     ? null
     : String.fromCharCode(prefixKey.charCodeAt(0) & 0x1f);
   const { clientPane, beginRead } = useClientPane(clientTty, initialClientPane);
-  const [data, setData] = usePaneTick({
+  const [data, setData, refresh] = usePaneTick({
     initial,
     surface,
     clientTty,
@@ -1857,6 +1919,10 @@ function App({
   // A client pane that changed and is not listed yet (a shell window, hidden
   // by `w`), to follow once it is.
   const followTarget = useRef<string | null>(null);
+  // The panes of the windows `X` is closing. A new server counts its panes
+  // from %0 again.
+  const closing = useRef(new Set<string>());
+  if (tmuxError !== null) closing.current.clear();
   // `now` re-reads Date.now() on every render; the tick re-renders every
   // TICK_INTERVAL_MS, so elapsed time advances without a state of its own.
   const now = Math.floor(Date.now() / 1000);
@@ -1925,7 +1991,13 @@ function App({
   if (clientPane !== null) {
     const inRows = rows.some((r: PaneRow) => r.paneId === clientPane);
     const seen = seenClient.current;
-    if (clientPane !== seen.pane || (inRows && !seen.inRows)) {
+    // A client whose window `X` closed is where tmux put it, not where the
+    // user went: the selection stays on the next row.
+    // Moved by hand while the agent still stops, it left a row that stands.
+    const evicted = clientPane !== seen.pane && seen.pane !== null &&
+      !rows.some((r: PaneRow) => r.paneId === seen.pane) &&
+      closing.current.delete(seen.pane);
+    if (!evicted && (clientPane !== seen.pane || (inRows && !seen.inRows))) {
       followTarget.current = clientPane;
     }
     seenClient.current = { pane: clientPane, inRows };
@@ -2038,6 +2110,138 @@ function App({
     if (target) stepUserLabel(target, step);
     return false;
   };
+
+  // The `x` / `X` still to be answered, as long as the row it names is the
+  // selected one and runs the same session: `y` acts on nothing else.
+  const liveConfirm = (): PendingEnd | null => {
+    const { confirm } = ui.get();
+    const row = derivedRows[currentIndex()];
+    return confirm && row && row.paneId === confirm.request.paneId &&
+        row.agent === confirm.request.agent &&
+        row.sessionId === confirm.request.sessionId
+      ? confirm
+      : null;
+  };
+  const confirmLost = ui.get().confirm !== null && liveConfirm() === null;
+  useEffect(() => {
+    if (confirmLost) ui.set({ confirm: null });
+  }, [confirmLost]);
+
+  const notify = (name: EndMessage["name"], after: string) =>
+    ui.set({
+      notice: {
+        message: { name, before: "", after, losses: [], ask: false },
+        untilMs: Date.now() + NOTICE_MS,
+      },
+    });
+  const setStopping = (paneId: string, on: boolean) =>
+    ui.set((s) => {
+      const stopping = new Set(s.stopping);
+      if (on) stopping.add(paneId);
+      else stopping.delete(paneId);
+      return { stopping };
+    });
+  // In a process of its own: closing the popup hangs up everything the popup
+  // started, and a Claude session can take seconds to stop.
+  const startEnd = (
+    request: EndRequest,
+    paneIds: string[],
+    name: EndMessage["name"],
+  ) => {
+    setStopping(request.paneId, true);
+    if (request.op === "close") {
+      for (const id of paneIds) closing.current.add(id);
+    }
+    const ended = async (code: number | null) => {
+      if (code !== END_EXIT.done) {
+        for (const id of paneIds) closing.current.delete(id);
+        notify(name, END_NOTICES[code ?? END_EXIT.failed] ?? ": failed");
+      }
+      // The row leaves with the rows of this read, not a tick after it stops
+      // saying so.
+      await refresh();
+      setStopping(request.paneId, false);
+    };
+    try {
+      const child = spawnSelf(["--end", JSON.stringify(request)]);
+      child.on("error", () => void ended(null));
+      child.on("exit", (code) => void ended(code));
+    } catch {
+      void ended(null);
+    }
+  };
+  const planning = useRef(false);
+  const requestEnd = (op: EndRequest["op"]) => {
+    const target = enterTarget(
+      derivedRows,
+      currentIndex(),
+      ui.get().autoMove,
+      Date.now(),
+    );
+    stopAutoCycle();
+    if (
+      !target || planning.current || ui.get().stopping.has(target.paneId)
+    ) return false;
+    ui.set({ selectedPaneId: target.paneId, notice: null });
+    const { repo, worktree } = locationParts(target);
+    const name = { repo, worktree };
+    const request: EndRequest = {
+      op,
+      paneId: target.paneId,
+      agent: target.agent,
+      sessionId: target.sessionId,
+      accepted: [],
+      closes: true,
+    };
+    planning.current = true;
+    // From tmux and ps as they are now: the rows are up to a tick old, and
+    // they do not say what else runs in the window.
+    endStarts.current = readEndPlan(request).then((plan) => {
+      if (plan.kind === "gone") notify(name, END_NOTICES[END_EXIT.changed]);
+      else if (plan.kind === "kept") notify(name, END_NOTICES[END_EXIT.kept]);
+      else {
+        if (plan.losses.length === 0) {
+          startEnd(request, plan.paneIds, name);
+          return;
+        }
+        ui.set({
+          confirm: {
+            request: {
+              ...request,
+              accepted: plan.losses.map((l) => l.key),
+              closes: plan.closes,
+            },
+            paneIds: plan.paneIds,
+            message: {
+              name,
+              before: plan.closes ? "Close " : "Stop ",
+              after: "?",
+              losses: lossTexts(plan.losses),
+              ask: true,
+            },
+          },
+        });
+      }
+    }).catch((e) => {
+      console.error(`agentower: ${op} failed:`, e);
+      notify(name, ": failed");
+    }).finally(() => {
+      planning.current = false;
+    });
+    return false;
+  };
+  // Whether the input went to the question: `y` runs it, anything else drops
+  // it and does nothing more. A question whose row is gone takes no input.
+  const answerConfirm = (input: string): boolean => {
+    const confirm = liveConfirm();
+    ui.set({ confirm: null });
+    if (!confirm) return false;
+    if (input === "y") {
+      startEnd(confirm.request, confirm.paneIds, confirm.message.name);
+    }
+    return true;
+  };
+
   const close = () => {
     onSelect(null);
     exit();
@@ -2129,6 +2333,8 @@ function App({
       if (target) writeUserLabel(target.paneId, "", target.sessionId);
       return false;
     },
+    stop: () => requestEnd("stop"),
+    close: () => requestEnd("close"),
   };
   const dispatch = (input: string, key: KeyFlags): boolean => {
     const action = keyActionFor(input, key);
@@ -2170,9 +2376,10 @@ function App({
     trace("input-received");
     const mouse = parseMouse(chunk);
     if (mouse) {
-      if (mouse.press) handleMouse(mouse);
+      if (mouse.press && !answerConfirm("")) handleMouse(mouse);
       return;
     }
+    if (answerConfirm(key.ctrl || key.meta ? "" : chunk)) return;
     let input = chunk;
     // Keys that reach stdin in one read arrive as a single unsplit chunk
     // (`\x13e`), so the prefix byte is peeled off here rather than relying on
@@ -2231,13 +2438,17 @@ function App({
       dirty={dirty}
       summaries={summaries}
       taskProgress={taskProgress}
+      stopping={ui.get().stopping}
       index={index}
       now={now}
       RowLine={surface.RowLine}
     />
   );
+  const { notice } = ui.get();
   const hintBar = (
     <HintBar
+      message={liveConfirm()?.message ??
+        (notice && Date.now() < notice.untilMs ? notice.message : null)}
       filterEnabled={filterEnabled}
       autoRemaining={KEYMAP.auto.on[screen] ? ui.get().autoRemaining : null}
       screen={screen}
@@ -2369,6 +2580,7 @@ export async function main(): Promise<void> {
   // like `jumps`, so an Escape right after `p` does not cut the write.
   let previewWrites = Promise.resolve();
   const labelWrites = { current: Promise.resolve() };
+  const endStarts = { current: Promise.resolve() };
   const onPreviewChange = surface.previewMemory === "tmux-option"
     ? (shown: boolean) => {
       previewWrites = previewWrites.then(async () => {
@@ -2405,6 +2617,7 @@ export async function main(): Promise<void> {
       initialClientPane={clientPane}
       initialPreview={initialPreview}
       labelWrites={labelWrites}
+      endStarts={endStarts}
     />,
     {
       // Opt-in per-line diffing. Ink's default renderer rewrites every line of
@@ -2436,6 +2649,7 @@ export async function main(): Promise<void> {
   await jumps;
   await previewWrites;
   await labelWrites.current;
+  await endStarts.current;
 
   const picked = result.value;
   if (picked) {

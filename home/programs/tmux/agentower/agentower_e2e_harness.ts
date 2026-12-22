@@ -61,9 +61,52 @@ const LIVE_BIN_BASENAMES: Record<string, string> = {
   "codex": ".codex-wrapped",
   agy: "agy",
 };
-const LIVE_BIN_SOURCE = `#include <stdlib.h>
+// The second argument picks how the stub ends, for the scenarios of `x` / `X`:
+// by default it dies on a signal as sleep does; `stubborn` ignores SIGTERM;
+// `slow` takes a second over it and `late` seven; `ctrl-c` reads the terminal raw on the
+// alternate screen and quits on the second Ctrl+C, leaving both before its
+// last half second, as Codex does; it writes each key and signal, and a quit
+// nothing cut short, to the file named third.
+const LIVE_BIN_SOURCE = `#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
 #include <unistd.h>
+static int out = -1;
+static void slow(int s) { (void)s; sleep(1); _exit(0); }
+static void late(int s) { (void)s; sleep(7); _exit(0); }
+static void note(int s) { (void)s; write(out, "SIGNAL\\n", 7); _exit(1); }
 int main(int argc, char **argv) {
+  const char *mode = argc > 2 ? argv[2] : "";
+  if (!strcmp(mode, "stubborn")) signal(SIGTERM, SIG_IGN);
+  if (!strcmp(mode, "slow")) signal(SIGTERM, slow);
+  if (!strcmp(mode, "late")) signal(SIGTERM, late);
+  if (!strcmp(mode, "ctrl-c")) {
+    struct termios old, raw;
+    char c;
+    int seen = 0;
+    out = open(argv[3], O_WRONLY | O_CREAT | O_APPEND, 0600);
+    signal(SIGTERM, note);
+    signal(SIGHUP, note);
+    signal(SIGINT, note);
+    tcgetattr(0, &old);
+    raw = old;
+    cfmakeraw(&raw);
+    tcsetattr(0, TCSANOW, &raw);
+    write(1, "\\033[?1049h", 8);
+    write(out, "READY\\n", 6);
+    while (seen < 2 && read(0, &c, 1) == 1) {
+      if (c == 3) { seen++; write(out, "CTRL-C\\n", 7); }
+      else write(out, "KEY\\n", 4);
+    }
+    usleep(300000);
+    write(1, "\\033[?1049l", 8);
+    tcsetattr(0, TCSANOW, &old);
+    usleep(600000);
+    write(out, "QUIT\\n", 5);
+    return 0;
+  }
   sleep(argc > 1 ? atoi(argv[1]) : 99999);
   return 0;
 }
@@ -112,6 +155,11 @@ export interface PaneOpts {
   // Set to false to reproduce a stale pane whose cc has exited and the
   // shell has taken over (pane_current_command becomes the login shell).
   liveCommand?: boolean;
+  // Start the agent from a shell in the pane, as a user does, so the pane
+  // outlives it. Without it the stub is the pane's own command.
+  shell?: boolean;
+  // How the stub ends (LIVE_BIN_SOURCE), with what follows the mode.
+  ends?: string;
 }
 
 export interface ServerOpts {
@@ -224,8 +272,14 @@ export async function setupServer(opts: ServerOpts = {}): Promise<void> {
 
 // Compile per-agent stubs used by liveCommand-mode panes. Idempotent across
 // setupServer calls within a single test run: each binary is compiled once
-// per process and cached across test cases on the same PID.
+// per process and cached across test cases on the same PID. What an earlier
+// process of the same PID left is removed: its stubs may not know an `ends`.
+let liveBinCleared = false;
 async function ensureLiveBin(): Promise<void> {
+  if (!liveBinCleared) {
+    await rm(LIVE_BIN_DIR, { recursive: true, force: true });
+    liveBinCleared = true;
+  }
   const mkdir = await run("mkdir", ["-p", LIVE_BIN_DIR]);
   if (mkdir.code !== 0) {
     const err = mkdir.stderr.trim();
@@ -274,14 +328,20 @@ export async function createClaudePane(opts: PaneOpts = {}): Promise<string> {
   ];
   const startDir = opts.startDir ?? opts.cwd;
   if (startDir !== undefined) newWindowArgs.push("-c", startDir);
-  if (live) {
+  const stub = `${liveBinPath} 99999${opts.ends ? ` ${opts.ends}` : ""}`;
+  if (live && opts.shell) {
+    newWindowArgs.push("exec sh");
+  } else if (live) {
     // Execute the compiled stub directly so the kernel sets p_comm (and
     // tmux's #{pane_current_command}) to the basename matching the agent.
     // See LIVE_BIN_* constants for why argv[0] renaming via `exec -a` or
     // symlinks does not suffice on Darwin.
-    newWindowArgs.push(`${liveBinPath} 99999`);
+    newWindowArgs.push(stub);
   }
   const paneId = (await tmuxRun(newWindowArgs)).trim();
+  if (live && opts.shell) {
+    await tmuxRun(["send-keys", "-t", paneId, stub, "Enter"]);
+  }
 
   if (live) {
     // Poll briefly so tmux reflects the post-execve p_comm rather than the
@@ -430,6 +490,8 @@ export async function spawnAgentower(
     // captured as part of the frame.
     traceFile?: string;
     args?: string[];
+    // The directory its process starts in.
+    cwd?: string;
   } = {},
 ): Promise<string> {
   const agentowerPath = process.env.AGENTOWER_E2E_BIN ??
@@ -503,6 +565,7 @@ export async function spawnAgentower(
     SESSION,
     "-n",
     AGENTOWER_WINDOW_NAME,
+    ...(opts.cwd ? ["-c", opts.cwd] : []),
     ...envArgs,
     command,
   ]);

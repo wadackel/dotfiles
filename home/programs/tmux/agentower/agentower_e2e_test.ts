@@ -5767,3 +5767,650 @@ test("S127: a line break or US inside a value keeps the pane and the window list
     await rm(root, { recursive: true }).catch(() => {});
   }
 });
+
+// ---- x / X (end_session.ts) ----
+
+async function commandOf(pane: string): Promise<string> {
+  return (await tmux([
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_id} #{pane_current_command}",
+  ])).split("\n").find((l) => l.startsWith(`${pane} `))?.split(" ")[1] ?? "";
+}
+
+async function awaitCommand(
+  pane: string,
+  want: string,
+  timeoutMs = 5000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let got = await commandOf(pane);
+  while (got !== want && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    got = await commandOf(pane);
+  }
+  assertEquals(got, want, `pane ${pane}`);
+}
+
+const MAIN = process.env.AGENTOWER_E2E_BIN ??
+  join(import.meta.dirname, "agentower-main.ts");
+const AGENT_COMMAND = ".claude-wrapped";
+// macOS runs `sh` as bash.
+const SHELL = "bash";
+const GONE = "";
+const lastLine = (o: string) => o.trimEnd().split("\n").at(-1) ?? "";
+const asks = (question: string) => (o: string) =>
+  lastLine(o).includes(question) && /  y\b/.test(lastLine(o));
+
+test("S130: x stops an idle agent at once, asks for a running one, and leaves the shell", async () => {
+  await setupServer();
+  try {
+    const idle = await createClaudePane({
+      status: "idle",
+      prompt: "idle-S130",
+      shell: true,
+    });
+    const busy = await createClaudePane({
+      status: "running",
+      prompt: "busy-S130",
+      shell: true,
+    });
+    const asked = await createClaudePane({
+      status: "waiting",
+      waitReason: "permission",
+      prompt: "asked-S130",
+      shell: true,
+    });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("idle-S130"));
+
+    // Ctrl+X reaches Ink as `x`.
+    await sendKey(agentower, "C-x");
+    await new Promise((r) => setTimeout(r, 500));
+    assertEquals(await commandOf(idle), AGENT_COMMAND);
+
+    await sendKey(agentower, "x");
+    await awaitCommand(idle, SHELL);
+    const next = await waitFor(agentower, (o) => !o.includes("idle-S130"));
+    assertStringIncludes(selectedLine(next), "busy-S130");
+
+    await sendKey(agentower, "x");
+    await waitFor(agentower, asks("? running"));
+    // Any other key drops the question and does nothing else.
+    await sendKey(agentower, "j");
+    const kept = await waitFor(agentower, (o) => o.includes("next wait"));
+    assertStringIncludes(selectedLine(kept), "busy-S130");
+    await sendKey(agentower, "y");
+    await new Promise((r) => setTimeout(r, 500));
+    assertEquals(await commandOf(busy), AGENT_COMMAND);
+
+    await sendKey(agentower, "x");
+    await waitFor(agentower, asks("Stop "));
+    await sendKey(agentower, "y");
+    await awaitCommand(busy, SHELL);
+    await waitFor(agentower, selectedIncludes("asked-S130"));
+
+    // The agent goes on its own while the question stands.
+    await sendKey(agentower, "x");
+    await waitFor(agentower, asks("? waiting for permission"));
+    await sendKey(asked, "C-c");
+    await waitFor(agentower, (o) => o.includes("No agents"));
+    await sendKey(agentower, "y");
+    await new Promise((r) => setTimeout(r, 300));
+    assertEquals(await commandOf(asked), SHELL);
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S131: X closes the agent's window, asks over another pane, and keeps a session's last", async () => {
+  await setupServer();
+  try {
+    const first = await createClaudePane({
+      status: "idle",
+      prompt: "first-S131",
+      shell: true,
+    });
+    const split = await createClaudePane({
+      status: "waiting",
+      waitReason: "idle prompt",
+      prompt: "split-S131",
+      shell: true,
+    });
+    const beside = (await tmux([
+      "split-window",
+      "-d",
+      "-P",
+      "-F",
+      "#{pane_id}",
+      "-t",
+      split,
+      "exec cat",
+    ])).trim();
+    const alone = await createClaudePane({
+      status: "idle",
+      prompt: "alone-S131",
+      shell: true,
+    });
+    await tmux(["new-session", "-d", "-s", "zz", "-x", "200", "-y", "50"]);
+    await tmux(["move-window", "-k", "-s", alone, "-t", "zz:0"]);
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("first-S131"));
+
+    await sendKey(agentower, "X");
+    await awaitCommand(first, GONE);
+    await waitFor(agentower, selectedIncludes("split-S131"));
+
+    await sendKey(agentower, "X");
+    await waitFor(agentower, asks("? also open: cat"));
+    await sendKey(agentower, "Escape");
+    await waitFor(agentower, (o) => o.includes("next wait"));
+    assertEquals(await commandOf(split), AGENT_COMMAND);
+    await sendKey(agentower, "X");
+    await waitFor(agentower, asks("Close "));
+    await sendKey(agentower, "y");
+    await awaitCommand(split, GONE);
+    assertEquals(await commandOf(beside), GONE);
+    await waitFor(agentower, selectedIncludes("alone-S131"));
+
+    await sendKey(agentower, "X");
+    await waitFor(agentower, (o) => o.includes(": last window kept"));
+    assertEquals(await commandOf(alone), SHELL);
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S132: X on the free screen closes an idle shell and asks while something runs", async () => {
+  await setupServer();
+  try {
+    await createFreeSession("kept-S132");
+    const root = await sandboxHomePath();
+    const freeWindow = async (name: string, job?: string) => {
+      await mkdir(`${root}/${name}`, { recursive: true });
+      const pane = (await tmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "kept-S132",
+        "-c",
+        `${root}/${name}`,
+        "exec sh",
+      ])).trim();
+      if (job) await tmux(["send-keys", "-t", pane, job, "Enter"]);
+      return pane;
+    };
+    const idle = await freeWindow("idle-S132");
+    const job = await freeWindow("job-S132", "tail -f /dev/null &");
+    await new Promise((r) => setTimeout(r, 500));
+    const agentower = await spawnAgentower();
+    await sendKey(agentower, "f");
+    await waitFor(agentower, onFreeScreen);
+
+    await selectFreeRow(agentower, "idle-S132");
+    await sendKey(agentower, "x");
+    await new Promise((r) => setTimeout(r, 400));
+    assertEquals(await commandOf(idle), SHELL);
+    await sendKey(agentower, "X");
+    await awaitCommand(idle, GONE);
+    await waitFor(agentower, (o) => !o.includes("idle-S132"));
+
+    await selectFreeRow(agentower, "job-S132");
+    await sendKey(agentower, "X");
+    await waitFor(agentower, asks("Close job-S132? tail is running"));
+    await sendKey(agentower, "Escape");
+    await waitFor(agentower, onFreeScreen);
+    assertEquals(await commandOf(job), SHELL);
+    await sendKey(agentower, "X");
+    await waitFor(agentower, asks("tail is running"));
+    await sendKey(agentower, "y");
+    await awaitCommand(job, GONE);
+    await waitFor(agentower, (o) => !freeRow(o, "job-S132"));
+
+    await selectFreeRow(agentower, "kept-S132");
+    await sendKey(agentower, "X");
+    await waitFor(agentower, (o) => o.includes("kept-S132: last window kept"));
+    await tmux(["has-session", "-t", "kept-S132"]);
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S133: Codex is quit with Ctrl+C, out of copy mode, and never signalled or cut short", async () => {
+  await setupServer();
+  try {
+    const log = `${await sandboxHomePath()}/codex-keys`;
+    const codex = await createClaudePane({
+      agent: "codex",
+      status: "idle",
+      prompt: "codex-S133",
+      shell: true,
+      ends: `ctrl-c ${log}`,
+    });
+    // Copy mode before the stub is up would leave it no screen to enter.
+    for (let i = 0; i < 40; i++) {
+      if ((await readFile(log, "utf8").catch(() => "")) !== "") break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await tmux(["copy-mode", "-t", codex]);
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("codex-S133"));
+    await sendKey(agentower, "x");
+    await awaitCommand(codex, SHELL);
+    assertEquals(await readFile(log, "utf8"), "READY\nCTRL-C\nCTRL-C\nQUIT\n");
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S134: an agent that does not stop keeps its window, and the list says so", async () => {
+  await setupServer();
+  try {
+    const home = await sandboxHomePath();
+    await mkdir(`${home}/Library/Logs`, { recursive: true });
+    const pane = await createClaudePane({
+      status: "idle",
+      prompt: "stubborn-S134",
+      shell: true,
+      ends: "stubborn",
+    });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("stubborn-S134"));
+    await sendKey(agentower, "X");
+    await waitFor(agentower, (o) => selectedLine(o).includes("stopping"));
+    await waitFor(agentower, (o) => o.includes(": did not stop"), 8000);
+    await waitFor(agentower, (o) => selectedLine(o).includes("idle"));
+    assertEquals(await commandOf(pane), AGENT_COMMAND);
+    assertStringIncludes(
+      await readFile(`${home}/Library/Logs/agentower-end.log`, "utf8"),
+      `close ${pane} claude: did not stop`,
+    );
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S135: closing Agentower right after X lets the stop and the close finish", async () => {
+  await setupServer();
+  try {
+    const slow = await createClaudePane({
+      status: "idle",
+      prompt: "slow-S135",
+      shell: true,
+      ends: "slow",
+    });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("slow-S135"));
+    await sendKey(agentower, "X");
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+    assertEquals(await commandOf(slow), AGENT_COMMAND);
+    await awaitCommand(slow, GONE);
+  } finally {
+    await teardown();
+  }
+});
+
+test("S136: the sidebar asks within its width and shows stopping on the task line", async () => {
+  await setupServer(SIDEBAR);
+  try {
+    const pane = await createClaudePane({
+      status: "running",
+      prompt: "side-S136",
+      shell: true,
+      ends: "slow",
+    });
+    const agentower = await spawnAgentower({ args: ["--sidebar"] });
+    await waitFor(agentower, sidebarSelectedIncludes("side-S136"));
+    assertStringIncludes(lastLine(await captureOutput(agentower)), "a auto");
+    await sendKey(agentower, "X");
+    const asked = await waitFor(agentower, asks("? running"));
+    assertEquals(stringCells(lastLine(asked)) <= SIDEBAR.cols, true, asked);
+    await sendKey(agentower, "y");
+    await waitFor(agentower, sidebarSelectedIncludes("stopping"));
+    await awaitCommand(pane, GONE);
+    await waitFor(agentower, (o) => o.includes("No agents"));
+
+    await sendKey(agentower, "q");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S137: x right after an auto move stops the row it left", async () => {
+  await setupServer();
+  try {
+    const left = await createClaudePane({
+      status: "idle",
+      prompt: "left-S137",
+      shell: true,
+    });
+    const moved = await createClaudePane({
+      status: "idle",
+      prompt: "moved-S137",
+      shell: true,
+    });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("left-S137"));
+    await sendKey(agentower, "a");
+    await waitFor(agentower, selectedIncludes("moved-S137"), AUTO_STEP_WAIT_MS);
+    await sendKey(agentower, "x");
+    await awaitCommand(left, SHELL);
+    assertEquals(await commandOf(moved), AGENT_COMMAND);
+    assertFalse(/ auto \ds /.test(await captureOutput(agentower)));
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S138: an agent that is its pane's own process leaves a shell and its session", async () => {
+  await setupServer();
+  try {
+    const stopped = await createClaudePane({
+      status: "idle",
+      prompt: "stopped-S138",
+    });
+    await tmux(["new-session", "-d", "-s", "solo", "-x", "200", "-y", "50"]);
+    await tmux(["move-window", "-k", "-s", stopped, "-t", "solo:0"]);
+    const { clientName } = await attachClient("solo");
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("stopped-S138"));
+    const shell = (await tmux(["show-options", "-gv", "default-shell"])).trim()
+      .split("/").at(-1)!;
+
+    await sendKey(agentower, "x");
+    await awaitCommand(stopped, shell);
+    await waitFor(agentower, (o) => o.includes("No agents"));
+
+    const closed = await createClaudePane({
+      status: "idle",
+      prompt: "closed-S138",
+    });
+    await tmux(["move-window", "-k", "-s", closed, "-t", "solo:0"]);
+    await waitFor(agentower, selectedIncludes("closed-S138"));
+    await sendKey(agentower, "X");
+    await waitFor(agentower, (o) => o.includes(": last window kept"));
+    await awaitCommand(closed, shell);
+    assertEquals(
+      (await tmux(["show-options", "-p", "-t", closed])).includes(
+        "remain-on-exit",
+      ),
+      false,
+    );
+    assertStringIncludes(
+      await tmux(["list-clients", "-F", "#{client_name}"]),
+      clientName,
+    );
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S139: what appears after the key or the question is not closed", async () => {
+  await setupServer();
+  try {
+    const split = async (pane: string) =>
+      (await tmux([
+        "split-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        pane,
+        "exec cat",
+      ])).trim();
+    const slow = await createClaudePane({
+      status: "idle",
+      prompt: "slow-S139",
+      shell: true,
+      ends: "slow",
+    });
+    const busy = await createClaudePane({
+      status: "running",
+      prompt: "busy-S139",
+      shell: true,
+    });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("slow-S139"));
+    await sendKey(agentower, "X");
+    await waitFor(agentower, (o) => selectedLine(o).includes("stopping"));
+    const during = await split(slow);
+    await waitFor(agentower, (o) => o.includes(": stopped, window in use"));
+    assertEquals(await commandOf(slow), SHELL);
+    assertEquals(await commandOf(during), "cat");
+
+    await waitFor(agentower, selectedIncludes("busy-S139"));
+    await sendKey(agentower, "X");
+    await waitFor(agentower, asks("? running"));
+    const after = await split(busy);
+    await sendKey(agentower, "y");
+    await waitFor(agentower, (o) => o.includes(": changed, nothing done"));
+    assertEquals(await commandOf(busy), AGENT_COMMAND);
+    assertEquals(await commandOf(after), "cat");
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S140: two closes at once leave a session its last window", async () => {
+  await setupServer();
+  try {
+    const socket = (await tmux(["display-message", "-p", "#{socket_path}"]))
+      .trim();
+    const home = await sandboxHomePath();
+    // From a shell, and as the pane's own process, whose end closes the pane.
+    for (const shell of [true, false]) {
+      const session = `duo-${shell}`;
+      await tmux(["new-session", "-d", "-s", session, "-x", "200"]);
+      const panes: string[] = [];
+      for (const index of [0, 1]) {
+        const pane = await createClaudePane({
+          status: "idle",
+          prompt: `duo-S140-${index}`,
+          shell,
+        });
+        await tmux([
+          "move-window",
+          "-k",
+          "-s",
+          pane,
+          "-t",
+          `${session}:${index}`,
+        ]);
+        await awaitCommand(pane, AGENT_COMMAND);
+        panes.push(pane);
+      }
+      const codes = await Promise.all(
+        panes.map(async (paneId) =>
+          (await run(MAIN, [
+            "--end",
+            JSON.stringify({
+              op: "close",
+              paneId,
+              agent: "claude",
+              sessionId: "",
+              accepted: [],
+              closes: true,
+            }),
+          ], { env: { TMUX: `${socket},1,0`, HOME: home } })).code
+        ),
+      );
+      assertEquals(codes.toSorted(), [0, 3], session);
+      const left = await tmux([
+        "list-panes",
+        "-s",
+        "-t",
+        session,
+        "-F",
+        "#{pane_dead}",
+      ]);
+      assertEquals(left.trim(), "0", session);
+    }
+  } finally {
+    await teardown();
+  }
+});
+
+test("S141: Codex in a synchronized window is not sent a Ctrl+C its neighbour would get", async () => {
+  await setupServer();
+  try {
+    const log = `${await sandboxHomePath()}/codex-keys`;
+    const codex = await createClaudePane({
+      agent: "codex",
+      status: "idle",
+      prompt: "sync-S141",
+      shell: true,
+      ends: `ctrl-c ${log}`,
+    });
+    const beside = (await tmux([
+      "split-window",
+      "-d",
+      "-P",
+      "-F",
+      "#{pane_id}",
+      "-t",
+      codex,
+      "exec cat",
+    ])).trim();
+    await tmux(["set-option", "-w", "-t", codex, "synchronize-panes", "on"]);
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("sync-S141"));
+    await sendKey(agentower, "x");
+    await waitFor(agentower, (o) => o.includes(": did not stop"), 8000);
+    assertEquals(await commandOf(beside), "cat");
+    assertEquals(await readFile(log, "utf8"), "READY\n");
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S142: closing the client's own window from the sidebar selects the next row", async () => {
+  await setupServer(SIDEBAR);
+  try {
+    // tmux moves the client to the window it was on before, `back`.
+    const pane = async (name: string) =>
+      await createClaudePane({ status: "idle", prompt: name, shell: true });
+    const back = await pane("back-S142");
+    const shut = await pane("shut-S142");
+    await pane("next-S142");
+    const { clientName } = await attachClient("test");
+    await tmux(["switch-client", "-c", clientName, "-t", back]);
+    await tmux(["switch-client", "-c", clientName, "-t", shut]);
+    const clientTty = (await tmux([
+      "display-message",
+      "-c",
+      clientName,
+      "-p",
+      "#{client_tty}",
+    ])).trim();
+    const gone = `${await sandboxHomePath()}/gone-S142`;
+    await mkdir(gone);
+    const agentower = await spawnAgentower({
+      args: ["--sidebar"],
+      env: { AGENTOWER_CLIENT_TTY: clientTty },
+      cwd: gone,
+    });
+    await waitFor(agentower, sidebarSelectedIncludes("shut-S142"));
+    // A sidebar outlives the worktree it was opened in.
+    await rm(gone, { recursive: true });
+    await sendKey(agentower, "X");
+    await awaitCommand(shut, GONE);
+    await waitFor(agentower, (o) => !o.includes("shut-S142"));
+    await new Promise((r) => setTimeout(r, 2500));
+    assertEquals(
+      sidebarSelectedIncludes("next-S142")(await captureOutput(agentower)),
+      true,
+    );
+
+    await sendKey(agentower, "q");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S143: a busy opencode is interrupted before it is ended", async () => {
+  await setupServer();
+  try {
+    const log = `${await sandboxHomePath()}/opencode-keys`;
+    const opencode = await createClaudePane({
+      agent: "opencode",
+      status: "running",
+      prompt: "opencode-S143",
+      shell: true,
+      ends: `ctrl-c ${log}`,
+    });
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("opencode-S143"));
+    await sendKey(agentower, "x");
+    await waitFor(agentower, asks("? running"));
+    await sendKey(agentower, "y");
+    await awaitCommand(opencode, SHELL);
+    assertEquals(
+      await readFile(log, "utf8"),
+      "READY\nKEY\nKEY\nKEY\nSIGNAL\n",
+    );
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});
+
+test("S144: an agent that ends after the time limit does not take its session along", async () => {
+  await setupServer();
+  try {
+    const late = await createClaudePane({
+      status: "idle",
+      prompt: "late-S144",
+      ends: "late",
+    });
+    await tmux(["new-session", "-d", "-s", "solo", "-x", "200", "-y", "50"]);
+    await tmux(["move-window", "-k", "-s", late, "-t", "solo:0"]);
+    const agentower = await spawnAgentower();
+    await waitFor(agentower, selectedIncludes("late-S144"));
+    await sendKey(agentower, "x");
+    await waitFor(agentower, (o) => o.includes(": did not stop"), 8000);
+    await waitFor(agentower, (o) => o.includes("No agents"), 8000);
+    await tmux(["has-session", "-t", "solo"]);
+
+    await sendKey(agentower, "Escape");
+    await waitForExit();
+  } finally {
+    await teardown();
+  }
+});

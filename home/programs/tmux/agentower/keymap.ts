@@ -40,12 +40,15 @@ export type KeyFlag =
 
 // Pick rather than a structural literal, so an Ink rename fails the build
 // here instead of silently never matching.
-export type KeyFlags = Pick<Key, KeyFlag>;
+export type KeyFlags = Pick<Key, KeyFlag | "ctrl" | "meta">;
 
 export interface HintLabel {
   full: string;
   // The one-word label of the compact row; `full` when it is one word.
   compact?: string;
+  // Named only in the room the other keys leave: it never turns a full row
+  // compact.
+  spare?: true;
 }
 
 export interface KeyBinding {
@@ -57,6 +60,9 @@ export interface KeyBinding {
   // (isKeyBurst). A key that writes to tmux stays out, so a short paste
   // writes nothing.
   burst: boolean;
+  // Takes its character only with neither Ctrl nor Alt held. Ink reports
+  // Ctrl+X as `x`, and `prefix C-x` is tmux's own kill-pane here.
+  bare?: true;
   // What the hint bar names it, on the screens it acts on; null leaves it off.
   // The chip shows `chars[0]`.
   hint: ((state: HintState) => HintLabel | null) | null;
@@ -140,6 +146,24 @@ export const KEYMAP = {
     hint: ({ empty, autoRemaining }) =>
       empty ? null : { full: autoRemaining === null ? "auto" : "stop" },
   },
+  // Off the bar while the auto-cycle runs, whose own key reads `stop` then.
+  stop: {
+    chars: ["x"],
+    flags: [],
+    on: AGENTS,
+    burst: false,
+    bare: true,
+    hint: ({ empty, autoRemaining }) =>
+      empty || autoRemaining !== null ? null : { full: "stop", spare: true },
+  },
+  close: {
+    chars: ["X"],
+    flags: [],
+    on: BOTH,
+    burst: false,
+    bare: true,
+    hint: ({ empty }) => empty ? null : { full: "close", spare: true },
+  },
 } as const satisfies Record<string, KeyBinding>;
 
 export type KeyAction = keyof typeof KEYMAP;
@@ -153,7 +177,10 @@ export function keyActionFor(
   key: KeyFlags,
 ): KeyAction | null {
   const byFlag = BINDINGS.find(([, b]) => b.flags.some((f) => key[f]));
-  const found = byFlag ?? BINDINGS.find(([, b]) => b.chars.includes(input));
+  const found = byFlag ??
+    BINDINGS.find(([, b]) =>
+      b.chars.includes(input) && !(b.bare && (key.ctrl || key.meta))
+    );
   return found ? found[0] : null;
 }
 
@@ -190,4 +217,6 @@ export const NO_MODIFIERS: KeyFlags = {
   downArrow: false,
   leftArrow: false,
   rightArrow: false,
+  ctrl: false,
+  meta: false,
 };

@@ -87,6 +87,8 @@ export interface PaneRow {
   issueSlug?: string;
   // Filled by agentower.tsx from the PR cache (pr_status.ts).
   pr?: RowPr | null;
+  // Set by agentower.tsx while an `x` / `X` on the row is under way.
+  stopping?: boolean;
 }
 
 // Status → display metadata. Mirrors bash tmux-window-picker.sh:59-78 (icon + short text).
@@ -204,7 +206,7 @@ function normalizeUserLabel(raw: string): UserLabel {
 // (U+0080–U+009F) count too: U+009B is a CSI on its own in some terminals.
 const CONTROL_BYTE_RE = /[\x00-\x1f\x7f-\x9f]/g;
 
-function stripControlBytes(raw: string): string {
+export function stripControlBytes(raw: string): string {
   return raw.replace(CONTROL_BYTE_RE, " ");
 }
 

@@ -256,6 +256,8 @@ const PrPill: React.FC<{ tokens: UsageToken[] }> = ({ tokens }) => (
 
 // --- Row-1 display selector ---
 
+const STOPPING_TEXT = "stopping";
+
 // Pick the row-1 icon / text / color for a pane. When the pane carries a
 // user-defined label (row.userLabel non-empty) the label's meta wins; the
 // pane's automatic PaneStatus (run/wait/idle/err) is hidden in row-1 in
@@ -268,6 +270,13 @@ const PrPill: React.FC<{ tokens: UsageToken[] }> = ({ tokens }) => (
 export function displayMeta(
   row: PaneRow,
 ): { color: string; icon: string; text: string } {
+  if (row.stopping) {
+    return {
+      color: DOGRUN.warn,
+      icon: STATUS_META.running.icon,
+      text: STOPPING_TEXT,
+    };
+  }
   if (row.userLabel) {
     const m = USER_LABEL_META[row.userLabel];
     return { color: m.color, icon: m.icon, text: m.short };
@@ -537,8 +546,9 @@ export const SidebarRowLine: React.FC<RowLineProps> = (
     branch,
     Math.max(0, listWidth - SIDEBAR_ROW_INDENT - rightCells),
   );
+  // This card has no word for the state, so the task line gives way to it.
   const summary = truncateLinked(
-    summaryOf(row),
+    row.stopping ? STOPPING_TEXT : summaryOf(row),
     Math.max(0, listWidth - SIDEBAR_ROW_INDENT - 1),
     row.issueSlug ?? "",
   );
@@ -1077,7 +1087,9 @@ export function chipTokens(
 // a chip followed by what it does; spending the row on Enter, j / k and q cut
 // `p` and `a` off the popup's list beside an open preview. A row wider than
 // `width` is drawn compact, which fits all six keys in the 48-column sidebar;
-// whatever still does not fit is dropped whole from the right.
+// whatever still does not fit is dropped whole from the right. `x` and `X`
+// come last and do not count towards the full row, so they show only where the
+// other keys leave them room.
 export function hintTokens(state: HintState, width = Infinity): UsageToken[] {
   const { filterEnabled, autoRemaining, screen } = state;
   const keys = hintKeys(state);
@@ -1110,9 +1122,12 @@ export function hintTokens(state: HintState, width = Infinity): UsageToken[] {
   const rowCells = (groups: UsageToken[][], gap: string) =>
     groups.reduce((n, g) => n + cells(g), 0) +
     stringCells(gap) * Math.max(0, groups.length - 1);
-  const [groups, gap] = rowCells(full, HINT_GAP) <= width
-    ? [full, HINT_GAP]
-    : [compact, " "];
+  const spare = keys.filter(([, label]) => label.spare).length;
+  const [groups, gap] =
+    rowCells(full.slice(0, full.length - spare), HINT_GAP) <=
+        width
+      ? [full, HINT_GAP]
+      : [compact, " "];
   const out: UsageToken[] = [];
   let used = 0;
   for (const group of groups) {
@@ -1127,20 +1142,89 @@ export function hintTokens(state: HintState, width = Infinity): UsageToken[] {
   return out;
 }
 
+// What takes the hint bar's row while `x` / `X` has something to say: the
+// question `y` answers, or how the last action ended.
+export interface EndMessage {
+  // The row it is about.
+  name: { repo: string; worktree: string };
+  // Around the name: "Close " and "?", or a notice's ": did not stop".
+  before: string;
+  after: string;
+  // What the question says would be lost, after `after`.
+  losses: string[];
+  // Whether `y` is offered.
+  ask: boolean;
+}
+
+const ASK_TAIL = "  ";
+// The name gives way before the reason does, down to this many cells.
+const END_NAME_MIN = 10;
+
+export function endMessageTokens(
+  { name, before, after: lead, losses, ask }: EndMessage,
+  width: number,
+): UsageToken[] {
+  const key = "y";
+  const room = Math.max(
+    0,
+    width - (ask ? stringCells(ASK_TAIL + key) : 0),
+  );
+  const nameCells = Math.min(
+    END_NAME_MIN,
+    stringCells(name.worktree ? `${name.repo}(${name.worktree})` : name.repo),
+  );
+  // `y` accepts what does not fit as well, so the question counts it.
+  const said = (shown: number) => ({
+    text: lead + (shown > 0 ? ` ${losses.slice(0, shown).join(", ")}` : ""),
+    more: shown < losses.length ? `, +${losses.length - shown}` : "",
+  });
+  let shown = losses.length;
+  let after = said(shown);
+  while (
+    shown > 1 &&
+    stringCells(before + after.text + after.more) + nameCells > room
+  ) after = said(--shown);
+  const { head, suffix } = repoLabel(
+    name.repo,
+    name.worktree,
+    Math.max(
+      END_NAME_MIN,
+      room - stringCells(before + after.text + after.more),
+    ),
+  );
+  return [
+    {
+      text: truncateToCells(
+        before + head + suffix + after.text,
+        Math.max(0, room - stringCells(after.more)),
+      ) + after.more,
+      color: DOGRUN.warn,
+    },
+    ...(ask
+      ? [
+        { text: ASK_TAIL, color: DOGRUN.muted },
+        { text: key, color: DOGRUN.accent, backgroundColor: DOGRUN.bgChip },
+      ]
+      : []),
+  ];
+}
+
 interface HintBarProps extends HintState {
   width: number;
+  message: EndMessage | null;
 }
 
 export const HintBar: React.FC<HintBarProps> = (
-  { width, ...state }: HintBarProps,
+  { width, message, ...state }: HintBarProps,
 ) => (
   <Box marginTop={1}>
-    {hintTokens(state, width).map((t, i) => (
-      <React.Fragment key={i}>
-        <Text color={t.color} backgroundColor={t.backgroundColor}>
-          {t.text}
-        </Text>
-      </React.Fragment>
-    ))}
+    {(message ? endMessageTokens(message, width) : hintTokens(state, width))
+      .map((t, i) => (
+        <React.Fragment key={i}>
+          <Text color={t.color} backgroundColor={t.backgroundColor}>
+            {t.text}
+          </Text>
+        </React.Fragment>
+      ))}
   </Box>
 );

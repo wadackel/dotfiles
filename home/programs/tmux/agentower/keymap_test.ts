@@ -37,7 +37,21 @@ test("keyActionFor: a flag wins over the text Ink attached to it", () => {
   assertEquals(keyActionFor("", flagged("leftArrow")), "labelPrev");
   assertEquals(keyActionFor("q", flagged("escape")), "escape");
   assertEquals(keyActionFor("\n", NO_MODIFIERS), "jump");
-  assertEquals(keyActionFor("x", NO_MODIFIERS), null);
+  assertEquals(keyActionFor("z", NO_MODIFIERS), null);
+});
+
+test("keyActionFor: x and X act only without Ctrl or Alt", () => {
+  assertEquals(keyActionFor("x", NO_MODIFIERS), "stop");
+  assertEquals(keyActionFor("X", NO_MODIFIERS), "close");
+  for (const held of ["ctrl", "meta"]) {
+    for (const input of ["x", "X"]) {
+      assertEquals(
+        keyActionFor(input, { ...NO_MODIFIERS, [held]: true }),
+        null,
+        `${held} ${input}`,
+      );
+    }
+  }
 });
 
 test("KEYMAP: the free windows take only the keys that need no agent state", () => {
@@ -50,6 +64,7 @@ test("KEYMAP: the free windows take only the keys that need no agent state", () 
     "down",
     "screen",
     "preview",
+    "close",
   ]);
 });
 
@@ -81,8 +96,15 @@ test("hintKeys: the hint bar's keys follow the table on each screen", () => {
     "m label",
     "p preview",
     "a auto",
+    "x stop",
+    "X close",
   ]);
-  assertEquals(keys({ screen: "free" }), ["f agents", "p preview"]);
+  assertEquals(keys({ autoRemaining: 3 }).slice(-2), ["a stop", "X close"]);
+  assertEquals(keys({ screen: "free" }), [
+    "f agents",
+    "p preview",
+    "X close",
+  ]);
   assertEquals(keys({ empty: true, filterEnabled: true }), [
     "w clear",
     "f free",

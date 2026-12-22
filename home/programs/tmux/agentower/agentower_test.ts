@@ -44,6 +44,7 @@ import {
   clampUsageTokens,
   DOGRUN,
   emptyMessage,
+  endMessageTokens,
   ENTER_ICON,
   hintTokens,
   previewFooterTokens,
@@ -1918,11 +1919,13 @@ const agentHints = {
 test("hintTokens: a toggles the auto-cycle, whose pill counts down", () => {
   const off = hintText(false);
   assertStringIncludes(off, " auto");
-  assertEquals(off.includes(" stop"), false);
+  // `x`'s own label goes while the cycle's key reads `stop`.
+  assertEquals(off.split(" stop").length, 2);
   assertEquals(off.includes(" auto 3s "), false);
   const on = hintText(false, "agents", false, 3);
   assertEquals(on.startsWith(" auto 3s ", 1), true);
-  assertStringIncludes(on, " stop");
+  assertEquals(on.includes(" auto   "), false);
+  assertEquals(on.split(" stop").length, 2);
   const both = hintText(true, "agents", false, 3);
   assertEquals(both.indexOf(" auto 3s ") < both.indexOf(" wait/idle "), true);
 });
@@ -1959,7 +1962,7 @@ test("hintTokens: a row too wide for the list is drawn compact", () => {
   // The list of a 152-column popup beside its preview has 90 columns, and
   // keeps the full row.
   assertEquals(at(90).includes("next wait"), true, at(90));
-  assertEquals(at(90).endsWith(" auto"), true, at(90));
+  assertStringIncludes(at(90), " auto");
   assertEquals(at(73).includes("next wait"), false, at(73));
 });
 
@@ -1972,6 +1975,58 @@ test("hintTokens: what the compact row cannot hold is dropped whole from the rig
   assertEquals(stringCells(pills) <= 48, true, pills);
   assertEquals(pills.includes("…"), false, pills);
   assertEquals(at(5), "");
+});
+
+test("hintTokens: x and X show only in the room the other keys leave", () => {
+  const at = (width: number) =>
+    hintTokens(agentHints, width).map((t) => t.text).join("");
+  assertEquals(at(97).endsWith(" close"), true, at(97));
+  assertEquals(stringCells(at(97)), 97);
+  // Beside the preview of a 152-column popup: `x` fits, `X` does not, and the
+  // row stays full rather than turning compact to hold both.
+  assertStringIncludes(at(90), "next wait");
+  assertEquals(at(90).endsWith(" stop"), true, at(90));
+  assertEquals(at(74).endsWith(" auto"), true, at(74));
+  assertEquals(at(48).endsWith("a auto"), true, at(48));
+});
+
+test("endMessageTokens: the question keeps y at any width and cuts the name before the reason", () => {
+  const at = (
+    width: number,
+    repo = "mflux-ui",
+    worktree = "",
+    losses = ["just is running"],
+  ) =>
+    endMessageTokens({
+      name: { repo, worktree },
+      before: "Close ",
+      after: "?",
+      losses,
+      ask: true,
+    }, width).map((t) => t.text).join("");
+  assertEquals(at(90), "Close mflux-ui? just is running  y");
+  const long = at(48, "a-very-long-repository-name", "worktree");
+  assertEquals(long.endsWith("? just is running  y"), true, long);
+  assertStringIncludes(long, "(worktree)");
+  for (const width of [48, 30, 12]) {
+    const text = at(width, "a-very-long-repository-name", "worktree");
+    assertEquals(stringCells(text) <= width, true, text);
+    assertEquals(text.endsWith("  y"), true, text);
+  }
+  // `y` accepts the losses there is no room for, so they are counted.
+  const three = [
+    "waiting for permission",
+    "just is running",
+    "also open: nvim",
+  ];
+  assertEquals(
+    at(48, "mflux-ui", "", three),
+    "Close mflux-ui? waiting for permission, +2  y",
+  );
+  assertEquals(
+    at(90, "mflux-ui", "", three),
+    "Close mflux-ui? waiting for permission, just is running, also open: nvim  y",
+  );
 });
 
 test("hintTokens: the wait/idle pill and `clear` appear only with the filter on", () => {
@@ -1991,7 +2046,7 @@ test("hintTokens: the free view keeps only the keys that act there", () => {
   const text = hintText(true, "free");
   assertStringIncludes(text, " free windows ");
   assertStringIncludes(text, " agents   ");
-  assertEquals(text.endsWith(" preview"), true, text);
+  assertEquals(text.endsWith(" close"), true, text);
   for (
     const absent of [
       "next wait",
