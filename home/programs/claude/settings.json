@@ -471,6 +471,14 @@
       "Bash(sudo rm *)",
       "Bash(sudo su *)",
       "Bash(sudo umount *)",
+      "Bash(tmux *tmux attach*)",
+      "Bash(tmux -L default *)",
+      "Bash(tmux attach*)",
+      "Bash(tmux kill-*)",
+      "Bash(tmux respawn-*)",
+      "Bash(tmux select-*)",
+      "Bash(tmux send-keys *)",
+      "Bash(tmux switch-client*)",
       "Bash(yarn publish *)",
       "Read(~/Documents/Main/05_Private/**)",
       "Edit(~/Documents/Main/05_Private/**)",
@@ -513,15 +521,6 @@
           {
             "type": "command",
             "command": "~/.claude/scripts/claude-pane-status.ts PreToolUse"
-          }
-        ]
-      },
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "~/.claude/scripts/bash-policy.ts"
           }
         ]
       },

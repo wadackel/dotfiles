@@ -42,7 +42,7 @@ A brief that ends with `ITERATE <PR>` comes after the unit that opened the PR st
 
 A question is parked when its recommended answer cannot be undone by another commit (data migrated, something published or sent), or needs a side effect outside the brief's Delivery and Verification Grants. A parked question stops only the step that needs it; finish what does not depend on it, then report PARKED.
 
-Never merge, push to a branch you did not create, edit the ledger, work on another unit, or ask the user anything. A bash-policy block names an alternative: follow it. A classifier denial is not routed around with another command: park that step with the command and what it was for.
+Never merge, push to a branch you did not create, edit the ledger, work on another unit, or ask the user anything. When a deny rule or a hook blocks a command, use the alternative the message names, or for tmux a server you started yourself (`tmux -L <name> …`); a step that needs the user's own tmux is parked. A classifier denial is not routed around with another command: park that step with the command and what it was for.
 
 ## Question
 

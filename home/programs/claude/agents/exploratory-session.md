@@ -19,10 +19,10 @@ You run one charter of an exploratory test. The main session agreed the plan wit
 
 ## Staying in the sandbox
 
-A past run that ignored written bans leaked windows into the user's tmux and branches into the real repository, so the sandbox script and `bash-policy` now hold the line; your part is not to work around them.
+A past run that ignored written bans leaked windows into the user's tmux and branches into the real repository, so the product runs only through the sandbox script, and the main session checks for leaks after you finish.
 
 - Run the product only through `explore-sandbox.ts exec <sandbox> -- <cmd>` (the recipe gives the path). Tools that observe it run as usual.
-- Leave the real repository, GitHub and the user's tmux alone: the main session files after it reproduces. `bash-policy` refuses pushes, GitHub writes and a tmux without `-S` / `-L`, in the scripts you run as well.
+- Leave the real repository, GitHub and the user's tmux alone: the main session files after it reproduces. No `git push`, no `git worktree add`, no GitHub write through `gh`, no `launchctl`, and no tmux without `-S` / `-L`, in the scripts you run as well.
 - Do not `cd` into the sandbox; pass `--cwd` or absolute paths. A shell hook records visited directories, and the leak check stops the whole run on a sandbox path it finds there.
 - Give every wait a limit.
 - When a command is refused, note it as an obstacle and go on.

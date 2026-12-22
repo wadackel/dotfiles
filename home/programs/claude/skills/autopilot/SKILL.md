@@ -94,7 +94,7 @@ After a stack's bottom merges, send `ITERATE <PR>` to the new bottom (including 
 
 ## 5. Refusals and stopping
 
-- **A bash-policy block**: follow the alternative its message names; park the step only if every alternative needs an ungranted side effect or a person.
+- **A deny rule or hook block**: use an allowed form (tmux: a server you started, `-L <name>`); park the step only if every alternative needs an ungranted side effect or a person.
 - **A classifier denial**: park the step with the command and purpose, continue independent work, and never route around it.
 - **A permission prompt**: stops a unit or controller until answered; auto mode keeps prompts away.
 

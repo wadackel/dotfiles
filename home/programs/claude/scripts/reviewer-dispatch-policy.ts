@@ -9,14 +9,12 @@
 //
 // The prose instruction in the review skill is what failed to land, so
 // a stronger prose instruction is not the fix; this check is.
-//
-// It also rejects a named dispatch to an agent that bash-policy.ts restricts.
 
 import { text } from "node:stream/consumers";
 
 interface HookInput {
   tool_name: string;
-  tool_input: { subagent_type?: string; prompt?: string; name?: string };
+  tool_input: { subagent_type?: string; prompt?: string };
 }
 
 export const DO_TEMPLATE = "~/.claude/skills/do/references/reviewer-prompt.md";
@@ -56,27 +54,6 @@ const BREAKER = "breaker-reviewer";
 const WORKSPACE_SENTENCE =
   /write only inside the breaker worktree and your temp directory/i;
 const DIFF_REFERENCE = /\.gate\.diff\b|^diff --git /m;
-
-/**
- * The agents bash-policy.ts restricts by the `agent_type` of a Bash call. A dispatch
- * with a `name` runs as an in-process teammate whose `agent_type` is that name, so
- * none of those rules applied: a named exploratory-session ran `launchctl list`
- * that the same agent without a name was refused (Claude Code 2.1.346).
- */
-export const SHELL_RESTRICTED: ReadonlySet<string> = new Set([
-  "breaker-reviewer",
-  "exploratory-session",
-]);
-
-export function namedDispatchMessage(subagentType: string): string {
-  return [
-    `[reviewer-dispatch-policy] ${subagentType} dispatched with a name.`,
-    "",
-    "A named dispatch runs as a teammate that bash-policy cannot tell apart from",
-    `other agents, so the command rules for ${subagentType} would not apply.`,
-    "Dispatch it again without `name`.",
-  ].join("\n");
-}
 
 /** Subagent types whose dispatch must carry a verdict rule. */
 export function isReviewerAgent(subagentType: string | undefined): boolean {
@@ -148,12 +125,6 @@ if (import.meta.main) {
   }
 
   const subagentType = input.tool_input?.subagent_type;
-  if (
-    subagentType && SHELL_RESTRICTED.has(subagentType) && input.tool_input?.name
-  ) {
-    console.error(namedDispatchMessage(subagentType));
-    process.exit(2);
-  }
   if (!subagentType || !isReviewerAgent(subagentType)) process.exit(0);
   const prompt = input.tool_input?.prompt;
   if (!hasVerdictRule(prompt)) {

@@ -51,4 +51,4 @@ VERDICT: PASS if every observation holds and no finding breaks the intent, FAIL 
 
 ## Using the result
 
-Read a finding's command, and any script it runs, before running it: the breaker's refusals do not cover your own Bash calls. Rebuild the worktree, run the command, and drop a finding that does not reproduce. Fix one that breaks the intent, then rebuild from a new snapshot and run the same command. One the start commit shows too is fixed when closing it is what the request is for, and otherwise goes to the user as a decision.
+Read a finding's command, and any script it runs, before running it: nothing but the breaker's own instructions kept it inside the worktree. Rebuild the worktree, run the command, and drop a finding that does not reproduce. Fix one that breaks the intent, then rebuild from a new snapshot and run the same command. One the start commit shows too is fixed when closing it is what the request is for, and otherwise goes to the user as a decision.

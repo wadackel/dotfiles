@@ -42,10 +42,11 @@ let
   };
 
   # Mirrors the Bash/Edit/Read deny list in ../claude/settings.json. A plain
-  # command rule matches word by word, so `rm -rf /opt` misses `rm -rf /opt/x`.
-  # Regex rules matched some lines and missed others in probes (`rg .*X.*`
-  # missed `rg -n s X`); only the `rm -rf /<dir>/.*` form was seen to match.
-  # File rules cover a directory and everything under it, no globs.
+  # command rule matches word by word: `rm -rf /opt` misses `rm -rf /opt/x`, and
+  # Claude's `Bash(tmux *tmux attach*)` has no counterpart. Regex rules matched
+  # some lines and missed others in probes (`rg .*X.*` missed `rg -n s X`); only
+  # the `rm -rf /<dir>/.*` form was seen to match. File rules cover a directory
+  # and everything under it, no globs.
   denyCommands = [
     "cargo publish"
     "deno publish"
@@ -71,6 +72,20 @@ let
     "sudo rm"
     "sudo su"
     "sudo umount"
+    "tmux -L default"
+    "tmux attach"
+    "tmux attach-session"
+    "tmux kill-pane"
+    "tmux kill-server"
+    "tmux kill-session"
+    "tmux kill-window"
+    "tmux respawn-pane"
+    "tmux respawn-window"
+    "tmux select-layout"
+    "tmux select-pane"
+    "tmux select-window"
+    "tmux send-keys"
+    "tmux switch-client"
   ];
   denyRegex = [
     "chmod 777 /.*"

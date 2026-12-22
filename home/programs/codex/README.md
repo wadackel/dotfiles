@@ -26,8 +26,3 @@ used in this dotfiles repo.
   first with a fast heuristic placeholder and then with a best-effort
   `claude -p` (Haiku) refinement when it completes within the hook budget. Debug with
   `~/.codex/logs/codex-memo.log`.
-
-## Deferred parity
-
-- Bash policy blocking: needs empirical confirmation that Codex hook output can
-  reliably block tool execution in the same way Claude `PreToolUse` can.

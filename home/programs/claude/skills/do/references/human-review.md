@@ -4,7 +4,7 @@ Which changes a person reads in the diff instead of accepting them on the checks
 
 A change is read by a person when its effect, not its file type, crosses one of these boundaries. Each has a fixed label; the report line names the boundary in a word or two:
 
-- `権限・信頼境界`: grants or widens what an agent or a command may do without confirmation, or moves a trust boundary. `permissions.allow` / `deny`, hooks, `bash-policy.ts`, `write-policy`, sandbox or allowlist settings, and a skill or `AGENTS.md` line that tells an agent to act without asking.
+- `権限・信頼境界`: grants or widens what an agent or a command may do without confirmation, or moves a trust boundary. `permissions.allow` / `deny`, hooks, `write-policy`, sandbox or allowlist settings, and a skill or `AGENTS.md` line that tells an agent to act without asking.
 - `秘密情報・認証`: changes how a secret, credential, token, or authentication is stored, passed, or checked.
 - `外部への書き込み・送信`: writes or sends outside the machine. A push, merge, PR, or issue on GitHub, a Slack post or Calendar write, any external API write, and a skill or `AGENTS.md` line that tells an agent to do one of these.
 - `取り消せない操作`: does something the repository cannot undo. Deleting user data or files outside the repository, registering or removing a launchd job, migrating stored data.

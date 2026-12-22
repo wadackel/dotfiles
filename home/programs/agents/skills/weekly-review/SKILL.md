@@ -48,7 +48,7 @@ Output: 7 lines of dates (Mon-Sun as `YYYY-MM-DD`), then `PREV:YYYY-WNN` and `NE
 
 ### Step 2: Load Data (Parallel)
 
-Read all of the following with **parallel Read tool calls** on the vault paths under `~/Documents/Main/`. Not the `obsidian` CLI: the Bash policy asks for confirmation on each of its reads, and a file read through Bash does not count as read, so the Write tool refuses to overwrite it in Step 7.
+Read all of the following with **parallel Read tool calls** on the vault paths under `~/Documents/Main/`. Not the `obsidian` CLI: a file read through Bash does not count as read, so the Write tool refuses to overwrite it in Step 7.
 
 1. **Weekly note**: `99_Tracking/Weekly/YYYY-WNN.md` -- when it does not exist, create it from the vault's weekly template and then read it:
 

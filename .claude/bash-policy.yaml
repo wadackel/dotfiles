@@ -1,3 +1,0 @@
-# Project rules for dotfiles, loaded by ~/.claude/scripts/bash-policy.ts.
-# Force-added to Git: the global gitignore excludes **/.claude/bash-policy.yaml.
-rules: []
