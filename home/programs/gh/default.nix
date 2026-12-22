@@ -45,6 +45,27 @@ let
       vendorHash = "sha256-MS0GDAo/COikI5LwfgNPR83MhY6fAFg+Lpmzkv86X3M=";
     }
   );
+
+  # The release binary rather than a source build: its build provenance attestation covers only the released assets.
+  gh-infra = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
+    pname = "gh-infra";
+    version = "0.25.0";
+
+    src = pkgs.fetchurl {
+      url = "https://github.com/babarot/gh-infra/releases/download/v${finalAttrs.version}/gh-infra_darwin-arm64";
+      sha256 = "f5051b4a1acab42fec634f10f31f1b25f8b191834d71926db4533f6e20b17f93";
+    };
+
+    dontUnpack = true;
+
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 $src $out/bin/gh-infra
+      runHook postInstall
+    '';
+
+    meta.platforms = [ "aarch64-darwin" ];
+  });
 in
 {
   programs.gh = {
@@ -54,6 +75,7 @@ in
       pkgs.gh-poi
       gh-stack
       gh-actions-lock
+      gh-infra
     ];
 
     settings = {
