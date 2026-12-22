@@ -92,6 +92,10 @@
     # 読まれるため、Claude Code をどこから起動しても継承される。
     envExtra = ''
       [[ -f "$HOME/.config/zsh/local.zsh" ]] && source "$HOME/.config/zsh/local.zsh"
+
+      # An unmatched glob makes zsh skip the command, often with exit 0, and
+      # agents write for bash, which passes the word through.
+      [[ -n "$CLAUDECODE" ]] && setopt no_nomatch
     '';
 
     initContent = lib.mkMerge [
