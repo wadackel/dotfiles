@@ -386,3 +386,49 @@ test("entry point: CLAUDE_SKILL_HINT_SKIP=1 suppresses the hint and keeps it for
     await rm(marker, { force: true });
   }
 });
+
+test("hasInlinePythonFileWrite lets a write through only when every target is in a temp folder", () => {
+  const py = (code: string) => `python3 - <<'EOF'\n${code}\nEOF`;
+  const write = "p='a.py'\ns=open(p).read()\nopen(p,'w').write(s)";
+  const repo = "/Users/me/repo";
+  assertEquals(hasInlinePythonFileWrite(py(write), "/private/tmp/x"), false);
+  assertEquals(
+    hasInlinePythonFileWrite("T=/tmp/x; cd $T/w && " + py(write), repo),
+    false,
+  );
+  assertEquals(
+    hasInlinePythonFileWrite(
+      py("p='/tmp/x/a.py'\nopen(p,'w').write('x')"),
+      repo,
+    ),
+    false,
+  );
+  assertEquals(hasInlinePythonFileWrite(py(write), repo), true);
+  assertEquals(
+    hasInlinePythonFileWrite("cd ~/repo && " + py(write), "/tmp/x"),
+    true,
+  );
+  assertEquals(
+    hasInlinePythonFileWrite(
+      py("p='/Users/me/repo/a.py'\nopen(p,'w').write('x')"),
+      "/tmp/x",
+    ),
+    true,
+  );
+  assertEquals(
+    hasInlinePythonFileWrite(
+      py(
+        "open('/tmp/x/a','w').write('x')\np='src/a.py'\nopen(p,'w').write('x')",
+      ),
+      repo,
+    ),
+    true,
+  );
+  assertEquals(
+    hasInlinePythonFileWrite(
+      py("open('/tmp/../Users/me/a','w').write('x')"),
+      repo,
+    ),
+    true,
+  );
+});

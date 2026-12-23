@@ -35,6 +35,7 @@ export const SKILL_HINT = [
 ].join("\n");
 
 type HookInput = {
+  cwd?: string;
   session_id?: string;
   agent_id?: string;
   tool_name?: string;
@@ -55,9 +56,61 @@ const INLINE_PYTHON_C =
 const PYTHON_FILE_WRITE =
   /open\s*\([^)]*,\s*['"][wax+rbt]*[wax+][wax+rbt]*['"]|open\s*\([^)]*\bmode\s*=\s*['"][wax+rbt]*[wax+][wax+rbt]*['"]|\.write_text\s*\(|\.write_bytes\s*\(|fileinput\.input\s*\([^)]*\binplace\s*=\s*True/;
 
+const SCRATCH = /^(\/private)?\/(tmp|var\/folders)\//;
+const isScratch = (path: string) =>
+  SCRATCH.test(path + "/") && !path.split("/").includes("..");
+
+// Reads the plain assignments only. A target it cannot follow counts as outside
+// scratch, so an unusual spelling is refused rather than let through.
+function writesOnlyToScratch(
+  { before, body, cwd }: { before: string; body: string; cwd: string },
+): boolean {
+  const vars = new Map([["TMPDIR", tmpdir()]]);
+  const expand = (s: string) =>
+    s.replace(/["']/g, "").replace(
+      /\$\{?(\w+)\}?/g,
+      (all, name: string) => vars.get(name) ?? all,
+    );
+  for (const m of before.matchAll(/(?:^|[\s;&(])([A-Za-z_]\w*)=([^\s;&]+)/g)) {
+    vars.set(m[1], expand(m[2]));
+  }
+  let dir = cwd;
+  for (const m of before.matchAll(/(?:^|[\s;&(])cd\s+([^\s;&)]+)/g)) {
+    const to = expand(m[1]);
+    dir = to.startsWith("/") ? to : /^[~$-]/.test(to) ? "" : `${dir}/${to}`;
+  }
+  const literals = [...body.matchAll(/(['"])([^'"\n]*)\1/g)].map((m) =>
+    expand(m[2])
+  );
+  if (literals.some((s) => /^(~|\/[\w.]+\/|\.\.\/)/.test(s) && !isScratch(s))) {
+    return false;
+  }
+  if (isScratch(dir)) return true;
+  const targets = [
+    ...body.matchAll(
+      /open\s*\(\s*([^,)]+),\s*(?:mode\s*=\s*)?['"][rbt+]*[wax+]/g,
+    ),
+    ...body.matchAll(/([\w.]+(?:\([^)]*\))?)\.write_(?:text|bytes)\s*\(/g),
+  ].map((m) => m[1].trim());
+  return targets.length > 0 && targets.every((t) => {
+    const lit = t.match(/^(['"])([^'"]*)\1/)?.[2];
+    if (lit !== undefined) return isScratch(expand(lit));
+    const name = t.match(/^\w+/)?.[0] ?? "";
+    const from = [
+      ...body.matchAll(
+        new RegExp(`(?:^|[\\s;])${name}\\s*=\\s*([^\\n;]*)`, "g"),
+      ),
+    ];
+    return from.length > 0 && from.every((m) => {
+      const v = m[1].match(/^(['"])([^'"]*)\1/)?.[2];
+      return v !== undefined && isScratch(expand(v));
+    });
+  });
+}
+
 // Inspects only inline python code (-c or heredoc body) rather than the full command
 // string, so non-python heredocs (git commit messages, docs) that quote python3 do not trip.
-export function hasInlinePythonFileWrite(command: string): boolean {
+export function hasInlinePythonFileWrite(command: string, cwd = ""): boolean {
   const lines = command.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -75,13 +128,21 @@ export function hasInlinePythonFileWrite(command: string): boolean {
       }
       if (isPyLine) {
         const body = lines.slice(bodyStart, bodyEnd).join("\n");
-        if (PYTHON_FILE_WRITE.test(body)) return true;
+        const before = lines.slice(0, bodyStart).join("\n");
+        if (
+          PYTHON_FILE_WRITE.test(body) &&
+          !writesOnlyToScratch({ before, body, cwd })
+        ) return true;
       }
       i = bodyEnd;
       continue;
     }
     if (INLINE_PYTHON_C.test(line) && PYTHON_FILE_WRITE.test(line)) {
-      return true;
+      const at = line.search(/\s-c\b/);
+      const before = [...lines.slice(0, i), line.slice(0, at)].join("\n");
+      if (!writesOnlyToScratch({ before, body: line.slice(at), cwd })) {
+        return true;
+      }
     }
   }
   return false;
@@ -158,7 +219,7 @@ if (import.meta.main) {
     if (
       command &&
       !command.includes(ALLOW_MARKER) &&
-      hasInlinePythonFileWrite(command)
+      hasInlinePythonFileWrite(command, input.cwd ?? "")
     ) {
       console.error(
         [

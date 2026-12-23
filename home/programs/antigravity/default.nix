@@ -92,6 +92,8 @@ let
     "sudo .*passwd.*"
     "sudo .*shadow.*"
   ]
+  # Claude names only parts of /Users and /var, because its auto mode classifier
+  # judges the rest; agy has none, so both stay whole here and in denyWrite.
   ++ map (dir: "rm -rf /${dir}/.*") [
     ".nofollow"
     ".resolve"
