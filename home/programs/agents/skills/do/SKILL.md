@@ -80,7 +80,7 @@ Dispatch `code-reviewer` with `references/reviewer-prompt.md`; at a boundary or 
 
 ## Ship
 
-Ship as far as the repository's shipping default goes, and leave the change uncommitted where there is none. Open or update a pull request with the `create-pr` skill (`no-watch`, so the turn ends with this skill's report). The default comes from the repository's `AGENTS.md` or `CLAUDE.md`; when neither states one, ask at the first stop and offer to record it there.
+Ship as far as the repository's shipping default goes, and leave the change uncommitted where there is none. Open or update a pull request with the `create-pr` skill (`no-watch`, so the turn ends with this skill's report). The default comes from the repository's `AGENTS.md` or `CLAUDE.md`; when neither states one, ask at the first stop and offer to record it there. It covers only repositories the user or their organization owns: before a push or pull request to any other, the upstream of their fork included, ask unless the user's own words named it.
 
 ## Report
 
