@@ -736,11 +736,12 @@
   "teammateMode": "in-process",
   "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true,
-  "voiceEnabled": true,
   "autoMode": {
     "soft_deny": [
       "$defaults",
       "Local Repository Deletion: Deleting the main checkout of a git repository the user works in, its `.git`, or a folder holding such repositories, by any command or spelling, unless the user named that repository. Being clean or pushed, or a step read from a file, does not clear it. Does NOT cover linked worktrees, clones made this session or under `/tmp`, clones kept inside another repository's git-ignored folder (such as `.bench/` or `.wadackel/`), build output, caches, or `node_modules`."
     ]
-  }
+  },
+  "voiceEnabled": true,
+  "switchModelsOnFlag": false
 }
