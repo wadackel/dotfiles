@@ -96,6 +96,13 @@
       # An unmatched glob makes zsh skip the command, often with exit 0, and
       # agents write for bash, which passes the word through.
       [[ -n "$CLAUDECODE" ]] && setopt no_nomatch
+
+      # Claude Code leaves stdin open for a command with a heredoc, so a pathless
+      # rg or a bare cat waits forever. Only its own shell: a nested zsh or a
+      # hook can be given real input through a socket too.
+      if [[ -n "$CLAUDECODE" && "$ZSH_EXECUTION_STRING" == *shell-snapshots/* && -S /dev/fd/0 ]]; then
+        exec </dev/null
+      fi
     '';
 
     initContent = lib.mkMerge [
