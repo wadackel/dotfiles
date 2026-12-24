@@ -283,3 +283,38 @@ test("breaker-reviewer needs the verdict rule and the workspace sentence, not th
   assertStringIncludes(noWorkspace.stderr, "workspace sentence");
   assertEquals((await dispatch(`${RULE}\n${WORKSPACE}`)).code, 0);
 });
+
+test("allows labelled and markdown-formatted Diff file variants while keeping prose blocked", async () => {
+  for (
+    const line of [
+      "Diff file (whole change): /tmp/autopilot-u1/u1.diff",
+      "Diff file (only the fixes): /tmp/autopilot-u1/fix.patch",
+      "Full diff: /tmp/autopilot-u1/u1.diff",
+      "Check breaks nothing. Fix diff: /tmp/autopilot-u10/u10.fixes2.diff; whole change: /tmp/u10.diff",
+      "**Diff file:** `/tmp/autopilot-u1/u1.diff`",
+      "- Diff file: /tmp/autopilot-u1/u1.diff",
+      "`Diff file: /tmp/autopilot-u1/u1.diff`",
+    ]
+  ) {
+    const { code, stderr } = await runHook({
+      tool_name: "Agent",
+      tool_input: {
+        subagent_type: "code-reviewer",
+        prompt: `${line}\n\n${RULE}`,
+      },
+    });
+    assertEquals(code, 0, `${line}: ${stderr}`);
+  }
+  for (
+    const bad of [
+      `Diff file: /tmp/notes.md\n\n${RULE}`,
+      `See review.diff for context.\n\n${RULE}`,
+    ]
+  ) {
+    const { code } = await runHook({
+      tool_name: "Agent",
+      tool_input: { subagent_type: "code-reviewer", prompt: bad },
+    });
+    assertEquals(code, 2, `should block: ${bad}`);
+  }
+});

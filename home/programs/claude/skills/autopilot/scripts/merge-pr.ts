@@ -2,21 +2,27 @@
 // Merges one unit's PR for the /autopilot controller and records it in the ledger's Units row.
 // Usage: merge-pr.ts --ledger <path> --unit <#> --method squash|merge|rebase
 //          [--own-branch --worktree <the unit's worktree>] [--stack] [--delete-branch] [--surface]
-//          [--base <branch>] [--repo <owner/name>]
-// Run from the repository's directory. Prints a RESULT block; exit 0 done, 1 merged with
+//          [--no-wait] [--base <branch>] [--repo <owner/name>]
+//        merge-pr.ts --verify --ledger <path> [--repo <owner/name>]
+// Run from the repository's directory. Prints a RESULT block; exit 0 done/landed, 1 merged with
 // something to look at, 2 refused before merging, 3 iterate (send ITERATE to the unit),
 // 4 error (a command failed; the lines before it say how far it got).
 
-import { randomBytes } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { parseArgs } from "node:util";
 import {
+  appearPoll,
   type Check,
   type Clock,
+  effectiveSettle,
   failing as failingChecks,
+  finishPoll,
   type Gh,
+  inspectLocalWorkflows,
   listChecks,
+  type LocalWorkflows,
   pending,
   settleChecks,
   until as untilLimit,
@@ -25,7 +31,10 @@ import { run } from "../../../../agents/lib/proc.ts";
 
 export type { Gh };
 
-export type Deps = Clock & { gh: Gh };
+export type Deps = Clock & {
+  gh: Gh;
+  workflows?: (repo: string) => Promise<LocalWorkflows>;
+};
 
 export type Options = {
   ledger: string;
@@ -37,6 +46,8 @@ export type Options = {
   stack: boolean;
   deleteBranch: boolean;
   surface: boolean;
+  /** Release the merge lock at mergedAt without blocking on post-merge workflow runs. */
+  noWait?: boolean;
   repo?: string;
   /** The branch the PR must target; the repository's default branch when absent. */
   base?: string;
@@ -44,8 +55,14 @@ export type Options = {
   cwd: string;
 };
 
+export type VerifyOptions = {
+  ledger: string;
+  repo?: string;
+  cwd: string;
+};
+
 export type Outcome = {
-  result: "done" | "merged" | "refused" | "iterate" | "error";
+  result: "done" | "landed" | "merged" | "refused" | "iterate" | "error";
   lines: string[];
 };
 
@@ -208,17 +225,91 @@ export function updateRow(
   return lines.join("\n");
 }
 
+export function listUnitsRows(text: string): UnitsRow[] {
+  const lines = text.split("\n");
+  const start = lines.findIndex((l) => /^##\s+Units\b/.test(l));
+  if (start < 0) return [];
+  const headerAt = lines.findIndex((l, i) =>
+    i > start && l.trim().startsWith("|")
+  );
+  if (headerAt < 0) return [];
+  const header = splitRow(lines[headerAt]!).map((h) => h.toLowerCase());
+  const rows: UnitsRow[] = [];
+  for (
+    let i = headerAt + 2;
+    i < lines.length && lines[i]!.trim().startsWith("|");
+    i++
+  ) {
+    rows.push({ lines, index: i, header, cells: splitRow(lines[i]!) });
+  }
+  return rows;
+}
+
+const isPidAlive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+// Coordinates read-modify-write between concurrent `ledger.ts` and `merge-pr.ts` runs.
+// A dead PID or a lock older than 10s is broken so a crashed writer cannot stall a run.
+export async function withLedgerLock<T>(
+  path: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const lock = `${path}.lock`;
+  const token = `${process.pid}:${randomBytes(4).toString("hex")}`;
+  let held = false;
+  const deadline = Date.now() + 15 * SECOND;
+  while (Date.now() < deadline) {
+    try {
+      await writeFile(lock, token, { flag: "wx" });
+      held = true;
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      try {
+        const [body, info] = await Promise.all([
+          readFile(lock, "utf8"),
+          stat(lock),
+        ]);
+        const pid = Number(body.split(":")[0]);
+        if (!isPidAlive(pid) || Date.now() - info.mtimeMs > 10 * SECOND) {
+          await unlink(lock).catch(() => {});
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (held) {
+      const cur = await readFile(lock, "utf8").catch(() => "");
+      if (cur === token) await unlink(lock).catch(() => {});
+    }
+  }
+}
+
 async function editLedger(
   path: string,
   unit: string,
   changes: Parameters<typeof updateRow>[1],
 ) {
-  // Read and write back in one step: the controller edits the same file while this runs.
-  const row = findUnitsRow(await readFile(path, "utf8"), unit);
-  // A new name each time, created exclusively: a fixed one could already be a link elsewhere.
-  const tmp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
-  await writeFile(tmp, updateRow(row, changes), { flag: "wx" });
-  await rename(tmp, path);
+  await withLedgerLock(path, async () => {
+    const row = findUnitsRow(await readFile(path, "utf8"), unit);
+    // A new name each time, created exclusively: a fixed one could already be a link elsewhere.
+    const tmp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
+    await writeFile(tmp, updateRow(row, changes), { flag: "wx" });
+    await rename(tmp, path);
+  });
 }
 
 // ---- git ---------------------------------------------------------------
@@ -258,6 +349,15 @@ const diffArgs = (from: string, to: string) => [
   from,
   to,
 ];
+
+export async function changeHash(
+  cwd: string,
+  from: string,
+  to: string,
+): Promise<string> {
+  const body = changeOf(await gitOut(cwd, diffArgs(from, to)));
+  return createHash("sha256").update(body).digest("hex").slice(0, 16);
+}
 
 // ---- gh ----------------------------------------------------------------
 
@@ -325,15 +425,22 @@ async function settledChecks(
   pr: number,
   head: string,
   previous?: string,
+  wf?: LocalWorkflows,
 ): Promise<Check[] | "none" | "timeout" | "moved"> {
+  const { settle, minAgeBeforeSettle } = effectiveSettle(
+    wf,
+    LIMITS.checksSettle,
+  );
   const settled = await settleChecks(deps, {
     repo,
     pr,
     limits: {
       appear: LIMITS.checksAppear,
       finish: LIMITS.checksFinish,
-      settle: LIMITS.checksSettle,
-      poll: LIMITS.poll,
+      settle,
+      minAgeBeforeSettle,
+      appearPoll,
+      poll: finishPoll,
     },
     gate: async (phase) => {
       const view = await viewPr(deps, repo, pr);
@@ -465,7 +572,8 @@ async function rebaseInWorktree(
     } with the same change`,
   );
 
-  const checks = await settledChecks(deps, repo, pr, head, old);
+  const wf = deps.workflows ? await deps.workflows(repo) : undefined;
+  const checks = await settledChecks(deps, repo, pr, head, old, wf);
   if (checks === "none") throw iterate("no checks ran on the rebased head");
   if (checks === "moved") {
     throw iterate("the PR's head moved again after the rebased push");
@@ -570,41 +678,306 @@ async function mergeOnce(
   return deps.gh(args, { cwd: tmpdir() });
 }
 
-async function runsOn(deps: Deps, repo: string, sha: string) {
-  const list = () =>
-    ghJson<WorkflowRun[]>(deps, [
-      "run",
-      "list",
-      "-R",
-      repo,
-      "--commit",
-      sha,
-      "-L",
-      "50",
-      "--json",
-      "workflowName,status,conclusion,url",
-    ]);
-  const appeared = await until(deps, LIMITS.runsAppear, async () => {
+const OK = new Set(["success", "skipped", "neutral"]);
+
+type RunStatus = {
+  runs: WorkflowRun[];
+  finished: boolean;
+  /** Cancelled workflows proven covered by a passing descendant run on `base`. */
+  coveredBy: Map<string, string>;
+};
+
+const listRunsFor = (deps: Deps, repo: string, sha: string) =>
+  ghJson<WorkflowRun[]>(deps, [
+    "run",
+    "list",
+    "-R",
+    repo,
+    "--commit",
+    sha,
+    "-L",
+    "50",
+    "--json",
+    "workflowName,status,conclusion,url",
+  ]);
+
+// Clears a `cancelled` workflow only when `base` is ahead of `sha` and a descendant commit
+// in `(sha..base]` passed that same workflow; a global cancel by another branch never counts.
+async function checkDescendantCoverage(
+  deps: Deps,
+  repo: string,
+  sha: string,
+  base: string,
+  cancelledNames: string[],
+): Promise<{ coveredBy: Map<string, string>; pendingNames: Set<string> }> {
+  const coveredBy = new Map<string, string>();
+  const pendingNames = new Set<string>();
+  if (!cancelledNames.length || !base) return { coveredBy, pendingNames };
+  let compare: { status?: string; commits?: { sha: string }[] };
+  try {
+    compare = await ghJson<{ status?: string; commits?: { sha: string }[] }>(
+      deps,
+      ["api", `repos/${repo}/compare/${sha}...${base}`],
+    );
+  } catch {
+    return { coveredBy, pendingNames };
+  }
+  if (compare.status !== "ahead" || !compare.commits?.length) {
+    return { coveredBy, pendingNames };
+  }
+  const want = new Set(cancelledNames);
+  const descendants = [...compare.commits].reverse().slice(0, 10);
+  for (const commit of descendants) {
+    if (!want.size) break;
+    let descRuns: WorkflowRun[];
+    try {
+      descRuns = await listRunsFor(deps, repo, commit.sha);
+    } catch {
+      continue;
+    }
+    for (const r of descRuns) {
+      if (!want.has(r.workflowName)) continue;
+      if (r.status === "completed" && OK.has(r.conclusion)) {
+        coveredBy.set(r.workflowName, short(commit.sha));
+        pendingNames.delete(r.workflowName);
+        want.delete(r.workflowName);
+      } else if (r.status !== "completed") {
+        pendingNames.add(r.workflowName);
+      }
+    }
+  }
+  return { coveredBy, pendingNames };
+}
+
+function summarizeRuns(
+  runs: WorkflowRun[],
+  coveredBy: Map<string, string>,
+): { summary: string; bad: WorkflowRun[] } {
+  const summary = runs.length
+    ? runs
+      .map((r) => {
+        if (r.status !== "completed") return `${r.workflowName} ${r.status}`;
+        const cov = r.conclusion === "cancelled"
+          ? coveredBy.get(r.workflowName)
+          : undefined;
+        return cov
+          ? `${r.workflowName} cancelled (covered by ${cov})`
+          : `${r.workflowName} ${r.conclusion}`;
+      })
+      .join(", ")
+    : "none";
+  const bad = runs.filter(
+    (r) =>
+      r.status === "completed" &&
+      !OK.has(r.conclusion) &&
+      !(r.conclusion === "cancelled" && coveredBy.has(r.workflowName)),
+  );
+  return { summary, bad };
+}
+
+async function runsOn(
+  deps: Deps,
+  repo: string,
+  sha: string,
+  base?: string,
+  wf?: LocalWorkflows,
+): Promise<RunStatus> {
+  const list = () => listRunsFor(deps, repo, sha);
+  const appearLimit = wf?.matchedRepo && !wf.hasPush && !wf.hasChained
+    ? 15 * SECOND
+    : LIMITS.runsAppear;
+  const appeared = await untilLimit(deps, appearLimit, async () => {
     const runs = await list();
     return runs.length ? runs : undefined;
-  });
-  if (!appeared) return { runs: [] as WorkflowRun[], finished: true };
+  }, appearPoll);
+  if (!appeared) {
+    return { runs: [] as WorkflowRun[], finished: true, coveredBy: new Map() };
+  }
+  const appearedAt = deps.now();
+  const { settle, minAgeBeforeSettle } = effectiveSettle(wf, LIMITS.runsSettle);
   // A deploy that a workflow_run trigger starts appears only once the run before it ends.
   const key = (rs: WorkflowRun[]) =>
     rs.map((r) => `${r.url} ${r.status} ${r.conclusion}`);
-  const done = await until(deps, LIMITS.runsFinish, async () => {
+  let lastCovered = new Map<string, string>();
+  const done = await untilLimit(deps, LIMITS.runsFinish, async () => {
     const runs = await list();
     if (!runs.every((r) => r.status === "completed")) return undefined;
-    await deps.sleep(LIMITS.runsSettle);
+    const cancelled = runs
+      .filter((r) => r.conclusion === "cancelled")
+      .map((r) => r.workflowName);
+    if (cancelled.length && base) {
+      const cov = await checkDescendantCoverage(deps, repo, sha, base, cancelled);
+      lastCovered = cov.coveredBy;
+      if (cov.pendingNames.size > 0) return undefined;
+    } else {
+      lastCovered = new Map();
+    }
+    const waitMs = minAgeBeforeSettle > 0
+      ? Math.max(settle, minAgeBeforeSettle - (deps.now() - appearedAt))
+      : settle;
+    await deps.sleep(waitMs);
     const again = await list();
     return sameSet(key(again), key(runs)) ? again : undefined;
-  });
-  return done
-    ? { runs: done, finished: true }
-    : { runs: await list(), finished: false };
+  }, finishPoll);
+  if (done) return { runs: done, finished: true, coveredBy: lastCovered };
+  const finalRuns = await list();
+  return { runs: finalRuns, finished: false, coveredBy: lastCovered };
 }
 
-const OK = new Set(["success", "skipped", "neutral"]);
+async function harvestMergedRows(
+  deps: Deps,
+  ledgerPath: string,
+  skipUnit: string,
+  defaultRepo: string,
+): Promise<{ lines: string[]; failed: boolean }> {
+  const text = await readFile(ledgerPath, "utf8");
+  const rows = listUnitsRows(text).filter((row) => {
+    const unit = row.cells[0] ?? "";
+    if (!unit || unit === skipUnit) return false;
+    const stateAt = row.header.indexOf("state");
+    return stateAt >= 0 && (row.cells[stateAt] ?? "").trim() === "merged";
+  });
+  const lines: string[] = [];
+  let failed = false;
+  for (const row of rows) {
+    const unit = row.cells[0]!;
+    const prCell = cell(row, "PR");
+    const url = prCell.match(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/);
+    const num = url ? Number(url[2]) : Number(prCell.match(/#(\d+)/)?.[1] ?? 0);
+    if (!num) continue;
+    const repo = url ? url[1]! : defaultRepo;
+    let view: PrView;
+    try {
+      view = await viewPr(deps, repo, num);
+    } catch {
+      continue;
+    }
+    const sha = view.mergeCommit?.oid;
+    if (!sha) continue;
+    let runs: WorkflowRun[];
+    try {
+      runs = await listRunsFor(deps, repo, sha);
+    } catch {
+      continue;
+    }
+    if (!runs.length || !runs.every((r) => r.status === "completed")) continue;
+    const cancelled = runs
+      .filter((r) => r.conclusion === "cancelled")
+      .map((r) => r.workflowName);
+    let coveredBy = new Map<string, string>();
+    if (cancelled.length) {
+      const cov = await checkDescendantCoverage(
+        deps,
+        repo,
+        sha,
+        view.baseRefName,
+        cancelled,
+      );
+      if (cov.pendingNames.size > 0) continue;
+      coveredBy = cov.coveredBy;
+    }
+    const { summary, bad } = summarizeRuns(runs, coveredBy);
+    if (!bad.length) {
+      await editLedger(ledgerPath, unit, {
+        set: { State: "done" },
+        appendVerified: `runs on ${short(sha)}: ${summary}`,
+      });
+      lines.push(`Harvested: unit ${unit} done (${summary})`);
+    } else {
+      failed = true;
+      await editLedger(ledgerPath, unit, {
+        set: { State: "merged" },
+        appendVerified: `runs on ${short(sha)}: ${summary}`,
+      });
+      for (const r of bad) {
+        lines.push(`Failed (unit ${unit}): ${r.workflowName} ${r.url}`);
+      }
+    }
+  }
+  return { lines, failed };
+}
+
+export async function verifyMerged(
+  opts: VerifyOptions,
+  deps: Deps,
+): Promise<Outcome> {
+  const lines: string[] = [];
+  try {
+    const text = await readFile(opts.ledger, "utf8");
+    const rows = listUnitsRows(text).filter((row) => {
+      const stateAt = row.header.indexOf("state");
+      return stateAt >= 0 && (row.cells[stateAt] ?? "").trim() === "merged";
+    });
+    if (!rows.length) {
+      return {
+        result: "done",
+        lines: ["No merged units waiting for post-merge verification"],
+      };
+    }
+    let defaultRepo = opts.repo ?? null;
+    let anyFailed = false;
+    const wfCache = new Map<string, LocalWorkflows | undefined>();
+    for (const row of rows) {
+      const unit = row.cells[0]!;
+      const prCell = cell(row, "PR");
+      const url = prCell.match(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/);
+      const num = url
+        ? Number(url[2])
+        : Number(prCell.match(/#(\d+)/)?.[1] ?? 0);
+      if (!num) continue;
+      if (!url && !defaultRepo) {
+        defaultRepo = (await ghJson<{ nameWithOwner: string }>(deps, [
+          "repo",
+          "view",
+          "--json",
+          "nameWithOwner",
+        ])).nameWithOwner;
+      }
+      const repo = url ? url[1]! : defaultRepo!;
+      const view = await viewPr(deps, repo, num);
+      const sha = view.mergeCommit?.oid;
+      if (!sha) {
+        anyFailed = true;
+        lines.push(`Failed (unit ${unit}): #${num} has no merge commit`);
+        continue;
+      }
+      if (!wfCache.has(repo)) {
+        wfCache.set(
+          repo,
+          deps.workflows ? await deps.workflows(repo) : undefined,
+        );
+      }
+      const { runs, finished, coveredBy } = await runsOn(
+        deps,
+        repo,
+        sha,
+        view.baseRefName,
+        wfCache.get(repo),
+      );
+      const { summary, bad } = summarizeRuns(runs, coveredBy);
+      const done = finished && !bad.length;
+      await editLedger(opts.ledger, unit, {
+        set: { State: done ? "done" : "merged" },
+        appendVerified: `runs on ${short(sha)}: ${summary}`,
+      });
+      lines.push(
+        `Unit ${unit} (${short(sha)}): ${summary}${
+          finished ? "" : " (still running at the limit)"
+        }`,
+      );
+      for (const r of bad) {
+        lines.push(`Failed (unit ${unit}): ${r.workflowName} ${r.url}`);
+      }
+      if (!done) anyFailed = true;
+    }
+    return { result: anyFailed ? "merged" : "done", lines };
+  } catch (e) {
+    return {
+      result: "error",
+      lines: [...lines, `Why: ${e instanceof Error ? e.message : String(e)}`],
+    };
+  }
+}
 
 export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
   const lines: string[] = [];
@@ -698,7 +1071,15 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
       } else {
         const checks = await listChecks(deps.gh, repo, pr);
         if (pending(checks).length) {
-          const settled = await settledChecks(deps, repo, pr, head);
+          const wf = deps.workflows ? await deps.workflows(repo) : undefined;
+          const settled = await settledChecks(
+            deps,
+            repo,
+            pr,
+            head,
+            undefined,
+            wf,
+          );
           samePr(await viewPr(deps, repo, pr), { head, base }, "while waiting");
           if (settled === "none" || settled === "moved") {
             throw new Stop(
@@ -771,17 +1152,29 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
       appendVerified: `merged ${short(sha)}`,
     });
 
-    const { runs, finished } = await runsOn(deps, repo, sha);
-    const summary = runs.length
-      ? runs.map((r) =>
-        `${r.workflowName} ${
-          r.status === "completed" ? r.conclusion : r.status
-        }`
-      ).join(", ")
-      : "none";
-    const bad = runs.filter((r) =>
-      r.status === "completed" && !OK.has(r.conclusion)
+    if (opts.noWait && !opts.surface) {
+      const harvest = await harvestMergedRows(
+        deps,
+        opts.ledger,
+        opts.unit,
+        repo,
+      );
+      lines.push(...harvest.lines);
+      lines.push(
+        `Ledger: unit ${opts.unit} merged (post-merge runs deferred to --verify)`,
+      );
+      return { result: harvest.failed ? "merged" : "landed", lines };
+    }
+
+    const wf = deps.workflows ? await deps.workflows(repo) : undefined;
+    const { runs, finished, coveredBy } = await runsOn(
+      deps,
+      repo,
+      sha,
+      view.baseRefName,
+      wf,
     );
+    const { summary, bad } = summarizeRuns(runs, coveredBy);
     lines.push(
       `Runs on ${short(sha)}: ${summary}${
         finished ? "" : " (still running at the limit)"
@@ -816,9 +1209,16 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
 
 // ---- cli ---------------------------------------------------------------
 
-const EXIT = { done: 0, merged: 1, refused: 2, iterate: 3, error: 4 } as const;
+const EXIT = {
+  done: 0,
+  landed: 0,
+  merged: 1,
+  refused: 2,
+  iterate: 3,
+  error: 4,
+} as const;
 const USAGE =
-  "usage: merge-pr.ts --ledger <path> --unit <#> --method squash|merge|rebase [--own-branch --worktree <path>] [--stack] [--delete-branch] [--surface] [--base <branch>] [--repo <owner/name>]";
+  "usage: merge-pr.ts --ledger <path> --unit <#> --method squash|merge|rebase [--own-branch --worktree <path>] [--stack] [--delete-branch] [--surface] [--no-wait] [--base <branch>] [--repo <owner/name>]\n       merge-pr.ts --verify --ledger <path> [--repo <owner/name>]";
 
 function readArgs() {
   return parseArgs({
@@ -831,6 +1231,8 @@ function readArgs() {
       stack: { type: "boolean", default: false },
       "delete-branch": { type: "boolean", default: false },
       surface: { type: "boolean", default: false },
+      "no-wait": { type: "boolean", default: false },
+      verify: { type: "boolean", default: false },
       repo: { type: "string" },
       base: { type: "string" },
     },
@@ -845,6 +1247,24 @@ async function main() {
     console.error(`${e instanceof Error ? e.message : String(e)}\n${USAGE}`);
     process.exit(EXIT.refused);
   }
+  const deps: Deps = {
+    gh: (args, o) => run("gh", args, { cwd: o?.cwd }),
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    now: () => Date.now(),
+    workflows: (repo) => inspectLocalWorkflows(process.cwd(), repo),
+  };
+  if (values.verify) {
+    if (!values.ledger) {
+      console.error(USAGE);
+      process.exit(EXIT.refused);
+    }
+    const outcome = await verifyMerged(
+      { ledger: values.ledger, repo: values.repo, cwd: process.cwd() },
+      deps,
+    );
+    console.log([`RESULT: ${outcome.result}`, ...outcome.lines].join("\n"));
+    process.exit(EXIT[outcome.result]);
+  }
   const method = values.method;
   if (
     !values.ledger || !values.unit ||
@@ -853,11 +1273,6 @@ async function main() {
     console.error(USAGE);
     process.exit(EXIT.refused);
   }
-  const deps: Deps = {
-    gh: (args, o) => run("gh", args, { cwd: o?.cwd }),
-    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-    now: () => Date.now(),
-  };
   const outcome = await mergePr(
     {
       ledger: values.ledger,
@@ -868,6 +1283,7 @@ async function main() {
       stack: values.stack,
       deleteBranch: values["delete-branch"],
       surface: values.surface,
+      noWait: values["no-wait"],
       repo: values.repo,
       base: values.base,
       cwd: process.cwd(),

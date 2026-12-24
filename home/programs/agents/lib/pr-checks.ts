@@ -3,7 +3,9 @@
  * (iterate-pr's watch-pr.ts, autopilot's merge-pr.ts). The wait lives here alone, so a
  * switch from polling to `gh event listen` is a change to this file.
  */
-import type { RunResult } from "./proc.ts";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { run, type RunResult } from "./proc.ts";
 
 export type Gh = (
   args: string[],
@@ -27,6 +29,91 @@ export type Check = {
 export const SECOND = 1000;
 export const MINUTE = 60 * SECOND;
 export const POLL = 20 * SECOND;
+
+export type PollInterval = number | ((elapsedMs: number) => number);
+
+// Progressive polling trims check-registration and short-CI lag without raising steady-state API load.
+export const appearPoll: PollInterval = (elapsedMs) =>
+  elapsedMs < 30 * SECOND ? 5 * SECOND : POLL;
+export const finishPoll: PollInterval = (elapsedMs) =>
+  elapsedMs < 3 * MINUTE ? 10 * SECOND : POLL;
+
+export type LocalWorkflows = {
+  matchedRepo: boolean;
+  hasChained: boolean;
+  hasPush: boolean;
+};
+
+export function parseGithubRepo(remoteUrl: string): string | null {
+  const m = remoteUrl
+    .trim()
+    .match(/github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i);
+  return m ? m[1]! : null;
+}
+
+// Inspects local workflow triggers only when `cwd`'s origin remote matches `expectedRepo`,
+// failing safe to the conservative defaults when invoked from another directory or repo.
+export async function inspectLocalWorkflows(
+  cwd: string,
+  expectedRepo: string,
+): Promise<LocalWorkflows> {
+  const fallback: LocalWorkflows = {
+    matchedRepo: false,
+    hasChained: true,
+    hasPush: true,
+  };
+  const [remote, top] = await Promise.all([
+    run("git", ["-C", cwd, "remote", "get-url", "origin"]),
+    run("git", ["-C", cwd, "rev-parse", "--show-toplevel"]),
+  ]);
+  if (remote.code !== 0 || top.code !== 0) return fallback;
+  const originRepo = parseGithubRepo(remote.stdout);
+  if (!originRepo || originRepo.toLowerCase() !== expectedRepo.toLowerCase()) {
+    return fallback;
+  }
+  const wfDir = join(top.stdout.trim(), ".github/workflows");
+  if (!existsSync(wfDir)) {
+    return { matchedRepo: true, hasChained: false, hasPush: false };
+  }
+  let hasChained = false;
+  let hasPush = false;
+  try {
+    for (const name of readdirSync(wfDir)) {
+      if (!/\.ya?ml$/i.test(name)) continue;
+      const text = readFileSync(join(wfDir, name), "utf8");
+      if (
+        /^\s*(?:workflow_run|repository_dispatch)\s*:/m.test(text) ||
+        /\bon\s*:\s*(?:workflow_run|repository_dispatch)\b/m.test(text) ||
+        /\bon\s*:\s*\[[^\]]*\b(?:workflow_run|repository_dispatch)\b/m.test(
+          text,
+        )
+      ) {
+        hasChained = true;
+      }
+      if (
+        /^\s*push\s*:/m.test(text) ||
+        /\bon\s*:\s*(?:push\b|\[[^\]]*\bpush\b)/m.test(text)
+      ) {
+        hasPush = true;
+      }
+    }
+  } catch {
+    return fallback;
+  }
+  return { matchedRepo: true, hasChained, hasPush };
+}
+
+// When no chained workflow exists, a 5s settle with a 15s floor from first check appearance
+// avoids false early passes when a 2s labeler finishes before sibling CI workflows register.
+export function effectiveSettle(
+  wf: LocalWorkflows | undefined,
+  longSettle: number,
+): { settle: number; minAgeBeforeSettle: number } {
+  if (wf?.matchedRepo && !wf.hasChained) {
+    return { settle: 5 * SECOND, minAgeBeforeSettle: 15 * SECOND };
+  }
+  return { settle: longSettle, minAgeBeforeSettle: 0 };
+}
 
 const firstLine = (text: string) => text.trim().split("\n")[0] ?? "";
 
@@ -64,9 +151,10 @@ export async function until<T>(
   clock: Clock,
   limit: number,
   probe: () => Promise<T | undefined>,
-  poll = POLL,
+  poll: PollInterval = POLL,
 ): Promise<T | undefined> {
-  const end = clock.now() + limit;
+  const start = clock.now();
+  const end = start + limit;
   for (;;) {
     let got: T | undefined;
     let failed: unknown = null;
@@ -80,7 +168,8 @@ export async function until<T>(
       if (failed) throw failed;
       return undefined;
     }
-    await clock.sleep(poll);
+    const step = typeof poll === "function" ? poll(clock.now() - start) : poll;
+    await clock.sleep(step);
   }
 }
 
@@ -91,7 +180,10 @@ export type SettleLimits = {
   finish: number;
   /** How long finished checks must stay the same before they count as settled. */
   settle: number;
-  poll?: number;
+  /** Minimum elapsed ms from first check appearance before settling (guards fast labeler races). */
+  minAgeBeforeSettle?: number;
+  appearPoll?: PollInterval;
+  poll?: PollInterval;
 };
 
 export type Settled =
@@ -137,6 +229,7 @@ export async function settleChecks(
   const { repo, pr, limits, fields, gate } = input;
   const idle = input.idle ?? (() => false);
   const poll = limits.poll ?? POLL;
+  const apPoll = limits.appearPoll ?? poll;
   const look = async (
     phase: "appear" | "finish",
   ): Promise<Check[] | Stopped | undefined> => {
@@ -153,11 +246,12 @@ export async function settleChecks(
     const got = await look("appear");
     if (got instanceof Stopped) return got;
     return got?.length ? got : undefined;
-  }, poll);
+  }, apPoll);
   if (!appeared) return { kind: "none" };
   if (appeared instanceof Stopped) {
     return { kind: "stopped", reason: appeared.reason };
   }
+  const appearedAt = deps.now();
 
   let last: Check[] = appeared;
   const finished = await until(deps, limits.finish, async () => {
@@ -165,7 +259,11 @@ export async function settleChecks(
     if (got instanceof Stopped || got === undefined) return got;
     last = got;
     if (waiting(got)) return undefined;
-    await deps.sleep(limits.settle);
+    const floor = limits.minAgeBeforeSettle ?? 0;
+    const settleMs = floor > 0
+      ? Math.max(limits.settle, floor - (deps.now() - appearedAt))
+      : limits.settle;
+    await deps.sleep(settleMs);
     const again = await look("finish");
     if (again instanceof Stopped || again === undefined) return again;
     last = again;

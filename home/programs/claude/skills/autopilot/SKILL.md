@@ -22,7 +22,7 @@ Trust the ledger and `gh pr view` over the summary; never re-dispatch a unit mar
 - **Unit `in progress`**: message its recorded agent asking for its report; if it does not answer, dispatch a fresh unit with the same brief plus `Resume: read the do file and git status, as /do says after compaction`.
 - **Unit stopped on a parked question the user answered**: dispatch a fresh unit with that `Resume:` line plus `ANSWER <the user's answer, quoted>`.
 - **Answered PR sent back by section 4 after its unit stopped**: dispatch a fresh unit with the same brief plus `Review hunks: <the ledger's lines for the PR, or none>` and `ITERATE <PR>`.
-- **Row in `merged` (or PR shown merged by `gh pr view` while row is not `done`)**: re-run `merge-pr.ts` with its original flags (`--surface` included), which only records and waits for runs.
+- **Row in `merged` (or PR shown merged by `gh pr view` while row is not `done`)**: run `merge-pr.ts --verify --ledger <path>` (or re-run with `--surface` for a shipped page/artifact), which only records and waits for runs.
 
 Set the ledger back to `Status: running` while work remains.
 
@@ -46,7 +46,7 @@ Spawn one `Agent` with `subagent_type: "autopilot-advisor"` (Fable, read-only), 
 
 - **Contract**: once before the first unit—whether units, order, and lanes fit the goal. Apply `VERDICT: CHANGE` before dispatching, or override with one line in the ledger.
 - **Question**: forward the unit's `QUESTION` block verbatim. Relay `ANSWER: <text>` as `ANSWER <text>` (the unit records it in Decisions with reversal words); an `ANSWER` carries only the advisor's reply (or this session's when running on Fable) or a quoted user answer to a parked item, never this session's own ruling on a parked item or done criterion. An `ANSWER` loosening a done criterion also goes under Parked once, since only the user relaxes a criterion. On `PARK: <why>`, send `PARK <question>` and add it to Parked.
-- **Closing check**: a unit's first `DONE` / `DONE_WITH_CONCERNS` with a PR, and its report after `FINDINGS` (none after `ITERATE`). Send unit number, report path, and any missing PR body item. `VERDICT: FINDINGS` goes to the unit as `FINDINGS` with numbered findings; `VERDICT: CLEAR` allows merge. Cap at two closing checks per unit: findings left after the second go to ledger Notes for the final report and do not hold the merge.
+- **Closing check**: starts pre-review on `CHECK` (send unit #, do file, worktree, tree sha, diff path). On `CLEAR`, run `ledger.ts pre-clear --ledger <path> --unit <#> --worktree <wt> --tree <tree>` and send `CLEAR`; on `FINDINGS`, record `FINDINGS (check 1)` and send `FINDINGS`. At `ledger.ts report`, unchanged `DONE` `PRE_CLEAR` promotes to `CLEAR (check 1)`; send Post-PR Closing check (unit #, report path, missing PR body items) only if `Check so far:` is not `CLEAR` or a PR body item is missing (none after `ITERATE`). Cap at one `FINDINGS` rework round (`check 2` runs only after `FINDINGS` fixes; remaining findings go to Notes without holding merge).
 - **Failure**: on `BLOCKED`, send what was tried and relay the next hypothesis as `HYPOTHESIS`.
 - **Final check**: before finishing, send the ledger path to verify whether each parked item truly needs the user and whether any done criterion lacks evidence or is only partly met.
 
@@ -54,15 +54,15 @@ Advice is input, not authority: an override gets one line of reason in the ledge
 
 ## 3. Units
 
-Keep every lane busy: a unit is ready once its dependencies merge, or for a stack layer once its parent has a PR. If a dependency's merge is parked for a person and a unit only shares files without building on its change, drop the dependency (note it in the ledger) and start from base. A lane frees when its unit is done or parked. For each unit:
+Keep every lane busy: a unit is ready once its dependencies merge (`landed`/`merged`/`done`), or for a stack layer once its parent has a PR. If a dependency's merge is parked for a person and a unit only shares files without building on its change, drop the dependency (note it in the ledger) and start from base. A lane frees when its unit is `landed`/`merged`/`done` or parked. For each unit:
 
 1. Record `Start sha` in the ledger, assign a free lane and do file path, choose the unit's model, fill `references/unit-brief.md`, dispatch as it specifies, and record the returned agent id and the model (`ledger.ts set … Agent=<id> Model=<sonnet | opus>`). Fill all free lanes, then end the turn and wait for notifications.
    - **Model**: `sonnet` when expected changes stay inside `~/.claude/skills/do/references/human-review.md` (plus `autopilot-unit.md`'s `取り消せない操作` cases), Opus otherwise or when unclear—replays showed Sonnet matched Opus inside boundaries at half the cost but stalled in fix rounds across them. Re-dispatches keep their row's model.
-2. On `QUESTION`: consult the advisor (section 2) and send `ANSWER` or `PARK`.
-3. On a report: run `ledger.ts report --ledger <path> --unit <#> --file <Report: path>`, which updates the ledger row and prints merge-holding hunks or missing fields (if fields are missing, ask the unit once per `unit-brief.md`). Send eligible reports to the Closing check. `Review: OPEN` parks the unit with what blocks. `BLOCKED` goes to the advisor as Failure; the third `BLOCKED` on one unit parks it. `PARKED` parks the step for the user (never decide it here; the Final check supplies its recommendation) and continues independent units. If the parked question is an unmeetable done criterion (e.g., a check requiring human approval), park it once and add a Run rule telling other units how to report against it meanwhile (keeping criterion evidence empty until the user answers).
-4. Merge per section 4. Once done, or parked other than for its merge, `TaskStop` the unit if it is still running (keep a unit whose merge is parked until answered or run end; skip `TaskStop` after a completion notification, since the agent already ended). Leave worktrees until section 6, since removing them takes minutes and wakes this session.
+2. On `QUESTION`: consult advisor (section 2), send `ANSWER` or `PARK`. On `CHECK`: pre-review Closing check (section 2), send `CLEAR` or `FINDINGS`.
+3. On a report: run `ledger.ts report --ledger <path> --unit <#> --file <Report: path>` (updates row, promotes unchanged `PRE_CLEAR`, prints merge-holding hunks or gaps; ask once per `unit-brief.md` on gaps). Run Post-PR Closing check only when `Check so far:` is not `CLEAR` or a PR body item is missing. `Review: OPEN` parks the unit; `BLOCKED` goes to advisor as Failure (3rd parks it); `PARKED` parks for the user (never decide here; Final check recommends) and continues independent units. For an unmeetable done criterion, park once and add a Run rule (keeping criterion evidence empty).
+4. Merge per section 4. Once `landed`/`merged`/`done`, or parked other than for its merge, `TaskStop` the unit if still running (keep parked-merge units until answered or run end; skip after completion). Leave worktrees until section 6.
 
-Ignore idle/background-waiting notifications. Send a running unit only the messages its definition names (`ANSWER`, `PARK`, `FINDINGS`, `ITERATE`, `HYPOTHESIS`), the missing-report request (`unit-brief.md`), or a post-resume report request—any message backgrounds its running command. Record cross-unit conventions found mid-run under `## Run rules` (units read it before review and report). Shared regenerable files (clones, downloads, build output) go under `~/.cache/autopilot/<ledger basename without .autopilot.md>/` so section 6 cleans them; evidence files cited in reports stay in the unit's Scratch.
+Ignore idle/background-waiting notifications. Send a running unit only `CLEAR`, `ANSWER`, `PARK`, `FINDINGS`, `ITERATE`, `HYPOTHESIS`, missing-report (`unit-brief.md`), or post-resume report requests—any message backgrounds its running command. Record mid-run conventions under `## Run rules` (units read it before review and report). Put shared regenerable files under `~/.cache/autopilot/<ledger basename without .autopilot.md>/` for section 6 cleanup; keep cited evidence in the unit's Scratch.
 
 Put extra PR body requirements on the brief's `PR body:` line and never edit a unit's PR yourself (edits re-trigger checks); route missing body items through Closing check findings.
 
@@ -77,15 +77,16 @@ Review hunks do not hold a merge except: any hunk naming `取り消せない操�
 Merge one PR at a time in the background from the repository directory (go on with other work, but start no second merge) once the report and closing check are in the ledger:
 
 ```
-~/.claude/skills/autopilot/scripts/merge-pr.ts --ledger <path> --unit <#> --method <squash | merge | rebase> [--own-branch --worktree <Worktree line>] [--delete-branch] [--base <branch>] [--stack] [--surface]
+~/.claude/skills/autopilot/scripts/merge-pr.ts --ledger <path> --unit <#> --method <squash | merge | rebase> [--own-branch --worktree <Worktree line>] [--delete-branch] [--base <branch>] [--stack] [--surface | --no-wait]
 ```
 
-Pass `--own-branch --worktree` and `--delete-branch` only for a branch this run created (never a bot's or another person's); `--base` when targeting a non-default branch; `--stack` for a stack's bottom layer (`gh stack merge`, since upper layers live in unit worktrees); `--surface` when the merge ships a page or artifact. The script validates ledger state, PR head, and checks, rebases cleanly in the unit's worktree only on conflict/out-of-date for own non-stack branches (a PR merely behind is not rebased, because rebasing restarts CI), refuses `--delete-branch` on non-run branches, merges at the pinned head, waits for post-merge workflow runs, and updates the ledger (`done`, or `merged` on failed run or `--surface`).
+Pass `--own-branch --worktree` and `--delete-branch` only for branches this run created; `--base` for non-default targets; `--stack` for a stack's bottom layer (`gh stack merge`); `--surface` when shipping a page/artifact, otherwise `--no-wait`. It validates ledger state, head, and checks, rebases clean own non-stack branches only on conflict/out-of-date, and merges at the pinned head. `--no-wait` records `merged`, harvests finished prior `merged` rows, and exits `landed` so the next merge or dependent unit starts without waiting on post-merge CI.
 
 Act on its `RESULT:` line:
 
-- `done`: unit is finished; the script already checked post-merge runs.
-- `merged`: inspect the named failed runs or verify the shipped page/artifact shows the new build (cache-busting URL or changed bundle hash). Record evidence in `Verified by` and set `done` once verified or shown unrelated/flaky; if this change broke it, add a fix unit.
+- `done`: finished; post-merge runs passed.
+- `landed`: merged and lock released; post-merge runs verified by later harvests and section 6's `--verify`.
+- `merged`: inspect named failed runs (this or a harvested prior unit) or `--surface` build; record evidence in `Verified by` and mark `done` if verified/unrelated, or add a fix unit if broken.
 - `iterate`: send `ITERATE <PR>` to the unit and merge on its new report (a post-`ITERATE` report listing `取り消せない操作` parks again).
 - `refused`: follow `Why:`—fill a missing ledger cell from the report, ask the unit for a missing report line (`unit-brief.md`), or send `ITERATE <PR>` for failing checks or an uncovered head.
 - `error`: check `Why:` and prior lines. If a `Pushed:` line appeared with no `PR: … merged` line, the branch moved unmerged—send `ITERATE <PR>`. Otherwise fix the cause and re-run (on an already-merged PR it only records and waits for runs).
@@ -104,7 +105,7 @@ Never end a turn to ask for what the contract allows. End a turn only when waiti
 
 When all units are merged or parked and the contract grants installing on user devices, install the latest build on each named device from a fresh worktree of the merged base under the session scratchpad following the repo's install instructions (edit nothing). Park the install instead if any merged hunk names `権限・信頼境界` or `秘密情報・認証`, or if the merged diff changed those install instructions.
 
-Run the Final check, then `TaskStop` every unit agent and resident process started by the run that is still running. Clean up in order from the repository directory (foreground, 20-minute timeout):
+Before Final check, run `~/.claude/skills/autopilot/scripts/merge-pr.ts --verify --ledger <path>` to wait on any remaining `merged` rows' post-merge runs and promote passing ones to `done` (handling `RESULT: merged` per section 4). Run the Final check, then `TaskStop` every unit agent and resident process started by the run that is still running. Clean up in order from the repository directory (foreground, 20-minute timeout):
 
 1. Run `~/.claude/skills/autopilot/scripts/remove-clean-worktrees.ts <worktree>...` on every unit worktree (from each report's `Worktree:` line or `git worktree list`). It unlocks and removes only clean worktrees (the auto-mode classifier refuses forced `git worktree remove`). Record any `kept` lines with reasons in ledger Notes.
 2. Close the ledger (`Edit` `Status:` to `finished` when nothing is parked and every done criterion has evidence, else `parked`).

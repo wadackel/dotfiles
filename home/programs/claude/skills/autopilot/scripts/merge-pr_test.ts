@@ -12,6 +12,8 @@ import {
   type Options,
   readConditions,
   updateRow,
+  verifyMerged,
+  withLedgerLock,
 } from "./merge-pr.ts";
 
 const SCRIPT = join(import.meta.dirname, "merge-pr.ts");
@@ -1005,6 +1007,157 @@ esac
       "RESULT: refused",
       "Why: Review head 1111111 is not the PR's head fffffff",
     ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--no-wait returns landed, harvests prior merged rows, and --verify promotes remaining merged rows", () =>
+  scenario(nothing, async (sim) => {
+    // Add an already-merged prior row (#7, unit 0) alongside scenario's unit 2.
+    const priorSha = "aaaaaaa000000000000000000000000000000000";
+    const priorRow =
+      `| 0 | prior | - | a0 | fix/0 | 0 | d | PASS at ${priorSha} | CLEAR (check 1) | #7 | ${priorSha} | merged aaaaaaa | merged |`;
+    const cur = await readFile(sim.ledger, "utf8");
+    await writeFile(sim.ledger, cur.replace("| 2 |", `${priorRow}\n| 2 |`));
+
+    const baseDeps = fakeDeps(sim);
+    const baseGh = baseDeps.gh;
+    const deps: Deps = {
+      ...baseDeps,
+      gh: async (args, o) => {
+        if (args[0] === "pr" && args[1] === "view" && args[2] === "7") {
+          return {
+            code: 0,
+            signal: null,
+            stdout: JSON.stringify({
+              state: "MERGED",
+              mergeStateStatus: "CLEAN",
+              headRefOid: priorSha,
+              headRefName: "fix/0",
+              baseRefName: "main",
+              isCrossRepository: false,
+              author: { login: "me" },
+              mergeCommit: { oid: priorSha },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "run" && args[1] === "list" && args.includes(priorSha)) {
+          return {
+            code: 0,
+            signal: null,
+            stdout: JSON.stringify([
+              { workflowName: "CI", status: "completed", conclusion: "success", url: "https://gh/r/0" },
+            ]),
+            stderr: "",
+          };
+        }
+        return baseGh(args, o);
+      },
+    };
+    const out = await mergePr(opts(sim, { noWait: true }), deps);
+    assertEquals(out.result, "landed", out.lines.join("\n"));
+    const afterLand = await readFile(sim.ledger, "utf8");
+    assertMatch(afterLand, /\| 0 \|.*\| done \|/);
+    assertMatch(afterLand, /\| 2 \|.*\| merged \|/);
+
+    // Now --verify waits on unit 2 and promotes it to done.
+    const ver = await verifyMerged({ ledger: sim.ledger, repo: "o/r", cwd: sim.repo }, deps);
+    assertEquals(ver.result, "done", ver.lines.join("\n"));
+    assertMatch(await readFile(sim.ledger, "utf8"), /\| 2 \|.*\| done \|/);
+  }));
+
+test("cancelled post-merge run is cleared only when a descendant on base passed the same workflow", async () => {
+  const descSha = "ddddddd000000000000000000000000000000000";
+  // Case 1: descendant passed same workflow "CI" -> done.
+  await scenario(nothing, async (sim) => {
+    sim.runs = [
+      { workflowName: "CI", status: "completed", conclusion: "cancelled", url: "https://gh/r/1" },
+    ];
+    const baseDeps = fakeDeps(sim);
+    const baseGh = baseDeps.gh;
+    const deps: Deps = {
+      ...baseDeps,
+      gh: async (args, o) => {
+        if (args[0] === "api" && args[1]?.includes("/compare/")) {
+          return {
+            code: 0,
+            signal: null,
+            stdout: JSON.stringify({ status: "ahead", commits: [{ sha: descSha }] }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "run" && args[1] === "list" && args.includes(descSha)) {
+          return {
+            code: 0,
+            signal: null,
+            stdout: JSON.stringify([
+              { workflowName: "CI", status: "completed", conclusion: "success", url: "https://gh/r/2" },
+            ]),
+            stderr: "",
+          };
+        }
+        return baseGh(args, o);
+      },
+    };
+    const out = await mergePr(opts(sim), deps);
+    assertEquals(out.result, "done", out.lines.join("\n"));
+    assertMatch(out.lines.join("\n"), /CI cancelled \(covered by ddddddd\)/);
+  });
+
+  // Case 2: descendant only passed a DIFFERENT workflow ("Docs"), not "Publish" -> stays merged (exit 1).
+  await scenario(nothing, async (sim) => {
+    sim.runs = [
+      { workflowName: "Publish", status: "completed", conclusion: "cancelled", url: "https://gh/r/3" },
+    ];
+    const baseDeps = fakeDeps(sim);
+    const baseGh = baseDeps.gh;
+    const deps: Deps = {
+      ...baseDeps,
+      gh: async (args, o) => {
+        if (args[0] === "api" && args[1]?.includes("/compare/")) {
+          return {
+            code: 0,
+            signal: null,
+            stdout: JSON.stringify({ status: "ahead", commits: [{ sha: descSha }] }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "run" && args[1] === "list" && args.includes(descSha)) {
+          return {
+            code: 0,
+            signal: null,
+            stdout: JSON.stringify([
+              { workflowName: "Docs", status: "completed", conclusion: "success", url: "https://gh/r/4" },
+            ]),
+            stderr: "",
+          };
+        }
+        return baseGh(args, o);
+      },
+    };
+    const out = await mergePr(opts(sim), deps);
+    assertEquals(out.result, "merged", out.lines.join("\n"));
+    assertMatch(out.lines.join("\n"), /Failed: Publish/);
+  });
+});
+
+test("withLedgerLock serializes concurrent writes without losing updates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ledger-lock-"));
+  try {
+    const file = join(dir, "l.md");
+    await writeFile(file, "0");
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        withLedgerLock(file, async () => {
+          const n = Number(await readFile(file, "utf8"));
+          await new Promise((r) => setTimeout(r, 10));
+          await writeFile(file, String(n + 1));
+        }),
+      ),
+    );
+    assertEquals(await readFile(file, "utf8"), "6");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

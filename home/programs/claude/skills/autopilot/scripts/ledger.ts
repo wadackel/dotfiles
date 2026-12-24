@@ -2,9 +2,10 @@
 // Writes the /autopilot ledger for the controller, so that its bookkeeping costs one short call
 // and never passes through its context.
 // Usage:
-//   ledger.ts report --ledger <path> --unit <#> --file <report file>
-//   ledger.ts set    --ledger <path> --unit <#> <Column>=<value>...
-//   ledger.ts add    --ledger <path> --section <heading> <line>...
+//   ledger.ts report    --ledger <path> --unit <#> --file <report file> [--base <ref>]
+//   ledger.ts pre-clear --ledger <path> --unit <#> --worktree <path> --tree <sha> [--base <ref>]
+//   ledger.ts set       --ledger <path> --unit <#> <Column>=<value>...
+//   ledger.ts add       --ledger <path> --section <heading> <line>...
 // `report` records a unit's report in its row and in the Review hunks, Decisions and Parked
 // sections, and prints a short summary; a report with gaps writes nothing and lists them.
 // Exit 0 written, 1 gaps in the report, 2 bad input.
@@ -12,7 +13,13 @@
 import { randomBytes } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { findUnitsRow, updateRow } from "./merge-pr.ts";
+import { run } from "../../../../agents/lib/proc.ts";
+import {
+  changeHash,
+  findUnitsRow,
+  updateRow,
+  withLedgerLock,
+} from "./merge-pr.ts";
 
 const LABELS = [
   "STATUS",
@@ -139,10 +146,48 @@ const numberedCount = (text: string, heading: string) => {
 const HOLD = "取り消せない操作";
 const HOLD_FOREIGN = ["権限・信頼境界", "秘密情報・認証"];
 
+const PRE_CLEAR = /^PRE_CLEAR \(([0-9a-f]{16})\)$/;
+
+// Resolves the base commit for a unit's diff so a clean rebase onto a newer base
+// produces the same changeHash: prefers `merge-base(ref, baseRef)` when baseRef resolves,
+// falling back to the ledger row's Start sha.
+export async function resolveDiffBase(
+  worktree: string,
+  ref: string,
+  startSha: string,
+  base?: string,
+): Promise<string> {
+  const candidates: string[] = [];
+  if (base) {
+    candidates.push(base, `origin/${base}`);
+  } else {
+    const sym = await run("git", [
+      "-C",
+      worktree,
+      "symbolic-ref",
+      "--quiet",
+      "refs/remotes/origin/HEAD",
+    ]);
+    if (sym.code === 0 && sym.stdout.trim()) {
+      candidates.push(sym.stdout.trim());
+    }
+    candidates.push("origin/main", "origin/master");
+  }
+  for (const c of candidates) {
+    const mb = await run("git", ["-C", worktree, "merge-base", ref, c]);
+    if (mb.code === 0 && FULL_SHA.test(mb.stdout.trim())) {
+      return mb.stdout.trim();
+    }
+  }
+  if (/^[0-9a-f]{7,40}$/.test(startSha)) return startSha;
+  throw new Error(`cannot resolve diff base in ${worktree}`);
+}
+
 export function recordReport(
   text: string,
   unit: string,
   r: Report,
+  opts?: { currentHash?: string | null },
 ): { text: string; summary: string[] } {
   const row = findUnitsRow(text, unit);
   const has = (c: string) => row.header.includes(c.toLowerCase());
@@ -158,6 +203,24 @@ export function recordReport(
   }
   if (has("Review")) {
     set.Review = /^PASS\b/.test(review) ? `PASS at ${head}` : review;
+  }
+  const existingCheck = row.header.includes("check")
+    ? (row.cells[row.header.indexOf("check")] ?? "").replace(/`/g, "").trim()
+    : "";
+  const pre = existingCheck.match(PRE_CLEAR);
+  let checkNote = existingCheck || (has("Check") ? "none" : "no column");
+  if (pre) {
+    if (status === "DONE" && opts?.currentHash && opts.currentHash === pre[1]) {
+      set.Check = "CLEAR (check 1)";
+      checkNote = "CLEAR (check 1) (promoted from PRE_CLEAR; diff unchanged)";
+    } else {
+      const why = status !== "DONE"
+        ? `STATUS is ${status}`
+        : opts?.currentHash
+        ? "diff changed since pre-review"
+        : "could not verify diff hash";
+      checkNote = `needs closing check (${why})`;
+    }
   }
   let out = updateRow(row, { set });
   const prRef = pr.match(/\/pull\/(\d+)/)?.[1]
@@ -186,15 +249,12 @@ export function recordReport(
       newParked.map((p, i) => `${n + i + 1}. ${p} (unit ${unit})`),
     );
   }
-  const check = row.header.includes("check")
-    ? row.cells[row.header.indexOf("check")] || "none"
-    : "no column";
   const summary = [
     `unit ${unit}: ${status}, PR ${pr || "none"}, Review ${
       set.Review ?? review
     }`,
     `Worktree: ${one(r, "Worktree") || "none"}`,
-    `Check so far: ${check}`,
+    `Check so far: ${checkNote}`,
     ...hunks.filter((h) => h.includes(HOLD)).map((h) =>
       `Holds the merge: ${h}`
     ),
@@ -217,9 +277,10 @@ async function writeLedger(path: string, text: string) {
 }
 
 const USAGE = `usage:
-  ledger.ts report --ledger <path> --unit <#> --file <report file>
-  ledger.ts set    --ledger <path> --unit <#> <Column>=<value>...
-  ledger.ts add    --ledger <path> --section <heading> <line>...`;
+  ledger.ts report    --ledger <path> --unit <#> --file <report file> [--base <ref>]
+  ledger.ts pre-clear --ledger <path> --unit <#> --worktree <path> --tree <sha> [--base <ref>]
+  ledger.ts set       --ledger <path> --unit <#> <Column>=<value>...
+  ledger.ts add       --ledger <path> --section <heading> <line>...`;
 
 async function main() {
   const [verb, ...rest] = process.argv.slice(2);
@@ -231,6 +292,9 @@ async function main() {
       unit: { type: "string" },
       file: { type: "string" },
       section: { type: "string" },
+      worktree: { type: "string" },
+      tree: { type: "string" },
+      base: { type: "string" },
     },
   });
   const fail = (why: string) => {
@@ -238,7 +302,7 @@ async function main() {
     process.exit(2);
   };
   if (!values.ledger) fail("no --ledger");
-  const text = await readFile(values.ledger!, "utf8");
+  const ledgerPath = values.ledger!;
   if (verb === "report") {
     if (!values.unit || !values.file) fail("report needs --unit and --file");
     const report = parseReport(await readFile(values.file!, "utf8"));
@@ -249,9 +313,76 @@ async function main() {
       );
       process.exit(1);
     }
-    const { text: out, summary } = recordReport(text, values.unit!, report);
-    await writeLedger(values.ledger!, out);
+    const summary = await withLedgerLock(ledgerPath, async () => {
+      const text = await readFile(ledgerPath, "utf8");
+      const row = findUnitsRow(text, values.unit!);
+      const checkAt = row.header.indexOf("check");
+      const checkCell = checkAt >= 0
+        ? (row.cells[checkAt] ?? "").replace(/`/g, "").trim()
+        : "";
+      let currentHash: string | null = null;
+      if (
+        PRE_CLEAR.test(checkCell) &&
+        one(report, "STATUS") === "DONE" &&
+        one(report, "Worktree") &&
+        one(report, "Review head")
+      ) {
+        const wt = one(report, "Worktree");
+        const head = one(report, "Review head").split(/\s/)[0]!;
+        const startAt = row.header.indexOf("start sha");
+        const startSha = startAt >= 0
+          ? (row.cells[startAt] ?? "").replace(/`/g, "").trim()
+          : "";
+        try {
+          const baseRef = await resolveDiffBase(
+            wt,
+            head,
+            startSha,
+            values.base,
+          );
+          currentHash = await changeHash(wt, baseRef, head);
+        } catch {
+          currentHash = null;
+        }
+      }
+      const { text: out, summary: lines } = recordReport(
+        text,
+        values.unit!,
+        report,
+        { currentHash },
+      );
+      await writeLedger(ledgerPath, out);
+      return lines;
+    });
     console.log(summary.join("\n"));
+  } else if (verb === "pre-clear") {
+    if (!values.unit || !values.worktree || !values.tree) {
+      fail("pre-clear needs --unit, --worktree and --tree");
+    }
+    if (!FULL_SHA.test(values.tree!)) {
+      fail("--tree must be a 40-character git tree sha");
+    }
+    const hash = await withLedgerLock(ledgerPath, async () => {
+      const text = await readFile(ledgerPath, "utf8");
+      const row = findUnitsRow(text, values.unit!);
+      const startAt = row.header.indexOf("start sha");
+      const startSha = startAt >= 0
+        ? (row.cells[startAt] ?? "").replace(/`/g, "").trim()
+        : "";
+      const baseRef = await resolveDiffBase(
+        values.worktree!,
+        "HEAD",
+        startSha,
+        values.base,
+      );
+      const h = await changeHash(values.worktree!, baseRef, values.tree!);
+      await writeLedger(
+        ledgerPath,
+        updateRow(row, { set: { Check: `PRE_CLEAR (${h})` } }),
+      );
+      return h;
+    });
+    console.log(`unit ${values.unit}: Check set to PRE_CLEAR (${hash})`);
   } else if (verb === "set") {
     if (!values.unit || !positionals.length) {
       fail("set needs --unit and <Column>=<value>");
@@ -262,10 +393,13 @@ async function main() {
       if (at < 1) fail(`\`${p}\` is not <Column>=<value>`);
       set[p.slice(0, at)] = p.slice(at + 1);
     }
-    await writeLedger(
-      values.ledger!,
-      updateRow(findUnitsRow(text, values.unit!), { set }),
-    );
+    await withLedgerLock(ledgerPath, async () => {
+      const text = await readFile(ledgerPath, "utf8");
+      await writeLedger(
+        ledgerPath,
+        updateRow(findUnitsRow(text, values.unit!), { set }),
+      );
+    });
     console.log(`unit ${values.unit}: ${Object.keys(set).join(", ")} written`);
   } else if (verb === "add") {
     if (!values.section || !positionals.length) {
@@ -274,10 +408,13 @@ async function main() {
     const lines = positionals.map((l) =>
       /^(-\s|\d+\.\s)/.test(l) ? l : `- ${l}`
     );
-    await writeLedger(
-      values.ledger!,
-      addToSection(text, values.section!, lines),
-    );
+    await withLedgerLock(ledgerPath, async () => {
+      const text = await readFile(ledgerPath, "utf8");
+      await writeLedger(
+        ledgerPath,
+        addToSection(text, values.section!, lines),
+      );
+    });
     console.log(`${values.section}: ${lines.length} line(s) added`);
   } else {
     fail(`unknown verb \`${verb ?? ""}\``);

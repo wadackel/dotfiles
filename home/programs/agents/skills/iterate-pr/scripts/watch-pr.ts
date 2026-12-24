@@ -18,10 +18,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  appearPoll,
   type Check,
   type Clock,
+  effectiveSettle,
   failing,
+  finishPoll,
   type Gh,
+  inspectLocalWorkflows,
+  type LocalWorkflows,
   MINUTE,
   pending,
   SECOND,
@@ -34,6 +39,8 @@ export type Deps = Clock & {
   gh: Gh;
   /** Saves a full job log and returns its path. */
   saveLog: (name: string, text: string) => Promise<string>;
+  /** Inspects local workflow triggers when cwd matches the target repo. */
+  workflows?: (repo: string) => Promise<LocalWorkflows>;
 };
 
 export type Options = {
@@ -936,7 +943,7 @@ export async function watchPr(opts: Options, deps: Deps): Promise<string> {
     const shown = await until(deps, LIMITS.appear, async () => {
       latest = await viewPr(deps, repo, pr);
       return latest.headRefOid.startsWith(expected) ? latest : undefined;
-    }, LIMITS.poll);
+    }, appearPoll);
     if (!shown) {
       return render({
         state: "head-moved",
@@ -974,6 +981,8 @@ export async function watchPr(opts: Options, deps: Deps): Promise<string> {
     report.state = "conflict";
   } else {
     let movedTo = "";
+    const wf = deps.workflows ? await deps.workflows(repo) : undefined;
+    const { settle, minAgeBeforeSettle } = effectiveSettle(wf, LIMITS.settle);
     const settled = await settleChecks(deps, {
       repo,
       pr,
@@ -981,8 +990,10 @@ export async function watchPr(opts: Options, deps: Deps): Promise<string> {
       limits: {
         appear: LIMITS.appear,
         finish: opts.limit,
-        settle: LIMITS.settle,
-        poll: LIMITS.poll,
+        settle,
+        minAgeBeforeSettle,
+        appearPoll,
+        poll: finishPoll,
       },
       gate: async () => {
         const v = await viewPr(deps, repo, pr);
@@ -1137,6 +1148,7 @@ async function main() {
     gh: (args) => run("gh", args),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
+    workflows: (repo) => inspectLocalWorkflows(process.cwd(), repo),
     saveLog: async (name, text) => {
       dir ??= await mkdtemp(join(tmpdir(), "watch-pr-"));
       const path = join(dir, name);

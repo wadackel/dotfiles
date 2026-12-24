@@ -258,3 +258,169 @@ test("merge-pr.ts reads its merge conditions from a row this script wrote", () =
     "fix/one",
   ]);
 });
+
+test("pre-clear promotes unchanged DONE diff (even after clean rebase) and refuses changed diff or DONE_WITH_CONCERNS", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ledger-preclear-"));
+  const flags = ["--no-env-file", "--no-install", "--config=/dev/null"];
+  const git = (cwd: string, args: string[]) =>
+    run("git", [
+      "-C",
+      cwd,
+      "-c",
+      "user.email=t@e",
+      "-c",
+      "user.name=t",
+      ...args,
+    ]);
+  try {
+    const bare = join(dir, "origin.git");
+    const wt = join(dir, "wt");
+    await run("git", ["init", "--bare", "-q", "-b", "main", bare]);
+    await run("git", ["clone", "-q", bare, wt]);
+    await writeFile(join(wt, "base.txt"), "base\n");
+    await git(wt, ["add", "."]);
+    await git(wt, ["commit", "-q", "-m", "init"]);
+    await git(wt, ["push", "-q", "origin", "main"]);
+    const startSha = (await git(wt, ["rev-parse", "HEAD"])).stdout.trim();
+
+    // Unit branch edits feature.txt and snapshots a tree before committing.
+    await git(wt, ["switch", "-q", "-c", "fix/one"]);
+    await writeFile(join(wt, "feature.txt"), "hello\n");
+    const idx = join(dir, "tmp.index");
+    await run("cp", ["-p", join(wt, ".git/index"), idx]);
+    await run("git", ["-C", wt, "add", "-A"], { env: { GIT_INDEX_FILE: idx } });
+    const tree = (
+      await run("git", ["-C", wt, "write-tree"], {
+        env: { GIT_INDEX_FILE: idx },
+      })
+    ).stdout.trim();
+
+    const ledger = join(dir, "run.autopilot.md");
+    await writeFile(ledger, LEDGER.replace("1111111", startSha));
+
+    const pc = await run("bun", [
+      ...flags,
+      SCRIPT,
+      "pre-clear",
+      "--ledger",
+      ledger,
+      "--unit",
+      "1",
+      "--worktree",
+      wt,
+      "--tree",
+      tree,
+    ]);
+    assertEquals(pc.code, 0, pc.stderr);
+    assertMatch(await readFile(ledger, "utf8"), /\| PRE_CLEAR \([0-9a-f]{16}\) \|/);
+
+    // Simulate another PR landing on origin/main, then clean rebase of unit branch.
+    await git(wt, ["add", "feature.txt"]);
+    await git(wt, ["commit", "-q", "-m", "feat"]);
+    const clone2 = join(dir, "c2");
+    await run("git", ["clone", "-q", bare, clone2]);
+    await writeFile(join(clone2, "other.txt"), "other\n");
+    await git(clone2, ["add", "."]);
+    await git(clone2, ["commit", "-q", "-m", "other"]);
+    await git(clone2, ["push", "-q", "origin", "main"]);
+    await git(wt, ["fetch", "-q", "origin", "main"]);
+    await git(wt, ["rebase", "-q", "origin/main"]);
+    const rebasedHead = (await git(wt, ["rev-parse", "HEAD"])).stdout.trim();
+
+    // Report with DONE_WITH_CONCERNS must NOT promote PRE_CLEAR.
+    const concernsFile = join(dir, "concerns.md");
+    await writeFile(
+      concernsFile,
+      report({
+        STATUS: "DONE_WITH_CONCERNS",
+        Worktree: wt,
+        "ALL_PASS head": rebasedHead,
+        "Review head": rebasedHead,
+      }),
+    );
+    const cRes = await run("bun", [
+      ...flags,
+      SCRIPT,
+      "report",
+      "--ledger",
+      ledger,
+      "--unit",
+      "1",
+      "--file",
+      concernsFile,
+    ]);
+    assertEquals(cRes.code, 0, cRes.stderr);
+    assertMatch(cRes.stdout, /Check so far: needs closing check \(STATUS is DONE_WITH_CONCERNS\)/);
+    assertMatch(await readFile(ledger, "utf8"), /\| PRE_CLEAR \([0-9a-f]{16}\) \|/);
+
+    // Report with DONE on the cleanly rebased unchanged diff DOES promote to CLEAR (check 1).
+    const okFile = join(dir, "ok.md");
+    await writeFile(
+      okFile,
+      report({
+        Worktree: wt,
+        "ALL_PASS head": rebasedHead,
+        "Review head": rebasedHead,
+      }),
+    );
+    const okRes = await run("bun", [
+      ...flags,
+      SCRIPT,
+      "report",
+      "--ledger",
+      ledger,
+      "--unit",
+      "1",
+      "--file",
+      okFile,
+    ]);
+    assertEquals(okRes.code, 0, okRes.stderr);
+    assertMatch(okRes.stdout, /Check so far: CLEAR \(check 1\) \(promoted from PRE_CLEAR/);
+    assertMatch(await readFile(ledger, "utf8"), /\| CLEAR \(check 1\) \|/);
+
+    // Now test mutation: set PRE_CLEAR again, add 1 line, verify promotion is refused.
+    const pc2 = await run("bun", [
+      ...flags,
+      SCRIPT,
+      "pre-clear",
+      "--ledger",
+      ledger,
+      "--unit",
+      "1",
+      "--worktree",
+      wt,
+      "--tree",
+      tree,
+    ]);
+    assertEquals(pc2.code, 0, pc2.stderr);
+    await writeFile(join(wt, "feature.txt"), "hello\nextra\n");
+    await git(wt, ["add", "feature.txt"]);
+    await git(wt, ["commit", "-q", "-m", "tweak"]);
+    const mutatedHead = (await git(wt, ["rev-parse", "HEAD"])).stdout.trim();
+    const mutFile = join(dir, "mut.md");
+    await writeFile(
+      mutFile,
+      report({
+        Worktree: wt,
+        "ALL_PASS head": mutatedHead,
+        "Review head": mutatedHead,
+      }),
+    );
+    const mutRes = await run("bun", [
+      ...flags,
+      SCRIPT,
+      "report",
+      "--ledger",
+      ledger,
+      "--unit",
+      "1",
+      "--file",
+      mutFile,
+    ]);
+    assertEquals(mutRes.code, 0, mutRes.stderr);
+    assertMatch(mutRes.stdout, /Check so far: needs closing check \(diff changed since pre-review\)/);
+    assertMatch(await readFile(ledger, "utf8"), /\| PRE_CLEAR \([0-9a-f]{16}\) \|/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

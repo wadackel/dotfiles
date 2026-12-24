@@ -60,6 +60,9 @@ const SCRATCH = /^(\/private)?\/(tmp|var\/folders)\//;
 const isScratch = (path: string) =>
   SCRATCH.test(path + "/") && !path.split("/").includes("..");
 
+const PY_PATH_LITERAL =
+  /^(?:(?:pathlib\.)?Path\s*\(\s*)?(['"])([^'"]*)\1(?:\s*\))?\s*$/;
+
 // Reads the plain assignments only. A target it cannot follow counts as outside
 // scratch, so an unusual spelling is refused rather than let through.
 function writesOnlyToScratch(
@@ -93,7 +96,7 @@ function writesOnlyToScratch(
     ...body.matchAll(/([\w.]+(?:\([^)]*\))?)\.write_(?:text|bytes)\s*\(/g),
   ].map((m) => m[1].trim());
   return targets.length > 0 && targets.every((t) => {
-    const lit = t.match(/^(['"])([^'"]*)\1/)?.[2];
+    const lit = t.match(PY_PATH_LITERAL)?.[2];
     if (lit !== undefined) return isScratch(expand(lit));
     const name = t.match(/^\w+/)?.[0] ?? "";
     const from = [
@@ -102,7 +105,7 @@ function writesOnlyToScratch(
       ),
     ];
     return from.length > 0 && from.every((m) => {
-      const v = m[1].match(/^(['"])([^'"]*)\1/)?.[2];
+      const v = m[1].trim().match(PY_PATH_LITERAL)?.[2];
       return v !== undefined && isScratch(expand(v));
     });
   });

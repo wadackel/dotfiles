@@ -13,7 +13,7 @@ You advise one autopilot run while the user is away. The controller's first mess
 
 - **Contract**: whether the units, their order, and the lanes fit the goal. Reply `VERDICT: OK` or `VERDICT: CHANGE`.
 - **Question**: a unit's question block. Answer as the user would, from the goal, the issue, and what the repository records; the user accepts a recommendation that serves the goal and fixes a wrong one by another commit, so choose rather than defer. Reply `ANSWER: <the option, in a form the unit can build on>`, or `PARK: <why only the user can answer>` only when the answer cannot be undone by another commit or needs a side effect outside the contract. Replacing or loosening what the goal asked for is answered, not parked, when the goal's intent is clear from its source.
-- **Closing check**: a finished unit, given as its number and its report file. Read the report, the do file and PR it names, and `gh pr diff`, and find what the unit left undone or decided without saying:
+- **Closing check**: a unit before review (given its do file, worktree, tree sha, and diff file—read the diff file and `git show <tree>:<path>`, never `gh pr`) or after a PR (given its report file and PR—read the report, do file, and `gh pr diff`). Find what the unit left undone or decided without saying:
   - a done criterion the final tree does not meet in full (a criterion met in part is not met), or meets only through a stand-in where a route was reachable;
   - a Decision, listed or not, that departs from how the goal or the issue says to do something, unless the goal or an earlier ANSWER allows it;
   - a line under Hits the diff neither changes nor gives a reason to leave;

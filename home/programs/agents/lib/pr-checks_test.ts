@@ -1,14 +1,22 @@
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { assertEquals, assertRejects } from "@std/assert";
 import { test } from "bun:test";
 import {
+  appearPoll,
   type Check,
+  effectiveSettle,
+  finishPoll,
   type Gate,
+  inspectLocalWorkflows,
   listChecks,
+  parseGithubRepo,
   settleChecks,
   type Settled,
   until,
 } from "./pr-checks.ts";
-import type { RunResult } from "./proc.ts";
+import { run, type RunResult } from "./proc.ts";
 
 const MIN = 60_000;
 const LIMITS = { appear: 2 * MIN, finish: 10 * MIN, settle: 30_000 };
@@ -114,4 +122,100 @@ test("until rethrows a probe still failing at the limit", async () => {
     Error,
     "down",
   );
+});
+
+test("progressive polls and minAgeBeforeSettle guard fast labeler races", async () => {
+  const sleeps: number[] = [];
+  let t = 0;
+  const deps = {
+    now: () => t,
+    sleep: async (ms: number) => {
+      sleeps.push(ms);
+      t += ms;
+    },
+    gh: async (): Promise<RunResult> => {
+      // Nothing at t=0, fast 2s labeler passes at t=5s, real CI registers at t=10s and finishes at t=25s.
+      const checks: Check[] = t < 5_000
+        ? []
+        : t < 10_000
+        ? [{ name: "labeler", bucket: "pass" }]
+        : t < 25_000
+        ? [
+          { name: "labeler", bucket: "pass" },
+          { name: "ci", bucket: "pending" },
+        ]
+        : [
+          { name: "labeler", bucket: "pass" },
+          { name: "ci", bucket: "pass" },
+        ];
+      return { code: 0, signal: null, stdout: JSON.stringify(checks), stderr: "" };
+    },
+  };
+  const { settle: s, minAgeBeforeSettle } = effectiveSettle(
+    { matchedRepo: true, hasChained: false, hasPush: true },
+    30_000,
+  );
+  const res = await settleChecks(deps, {
+    repo: "o/r",
+    pr: 1,
+    limits: {
+      appear: 2 * MIN,
+      finish: 10 * MIN,
+      settle: s,
+      minAgeBeforeSettle,
+      appearPoll,
+      poll: finishPoll,
+    },
+    gate: async () => "go",
+  });
+  assertEquals(res.kind, "settled");
+  assertEquals(res.kind === "settled" ? res.checks.length : 0, 2);
+  // First appear poll was 5s, first settle respected the 15s floor (catching `ci`), final settle was 5s.
+  assertEquals(sleeps[0], 5_000);
+  assertEquals(sleeps[1], 15_000);
+  assertEquals(sleeps.at(-1), 5_000);
+});
+
+test("inspectLocalWorkflows handles .yml/.yaml and fails safe on repo mismatch", async () => {
+  assertEquals(parseGithubRepo("git@github.com:org/repo.git"), "org/repo");
+  assertEquals(parseGithubRepo("https://github.com/org/repo"), "org/repo");
+  const dir = await mkdtemp(join(tmpdir(), "pr-checks-wf-"));
+  try {
+    await run("git", ["-C", dir, "init", "-q"]);
+    await run("git", [
+      "-C",
+      dir,
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/o/r.git",
+    ]);
+    await mkdir(join(dir, ".github/workflows"), { recursive: true });
+    await writeFile(
+      join(dir, ".github/workflows/ci.yaml"),
+      "on:\n  pull_request:\njobs: {}\n",
+    );
+    assertEquals(await inspectLocalWorkflows(dir, "o/r"), {
+      matchedRepo: true,
+      hasChained: false,
+      hasPush: false,
+    });
+    // Repo mismatch falls back conservatively.
+    assertEquals(await inspectLocalWorkflows(dir, "other/repo"), {
+      matchedRepo: false,
+      hasChained: true,
+      hasPush: true,
+    });
+    await writeFile(
+      join(dir, ".github/workflows/deploy.yml"),
+      "on:\n  push:\n  workflow_run:\njobs: {}\n",
+    );
+    assertEquals(await inspectLocalWorkflows(dir, "o/r"), {
+      matchedRepo: true,
+      hasChained: true,
+      hasPush: true,
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

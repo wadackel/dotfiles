@@ -54,9 +54,11 @@ const BREAKER = "breaker-reviewer";
 const WORKSPACE_SENTENCE =
   /write only inside the breaker worktree and your temp directory/i;
 // Requiring the literal `.gate.diff` suffix rejected follow-up rounds and custom
-// names (`u7.gate2.diff`, `review.diff`, `diff.patch`), so accept any `.diff` or
-// `.patch` path on the `Diff file:` line while still blocking prose-only dispatches.
-const DIFF_REFERENCE = /^Diff file:\s*\S+\.(?:diff|patch)\b|^diff --git /m;
+// names (`u7.gate2.diff`, `review.diff`, `diff.patch`), and a bare `^Diff file:`
+// rejected markdown bullets/bold/backticks and labelled variants (`Diff file (whole change):`,
+// `Fix diff:`), so accept labelled diff/patch paths while still blocking prose mentions.
+const DIFF_REFERENCE =
+  /(?:^|[.;]\s+)[ \t]*(?:[-*]\s+)?[*`]*(?:(?:Fix|Full)\s+)?Diff(?:\s+file)?[*`]*(?:\s*\([^)\n]*\))?[*`]*:[*`]*\s*(?:`[^`\n]+\.(?:diff|patch)`|\S+\.(?:diff|patch)\b)`?|^diff --git /im;
 
 /** Subagent types whose dispatch must carry a verdict rule. */
 export function isReviewerAgent(subagentType: string | undefined): boolean {
