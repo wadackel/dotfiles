@@ -7,7 +7,9 @@ import { assert } from "@std/assert";
 // prose fix per observed failure. A budget makes each growth a decision: raise it
 // here, in the same commit, with the failure (session id) the addition answers.
 const BUDGETS: Record<string, number> = {
-  "home/programs/claude/skills/do": 2900,
+  // 2900 → 3150 when /do became shared: agents without the named reviewers get
+  // only the prompt, so rules that lived in Claude's agent definitions moved in.
+  "home/programs/agents/skills/do": 3150,
   // Keeps SKILL.md under Claude Code's 5,000-token post-compaction re-attach cap.
   "home/programs/claude/skills/autopilot/SKILL.md": 2900,
   "home/programs/claude/skills/autopilot": 4700,

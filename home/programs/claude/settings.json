@@ -343,6 +343,7 @@
       "Bash(z *)",
       "Bash(zoxide *)",
       "Edit(**)",
+      "Edit(~/.agents/plans/**)",
       "Edit(~/.claude/**)",
       "Grep(**)",
       "LS(**)",
@@ -504,6 +505,7 @@
     ],
     "defaultMode": "auto",
     "additionalDirectories": [
+      "~/.agents/plans",
       "~/.claude",
       "~/dotfiles",
       "/tmp"

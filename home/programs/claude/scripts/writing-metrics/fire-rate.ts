@@ -166,10 +166,21 @@ for await (const path of files(`${HOME}/.claude/projects`)) {
       continue;
     }
     if (r.type !== "assistant") continue;
-    const blocks =
-      (r.message as { content?: Array<{ type: string; text?: string }> })
-        ?.content;
+    const blocks = (r.message as {
+      content?: Array<
+        {
+          type: string;
+          text?: string;
+          name?: string;
+          input?: { skill?: string };
+        }
+      >;
+    })?.content;
     if (!Array.isArray(blocks)) continue;
+    // /do は普通の依頼からも始まり、そのときユーザーの発話に /do は現れない
+    if (blocks.some((b) => b.name === "Skill" && b.input?.skill === "do")) {
+      context = "do";
+    }
     const text = blocks.filter((b) => b.type === "text" && b.text).map((b) =>
       b.text!
     ).join("\n").trim();

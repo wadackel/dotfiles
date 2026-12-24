@@ -63,6 +63,19 @@ test("Codex delegation policy is deployed without model or size gates", async ()
   assert(!/gpt-\d|Astra|20 files|500 lines/i.test(policy));
 });
 
+// Without this line Codex never starts `do` from a plain request, because its
+// initial skill listing carries no descriptions.
+test("the do entrypoint is deployed to Codex", async () => {
+  assertStringIncludes(
+    await readRepoFile("home/programs/codex/default.nix"),
+    "builtins.readFile ./entrypoints.md",
+  );
+  assertIncludesAll(
+    await readRepoFile("home/programs/codex/entrypoints.md"),
+    ["`do` skill", "implement, fix, or change something", "subagent"],
+  );
+});
+
 test("Vault-first policy reaches both Codex and opencode", async () => {
   const policy = await readRepoFile(
     "home/programs/agents/shared/vault-policy.md",

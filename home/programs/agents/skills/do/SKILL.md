@@ -1,19 +1,20 @@
 ---
 name: do
-description: Takes a request from understanding to a verified, shipped change, asking only what the user alone can decide. Use for "/do [request]".
+description: Takes a request from understanding to a verified, shipped change, asking only what the user alone can decide. Use when asked to implement, fix, or change something in a repository.
 argument-hint: "[request or issue]"
-disable-model-invocation: true
 ---
 
 # /do
 
 The user runs several sessions at once and usually answers a question within minutes. Finish what evidence settles, and bring them the choices it leaves open before you build on them.
 
+A subagent handed a piece of work does it directly and leaves this skill, unless its instructions say to follow it: it cannot ask the user, and the questions, commits, and pushes below belong to the session the user asked.
+
 ## Understand first
 
-Requests are short and lean on context: an issue number, or a continuation of the conversation. Read the issue, conversation, and code until you can say what changes. Build on what the repository already has (helpers, dependencies, test fixtures); writing your own is a decision the report names. When fixing a mistake, read the history of what it touches too: if an earlier fix, revert, duplicate fix, existing rule, or repeat correction shows it happened before, use the `correct` skill. Ask before building a fix that later work must follow (architecture, lint/CI check, agent rule); keep one scoped to this change (such as a regression test) for the report.
+Requests are short and lean on context: an issue number, or a continuation of the conversation. Read the issue, conversation, and code until you can say what changes. Build on what the repository already has (helpers, dependencies, test fixtures); writing your own is a decision the report names. When the cause of a bug is unknown, find it with the `diagnose` skill before choosing a fix. When fixing a mistake, read the history of what it touches too: if an earlier fix, revert, duplicate fix, existing rule, or repeat correction shows it happened before, use the `correct` skill. Ask before building a fix that later work must follow (architecture, lint/CI check, agent rule); keep one scoped to this change (such as a regression test) for the report.
 
-Before the first edit, write `~/.claude/plans/<YYYYMMDDTHHmm>-<slug>.do.md` and keep it current, naming each line's source (path, issue, or command):
+Before the first edit, write `~/.agents/plans/<YYYYMMDDTHHmm>-<slug>.do.md` (create the directory if missing) and keep it current, naming each line's source (path, issue, or command):
 
 - **Start**: `git rev-parse HEAD` before the first edit.
 - **Why**: what the user asked in their own words (replaced if they restate it), then the problem behind it traced upstream until it is no longer a means.
@@ -64,7 +65,7 @@ The work is done when every opened route has its `real:` line on the final tree,
 
 ## Review
 
-Dispatch a reviewer only when the diff crosses `references/human-review.md`, the user asked, or unread consumers remain (you touched only what a type error or test flagged, or search could not list them all—tools miss unseen consumers). Snapshot the tree including new files without touching the real index:
+Dispatch a reviewer only when the diff crosses `references/human-review.md`, the user asked, or unread consumers remain (you touched only what a type error or test flagged, or search could not list them all—tools miss unseen consumers). Snapshot the tree including new files without touching the real index (`<scratchpad>` is this session's temporary directory outside the repository; make one with `mktemp -d` when your environment names none):
 
 ```
 git rev-parse --path-format=absolute --git-path index
@@ -73,9 +74,9 @@ GIT_INDEX_FILE=<scratchpad>/<slug>.index git add -A && GIT_INDEX_FILE=<scratchpa
 git diff -D --no-ext-diff --no-textconv --no-color <start> <the tree it printed> > <scratchpad>/<slug>.gate.diff
 ```
 
-Run each line as its own command: worktree isolation refuses `$(git …)` inside a command, and the printed tree is what the breaker builds from.
+Run each line as its own command: some isolated environments refuse `$(git …)` inside a command, and the printed tree is what the breaker builds from.
 
-Dispatch `code-reviewer` with `references/reviewer-prompt.md`; at a boundary or when asked to break the change, dispatch `security-auditor` and `breaker-reviewer` (`references/breaker-prompt.md`) in the same message. Fix blockers and verify fixes once per each prompt's `Using the result`; take what stays open to the user. Delete the index copy and breaker worktree when done.
+Dispatch `code-reviewer` with `references/reviewer-prompt.md`; at a boundary or when asked to break the change, dispatch `security-auditor` and `breaker-reviewer` (`references/breaker-prompt.md`) in the same message. Where no agent has that name, give the same filled prompt to a general-purpose subagent with a fresh context: the prompt carries every rule the review depends on. Fix blockers and verify fixes once per each prompt's `Using the result`; take what stays open to the user. Delete the index copy and breaker worktree when done.
 
 ## Ship
 

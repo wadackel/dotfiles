@@ -77,6 +77,8 @@ in
     + "\n"
     + builtins.readFile ../agents/shared/comment-conventions.md
     + "\n"
+    + builtins.readFile ./entrypoints.md
+    + "\n"
     + builtins.readFile ./subagent-policy.md
     + "\n"
     + builtins.readFile ../agents/shared/vault-policy.md;

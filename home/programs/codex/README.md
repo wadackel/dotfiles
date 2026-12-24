@@ -7,7 +7,7 @@ used in this dotfiles repo.
 
 | Work | Entry point |
 |---|---|
-| Small, well-defined changes | Native Plan mode |
+| Implementation work, small requests included | `$do`, which a plain request also starts |
 | Proofs of concept | `$spec`, then Goal with explicit acceptance and stopping conditions |
 
 ## Implemented parity

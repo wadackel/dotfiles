@@ -169,8 +169,9 @@ in
   };
 
   # Same shared instructions as ~/.codex/AGENTS.md, minus the Codex-only
-  # subagent policy. Inlined at build time like Codex's, so editing a
-  # shared file needs a switch.
+  # subagent policy and the `do` entrypoint line, which agy does not need: it
+  # starts the skill from its description. Inlined at build time like Codex's,
+  # so editing a shared file needs a switch.
   home.file.".gemini/config/AGENTS.md".text = lib.concatMapStringsSep "\n" builtins.readFile [
     ../agents/shared/principles.md
     ../agents/shared/communication.md

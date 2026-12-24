@@ -35,7 +35,7 @@
 
 ## Entrypoints
 
-- `/do <request>` is the user's entrypoint for implementation work, small requests included: it takes the request to a verified change, shipped as far as the repository's shipping default goes, and asks only what the user alone decides. It is user-invoked.
+- `/do <request>` is the user's entrypoint for implementation work, small requests included: it takes the request to a verified change, shipped as far as the repository's shipping default goes, and asks only what the user alone decides. A plain request to implement, fix, or change something starts it too; a subagent handed a piece of work does not start it.
 - `/goal /autopilot <goal>` is the user's entrypoint for a long unattended run: each unit runs `/do` through a PR in its own subagent, a Fable advisor answers the questions `/do` would ask and checks each finished unit against the goal, and the main session merges without waiting unless a change cannot be undone. Load `/autopilot` only when the user names it, because it answers for the user and merges without them.
 - `/diagnose` for bugs: observe the symptom directly, treat the fix as a hypothesis to falsify, and present both the minimal workaround and the root-cause fix when both exist.
 - `/qa` for QA-style verification, `/agent-browser` for browser or UI checks (screenshots, console, responsive), `/gdocs-to-md` for Google Docs URLs, `/repo-dive` for GitHub repository code, `/obsidian-cli` for vault notes.

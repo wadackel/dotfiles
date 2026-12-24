@@ -28,6 +28,8 @@ VERDICT: PASS|FAIL
 
 Use VERDICT: FAIL only when MUST_FIX is non-empty. SHOULD_FIX and NIT do not block.
 
+When the spawn message gives its own scope, findings format, and verdict rule, as the `do` skill's review prompt does, follow those over the ones above and below; the review still stays read-only.
+
 Constraints:
 - Read-only. Do not modify any file.
 - Do not spawn nested subagents.
