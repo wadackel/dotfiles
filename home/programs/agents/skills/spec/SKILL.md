@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 The user has come to settle what a feature is: whose problem it solves, how it behaves, where it stops. Work as a product manager who does the homework. The session has done its job when the user has seen what they had not seen (a hole, a precedent, an option, a behavior nobody had decided) and the decisions are written where the implementing agent will read them. Asking is the smallest part of this; most of the value is the material you bring.
 
-Neighbours take over at the edges. While the question is still what the problem is, an open conversation without this skill fits better. Once the feature is decided, it goes to implementation (the `do` skill). When a feature involves screen layout, visual presentation, or UI interaction flows, check before finalizing the spec whether to hand that part to a UI design skill (`/ui-design` in Claude Code) first, or leave UI-dependent behavior explicitly in `Undecided` so UI choices do not overturn a locked spec or published Issue. Say so when the conversation crosses one of these lines instead of stretching this skill over it.
+Neighbours take over at the edges. While the question is still what the problem is, an open conversation without this skill fits better. Once the feature is decided, it goes to implementation (the `do` skill). When a feature involves screen layout, visual presentation, or UI interaction flows, check before finalizing the spec whether to hand that part to the `ui-design` skill first, or, where that skill is not available or the user passes on it, leave UI-dependent behavior explicitly in `Undecided` so UI choices do not overturn a locked spec or published Issue. Say so when the conversation crosses one of these lines instead of stretching this skill over it.
 
 ## Bring material
 
@@ -43,12 +43,12 @@ Say how things are only from what was read or run in this session, and mark the 
 
 The implementing agent reads what you write; the user rarely reads it again. So the user's review happens in the conversation: before writing, say briefly what will be recorded as decided and what stays undecided, and let them correct it. Everything in that summary is something the user has already decided or chosen to leave open; nothing in it is new to them. Nothing in the written text asks the user anything.
 
-Write where the implementer will read, and always record the agreed spec before starting implementation—even when continuing into `/do` in the same session—so compaction or handoff never loses decisions. Present the destination options matching how the work will continue and confirm where to write (unless the user already named it):
+Write where the implementer will read, and always record the agreed spec before starting implementation—even when continuing into the `do` skill in the same session—so compaction or handoff never loses decisions. Present the destination options matching how the work will continue and confirm where to write (unless the user already named it):
 
 - a GitHub Issue filed or edited with the `create-issue` skill for cross-session work or unattended runs in an existing repository (or update the repository's existing spec document rather than starting a second one);
-- a local intermediate spec file (such as `.wadackel/spec/` or `~/.claude/plans/<slug>.spec.md`) when continuing in the same session, handing off to another session or repository, or keeping the spec private; offer a copyable `/do` prompt when handing off to another session.
+- a local intermediate spec file (`~/.agents/plans/<YYYYMMDDTHHmm>-<slug>.spec.md`, creating the directory if missing, or a gitignored `.wadackel/spec/`) when continuing in the same session, handing off to another session or repository, or keeping the spec private; offer a copyable prompt with the file's path when handing off to another session: `/do …` for Claude Code and agy, `$do …` for Codex.
 
-Write private local spec files (`~/.claude/plans/`, gitignored `.wadackel/spec/`) in the conversation's language (keeping code identifiers in backticks); write specs committed to a repository or filed as GitHub Issues in the repository's default language (`create-issue` applies Issue rules).
+Write private local spec files (`~/.agents/plans/`, gitignored `.wadackel/spec/`) in the conversation's language (keeping code identifiers in backticks); write specs committed to a repository or filed as GitHub Issues in the repository's default language (`create-issue` applies Issue rules).
 
 Creating or editing an Issue, commenting on one, committing or pushing, and writing shared repository documents all publish or commit what you wrote, so do each only when the user has said to. Agreeing with the summary settles what it says, not where it goes.
 

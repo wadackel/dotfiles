@@ -26,7 +26,8 @@ const ALLOW_MARKER = "write-policy: allow";
 const TOOLS = new Set(["Write", "Edit", "MultiEdit"]);
 const FIXTURE_DIR =
   /(^|\/)(tests?|__tests__|fixtures?|__fixtures__|testdata)\//;
-const FIXTURE_NAME = /(_test\.|\.test\.|\.spec\.)/;
+// `<slug>.spec.md` is a feature spec written by the spec skill, not test data.
+const FIXTURE_NAME = /(_test\.|\.test\.|\.spec\.(?!md$))/;
 
 export const SKILL_HINT = [
   "[skill-design] This edit touches a skill. Load the `skill-design` skill before continuing if you have not read it in this session.",

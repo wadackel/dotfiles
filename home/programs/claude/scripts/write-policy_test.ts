@@ -32,6 +32,9 @@ test("isFixturePath matches test directories and test file names", () => {
   assertEquals(isFixturePath("/r/tests/fixtures/a.json"), true);
   assertEquals(isFixturePath("/r/src/foo_test.ts"), true);
   assertEquals(isFixturePath("/r/src/foo.spec.ts"), true);
+  assertEquals(isFixturePath("/r/src/foo.spec.md.ts"), true);
+  assertEquals(isFixturePath("/r/plans/foo.spec.md"), false);
+  assertEquals(isFixturePath("/r/fixtures/foo.spec.md"), true);
   assertEquals(isFixturePath("/r/src/foo.ts"), false);
 });
 
