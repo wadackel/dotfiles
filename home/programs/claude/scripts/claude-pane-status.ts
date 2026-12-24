@@ -44,6 +44,10 @@ import {
   truncate,
   unsetOps,
 } from "../../tmux/shared/pane-shared.ts";
+import {
+  type BackgroundPane,
+  backgroundSessionPane,
+} from "./background-session.ts";
 
 // --- Types ---
 
@@ -1257,6 +1261,52 @@ function statusEventOps(
   return [...selfHealOps(data), ...body];
 }
 
+// --- Background session ---
+
+// Events of a session that `←` moved to the background, for the pane its
+// client stayed in. Two of them mean something else there.
+export function backgroundSessionOps(
+  event: string,
+  data: HookData,
+  state: PaneState,
+  options: ReadonlyMap<string, string>,
+  probe: BackgroundProbe = NO_PROBE,
+): Op[] {
+  // The move forks the session under a new id, in the middle of a turn as
+  // well, so the pane keeps its state and the label the user gave it.
+  if (event === "SessionStart" && str(data.source) === "fork") {
+    const ops = selfHealOps(data);
+    const labeled = options.get("@pane_user_label_session");
+    if (ops.length && labeled && labeled === options.get("@pane_session_id")) {
+      ops.push({
+        kind: "set",
+        key: "@pane_user_label_session",
+        value: str(data.session_id),
+      });
+    }
+    return ops;
+  }
+  // The client outlives the session and can reopen it, and the daemon ends
+  // one left idle for hours: the pane stays listed, with what it waits for.
+  if (event === "SessionEnd") {
+    if (state.status !== "running" && !state.permissionAgents) return [];
+    return [
+      { kind: "set", key: "@pane_status", value: "idle" },
+      ...unsetOps([
+        "@pane_wait_reason",
+        "@pane_subagents",
+        "@pane_main_stopped",
+        "@pane_current_tool",
+        "@pane_current_tool_subject",
+        "@pane_background",
+        "@pane_background_until",
+        "@pane_permission_agents",
+      ]),
+    ];
+  }
+  return eventToOps(event, data, state, probe);
+}
+
 // --- Observability (JSONL log) ---
 
 export interface ApplyResult {
@@ -1268,6 +1318,7 @@ export interface ApplyResult {
 export type EarlyExit =
   | "no-event"
   | "no-tmux-pane"
+  | "background-no-pane"
   | "invalid-pane-id"
   | "embedded"
   | "json-parse-error"
@@ -1638,13 +1689,23 @@ export function unlockArgs(pane: string, holder: string): string[] {
 
 async function lockAndReadState(
   pane: string,
-): Promise<{ state: PaneState; lock: LockResult; waitedMs: number }> {
+): Promise<{
+  state: PaneState;
+  options: ReadonlyMap<string, string>;
+  lock: LockResult;
+  waitedMs: number;
+}> {
   const { output, lock, waitedMs } = await lockAndShowOptions({
     key: LOCK_KEY,
     pane,
     label: LOG_LABEL,
   });
-  return { state: paneStateFrom(output), lock, waitedMs };
+  return {
+    state: paneStateFrom(output),
+    options: parseShowOptions(output),
+    lock,
+    waitedMs,
+  };
 }
 // With `unlock`, the lock is released in the same call; a failed call stops
 // before the release, so the caller releases it on its own then.
@@ -1703,7 +1764,18 @@ async function main(): Promise<void> {
       return;
     }
 
-    const tmuxPane = process.env.TMUX_PANE;
+    let tmuxPane = process.env.TMUX_PANE;
+    // Set for a background session, whose hooks have no TMUX_PANE.
+    const jobDir = tmuxPane ? undefined : process.env.CLAUDE_JOB_DIR;
+    let background: BackgroundPane | null = null;
+    if (jobDir) {
+      background = await backgroundSessionPane(jobDir, fetchParent);
+      if (!background) {
+        ctx.early_exit = "background-no-pane";
+        return;
+      }
+      tmuxPane = background.pane;
+    }
     if (!tmuxPane) {
       ctx.early_exit = "no-tmux-pane";
       return;
@@ -1717,7 +1789,9 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (await isEmbedded(process.pid, fetchParent)) {
+    // A background session always runs below the claude that started the
+    // daemon; its session id is checked instead.
+    if (!background && await isEmbedded(process.pid, fetchParent)) {
       ctx.early_exit = "embedded";
       return;
     }
@@ -1758,11 +1832,20 @@ async function main(): Promise<void> {
     const stopProbe = ctx.argv_event === "Stop"
       ? await probeBackground(hookData)
       : null;
-    const { state, lock, waitedMs } = await lockAndReadState(tmuxPane);
+    const { state, options, lock, waitedMs } = await lockAndReadState(
+      tmuxPane,
+    );
     locked = lock === "held";
     ctx.lock = lock;
     ctx.lock_wait_ms = waitedMs;
     ctx.pre_state = state;
+    if (
+      background && ctx.session_id !== background.sessionId &&
+      ctx.session_id !== options.get("@pane_session_id")
+    ) {
+      ctx.early_exit = "embedded";
+      return;
+    }
     const probe = stopProbe ??
       (ctx.argv_event === "SubagentStop" && inBackgroundWait(state)
         ? await probeBackground(hookData)
@@ -1775,7 +1858,15 @@ async function main(): Promise<void> {
         state,
       );
     }
-    const ops = eventToOps(ctx.argv_event, hookData, state, probe ?? NO_PROBE);
+    const ops = background
+      ? backgroundSessionOps(
+        ctx.argv_event,
+        hookData,
+        state,
+        options,
+        probe ?? NO_PROBE,
+      )
+      : eventToOps(ctx.argv_event, hookData, state, probe ?? NO_PROBE);
     ctx.ops = ops;
     if (ops.length === 0) {
       ctx.early_exit = "no-ops";

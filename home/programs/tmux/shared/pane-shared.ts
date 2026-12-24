@@ -166,7 +166,8 @@ export const CLAUDE_ONLY_KEYS = [
 // new agent session was started on the same pane), parseRow normalizes the
 // label to "" so a stale label from a closed session does not leak into the
 // new one. This keys the fix on session identity, not on unreliable close
-// hooks.
+// hooks. claude-pane-status.ts moves it along when `←` forks a session into
+// the background, because that is the same conversation under a new id.
 export const AGENTOWER_OWNED_KEYS = [
   "@pane_user_label",
   "@pane_user_label_session",

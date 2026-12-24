@@ -140,8 +140,17 @@ if [ -n "$used_pct" ] && [ -n "$ctx_size" ]; then
   # Publish percentage to tmux pane option for Agentower to consume. Best-effort:
   # `|| true` swallows failures when the pane id became stale mid-flight so the
   # statusline stdout path below is unaffected.
-  if [ -n "${TMUX_PANE:-}" ]; then
-    tmux set -p -t "$TMUX_PANE" @pane_context_used_pct "$used_int" 2>/dev/null || true
+  pane=${TMUX_PANE:-}
+  # A background session has no TMUX_PANE; claude-pane-status.ts has written
+  # its session id to the pane that shows it.
+  if [ -z "$pane" ] && [ -n "${CLAUDE_JOB_DIR:-}" ]; then
+    session_id=$(echo "$input" | jq -r '.session_id // empty | select(test("^[0-9a-f-]+$"))')
+    if [ -n "$session_id" ]; then
+      pane=$(tmux list-panes -a -f "#{==:#{@pane_session_id},$session_id}" -F '#{pane_id}' 2>/dev/null | head -n 1) || true
+    fi
+  fi
+  if [ -n "$pane" ]; then
+    tmux set -p -t "$pane" @pane_context_used_pct "$used_int" 2>/dev/null || true
   fi
 
   used_tokens=$(( ctx_size * used_int / 100 ))
