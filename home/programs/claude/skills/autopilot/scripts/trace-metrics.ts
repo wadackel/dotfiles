@@ -32,6 +32,10 @@ type JsonLine = {
       output_tokens?: number;
       cache_creation_input_tokens?: number;
       cache_read_input_tokens?: number;
+      cache_creation?: {
+        ephemeral_5m_input_tokens?: number;
+        ephemeral_1h_input_tokens?: number;
+      };
     };
   };
 };
@@ -72,8 +76,15 @@ type TokenTotals = {
   input: number;
   output: number;
   cacheCreate: number;
+  cache5m: number;
+  cache1h: number;
   cacheRead: number;
   apiCalls: number;
+  calUsd: number;
+  stdUsd: number;
+  cliffCount: number;
+  cliffUsd: number;
+  sumCtx: number;
 };
 
 type PhaseKey =
@@ -275,16 +286,58 @@ const emptyTokens = (): TokenTotals => ({
   input: 0,
   output: 0,
   cacheCreate: 0,
+  cache5m: 0,
+  cache1h: 0,
   cacheRead: 0,
   apiCalls: 0,
+  calUsd: 0,
+  stdUsd: 0,
+  cliffCount: 0,
+  cliffUsd: 0,
+  sumCtx: 0,
 });
 
 function addTokens(dst: TokenTotals, src: TokenTotals) {
   dst.input += src.input;
   dst.output += src.output;
   dst.cacheCreate += src.cacheCreate;
+  dst.cache5m += src.cache5m;
+  dst.cache1h += src.cache1h;
   dst.cacheRead += src.cacheRead;
   dst.apiCalls += src.apiCalls;
+  dst.calUsd += src.calUsd;
+  dst.stdUsd += src.stdUsd;
+  dst.cliffCount += src.cliffCount;
+  dst.cliffUsd += src.cliffUsd;
+  dst.sumCtx += src.sumCtx;
+}
+
+function modelRates(model: string): {
+  cal: { inM: number; outM: number; c5m: number; c1h: number; cr: number };
+  std: { inM: number; outM: number; c5m: number; c1h: number; cr: number };
+} {
+  if (model.includes("fable")) {
+    return {
+      cal: { inM: 5.0, outM: 25.0, c5m: 6.25, c1h: 10.0, cr: 0.5 },
+      std: { inM: 15.0, outM: 75.0, c5m: 18.75, c1h: 30.0, cr: 1.5 },
+    };
+  }
+  if (model.includes("opus")) {
+    return {
+      cal: { inM: 3.0, outM: 15.0, c5m: 3.75, c1h: 6.0, cr: 0.3 },
+      std: { inM: 5.0, outM: 25.0, c5m: 6.25, c1h: 10.0, cr: 0.5 },
+    };
+  }
+  if (model.includes("haiku")) {
+    return {
+      cal: { inM: 1.0, outM: 5.0, c5m: 1.25, c1h: 2.0, cr: 0.1 },
+      std: { inM: 1.0, outM: 5.0, c5m: 1.25, c1h: 2.0, cr: 0.1 },
+    };
+  }
+  return {
+    cal: { inM: 1.5, outM: 7.5, c5m: 1.875, c1h: 3.0, cr: 0.15 },
+    std: { inM: 3.0, outM: 15.0, c5m: 3.75, c1h: 6.0, cr: 0.3 },
+  };
 }
 
 function parseJsonl(path: string): JsonLine[] {
@@ -302,7 +355,19 @@ function parseJsonl(path: string): JsonLine[] {
 }
 
 function extractTokens(lines: JsonLine[], minMs?: number, maxMs?: number): { tokens: TokenTotals; model: string } {
-  const byMsgId = new Map<string, { input: number; output: number; cacheCreate: number; cacheRead: number; model: string }>();
+  const byMsgId = new Map<
+    string,
+    {
+      ts: number;
+      input: number;
+      output: number;
+      cacheCreate: number;
+      cache5m: number;
+      cache1h: number;
+      cacheRead: number;
+      model: string;
+    }
+  >();
   let fallbackModel = "unknown";
   for (const l of lines) {
     if (l.type !== "assistant" || !l.message?.usage) continue;
@@ -313,11 +378,18 @@ function extractTokens(lines: JsonLine[], minMs?: number, maxMs?: number): { tok
     const u = l.message.usage;
     const m = l.message.model ?? fallbackModel;
     if (m !== "unknown") fallbackModel = m;
+    const cacheCreate = u.cache_creation_input_tokens ?? 0;
+    let cache5m = u.cache_creation?.ephemeral_5m_input_tokens ?? 0;
+    let cache1h = u.cache_creation?.ephemeral_1h_input_tokens ?? 0;
+    if (cache5m === 0 && cache1h === 0 && cacheCreate > 0) cache5m = cacheCreate;
     const prev = byMsgId.get(id);
     const cur = {
+      ts: Number.isNaN(ts) ? (prev?.ts ?? 0) : ts,
       input: u.input_tokens ?? 0,
       output: u.output_tokens ?? 0,
-      cacheCreate: u.cache_creation_input_tokens ?? 0,
+      cacheCreate,
+      cache5m,
+      cache1h,
       cacheRead: u.cache_read_input_tokens ?? 0,
       model: m,
     };
@@ -325,13 +397,26 @@ function extractTokens(lines: JsonLine[], minMs?: number, maxMs?: number): { tok
       byMsgId.set(id, cur);
     }
   }
+  const sorted = [...byMsgId.values()].sort((a, b) => a.ts - b.ts);
   const totals = emptyTokens();
-  for (const v of byMsgId.values()) {
+  let prevTs = 0;
+  for (const v of sorted) {
+    const { cal, std } = modelRates(v.model);
     totals.input += v.input;
     totals.output += v.output;
     totals.cacheCreate += v.cacheCreate;
+    totals.cache5m += v.cache5m;
+    totals.cache1h += v.cache1h;
     totals.cacheRead += v.cacheRead;
     totals.apiCalls += 1;
+    totals.calUsd += (v.input * cal.inM + v.output * cal.outM + v.cache5m * cal.c5m + v.cache1h * cal.c1h + v.cacheRead * cal.cr) / 1e6;
+    totals.stdUsd += (v.input * std.inM + v.output * std.outM + v.cache5m * std.c5m + v.cache1h * std.c1h + v.cacheRead * std.cr) / 1e6;
+    totals.sumCtx += v.input + v.cache5m + v.cache1h + v.cacheRead;
+    if (prevTs > 0 && v.ts > 0 && v.ts - prevTs > 5 * 60_000 && v.cache5m > 15_000) {
+      totals.cliffCount += 1;
+      totals.cliffUsd += (v.cache5m * cal.c5m) / 1e6;
+    }
+    if (v.ts > 0) prevTs = v.ts;
   }
   return { tokens: totals, model: fallbackModel };
 }
@@ -1084,9 +1169,13 @@ async function main() {
   const allReviewers: ReviewerRecord[] = [];
   const allAdvisorCalls: AdvisorCallRecord[] = [];
   const allFrictions: FrictionEvent[] = [];
+  const parsedLedgers = ledgerFiles.map((p) => ({ path: p, ledger: parseLedger(p) }));
+  const ledgerOwnerAdvisorIds = new Set(
+    parsedLedgers.map((x) => x.ledger.advisorId).filter((x): x is string => Boolean(x)),
+  );
+  const countedAdvisorIds = new Set<string>();
 
-  for (const ledgerPath of ledgerFiles) {
-    const ledger = parseLedger(ledgerPath);
+  for (const { path: ledgerPath, ledger } of parsedLedgers) {
     if (ledger.status === "running" && !values["include-running"] && !values.ledger) {
       continue;
     }
@@ -1207,25 +1296,28 @@ async function main() {
     // Track Advisor consultations from controller SendMessage -> advisor handback
     const advisorCallsByUnit = new Map<string, AdvisorCallRecord[]>();
     const advisorTokens = emptyTokens();
-    if (ledger.advisorId && agentIndex.has(ledger.advisorId)) {
+    if (ledger.advisorId && agentIndex.has(ledger.advisorId) && !countedAdvisorIds.has(ledger.advisorId)) {
+      countedAdvisorIds.add(ledger.advisorId);
       const advEntry = agentIndex.get(ledger.advisorId)!;
       const advLines = parseJsonl(advEntry.jsonl);
       addTokens(advisorTokens, extractTokens(advLines).tokens);
     }
 
-    // Find all SendMessage calls to advisor (including respawned advisors if any)
+    // Find all SendMessage calls to advisor (including respawned or stateless advisors)
     const advisorIds = new Set<string>();
     if (ledger.advisorId) advisorIds.add(ledger.advisorId);
-    // Also detect any Agent call with subagent_type=autopilot-advisor mentioning this ledger
     for (const tc of ctrl.toolCalls) {
       if (tc.name === "Agent" && tc.input.subagent_type === "autopilot-advisor") {
         const prompt = String(tc.input.prompt ?? "");
         if (prompt.includes(ledgerFileName) || prompt.includes(ledger.runName)) {
-          // Find agentId from agentIndex matching toolUseId
           for (const entry of agentIndex.values()) {
             if (entry.meta.toolUseId === tc.id) {
+              if (entry.agentId !== ledger.advisorId && ledgerOwnerAdvisorIds.has(entry.agentId)) {
+                continue;
+              }
               advisorIds.add(entry.agentId);
-              if (entry.agentId !== ledger.advisorId) {
+              if (!countedAdvisorIds.has(entry.agentId)) {
+                countedAdvisorIds.add(entry.agentId);
                 addTokens(advisorTokens, extractTokens(parseJsonl(entry.jsonl)).tokens);
               }
             }
@@ -1242,26 +1334,11 @@ async function main() {
       .sort((a, b) => a.ts - b.ts);
 
     const closingCountByUnit = new Map<string, number>();
-    let replyCursor = 0;
-    for (const call of advMsgsFromCtrl) {
-      const msg = String(call.input.message ?? "");
-      // Filter to this ledger when session hosted multiple runs (e.g. ravelact)
-      if (ledger.advisorId && String(call.input.to ?? call.input.recipient) !== ledger.advisorId && !msg.includes(ledger.runName)) {
-        continue;
-      }
-      while (replyCursor < advReplies.length && advReplies[replyCursor]!.ts < call.startMs) {
-        replyCursor++;
-      }
-      const reply = advReplies[replyCursor];
-      if (!reply) continue;
-      // Avoid pairing across huge unrelated gap (>30m)
-      if (reply.ts - call.startMs > 30 * 60 * 1000) continue;
-      replyCursor++;
-
+    const classifyAdv = (msg: string): { unitNum: string | null; kind: AdvisorCallRecord["kind"] } => {
       const unitMatch = msg.match(/\bUnit\s+#?(\d+)\b/i) ?? msg.match(/-u(\d+)\b/);
       const unitNum = unitMatch ? unitMatch[1]! : null;
       let kind: AdvisorCallRecord["kind"] = "other";
-      if (/Closing\s+check/i.test(msg)) {
+      if (/Closing\s+check|pre-review|CHECK\b/i.test(msg)) {
         const prevCount = unitNum ? (closingCountByUnit.get(unitNum) ?? 0) : 0;
         kind = prevCount === 0 ? "closing_1" : "closing_2";
         if (unitNum) closingCountByUnit.set(unitNum, prevCount + 1);
@@ -1269,7 +1346,52 @@ async function main() {
       else if (/QUESTION/i.test(msg)) kind = "question";
       else if (/Final\s+check/i.test(msg)) kind = "final";
       else if (/BLOCKED|Failure/i.test(msg)) kind = "failure";
+      return { unitNum, kind };
+    };
 
+    // Track stateless fresh Agent(autopilot-advisor) consultations directly
+    for (const tc of ctrl.toolCalls) {
+      if (tc.name !== "Agent" || tc.input.subagent_type !== "autopilot-advisor") continue;
+      const prompt = String(tc.input.prompt ?? "");
+      if (!prompt.includes(ledgerFileName) && !prompt.includes(ledger.runName)) continue;
+      const entry = [...agentIndex.values()].find((e) => e.meta.toolUseId === tc.id);
+      if (entry && entry.agentId === ledger.advisorId && advMsgsFromCtrl.length > 0) continue;
+      const { unitNum, kind } = classifyAdv(prompt);
+      if (kind === "other") continue;
+      const endMs = tc.notifMs ?? tc.resultMs ?? tc.startMs;
+      const replyText = tc.notifSummary ?? tc.resultText ?? "";
+      const verdictMatch = replyText.match(/\b(VERDICT:\s*\S+|ANSWER:|PARK:)/i);
+      const rec: AdvisorCallRecord = {
+        runName: ledger.runName,
+        unitNum,
+        kind,
+        startMs: tc.startMs,
+        endMs: Math.max(tc.startMs, endMs),
+        durationMs: Math.max(0, endMs - tc.startMs),
+        verdict: verdictMatch ? verdictMatch[1]!.replace(/\s+/g, " ").toUpperCase() : "OTHER",
+      };
+      allAdvisorCalls.push(rec);
+      if (unitNum) {
+        const list = advisorCallsByUnit.get(unitNum) ?? [];
+        list.push(rec);
+        advisorCallsByUnit.set(unitNum, list);
+      }
+    }
+
+    // Legacy persistent advisor: bound each SendMessage reply strictly before the next SendMessage
+    // so an out-of-sync cursor never pairs a call with a later unit's reply across review/CI wait.
+    for (let i = 0; i < advMsgsFromCtrl.length; i++) {
+      const call = advMsgsFromCtrl[i]!;
+      const msg = String(call.input.message ?? "");
+      if (ledger.advisorId && String(call.input.to ?? call.input.recipient) !== ledger.advisorId && !msg.includes(ledger.runName)) {
+        continue;
+      }
+      const nextCallStart = advMsgsFromCtrl[i + 1]?.startMs ?? Infinity;
+      const upper = Math.min(nextCallStart, call.startMs + 10 * 60 * 1000);
+      const reply = advReplies.find((r) => r.ts >= call.startMs && r.ts <= upper);
+      if (!reply) continue;
+
+      const { unitNum, kind } = classifyAdv(msg);
       const verdictMatch = reply.text.match(/\b(VERDICT:\s*\S+|ANSWER:|PARK:)/i);
       const verdict = verdictMatch ? verdictMatch[1]!.replace(/\s+/g, " ").toUpperCase() : "OTHER";
 
@@ -1630,9 +1752,10 @@ async function main() {
       const findingsInner = { workMs: 0, reviewMs: 0, ciMs: 0 };
       const iterateInner = { workMs: 0, reviewMs: 0, ciMs: 0 };
 
-      // Closing checks
+      // Post-PR Closing checks only; pre-review CHECK pauses are already recorded as goal_check_pause
+      // inside [dispatchMs, initialEndMs] and must not overwrite review_wait or ci_wait.
       for (const ac of unitAdvisorCalls) {
-        if (ac.kind === "closing_1" || ac.kind === "closing_2") {
+        if ((ac.kind === "closing_1" || ac.kind === "closing_2") && ac.startMs >= initialEndMs) {
           intervals.push({ start: ac.startMs, end: ac.endMs, phase: "advisor_closing" });
         }
       }
@@ -2086,8 +2209,10 @@ async function main() {
     const findingsRate = list.filter((u) => u.findingsCount > 0).length;
     const iterRate = list.filter((u) => u.iterateCount > 0).length;
     const revMean = list.reduce((s, u) => s + u.reviewCount, 0) / list.length;
+    const unitUsd = list.reduce((s, u) => s + u.tokens.calUsd, 0) / list.length;
+    const revUsd = list.reduce((s, u) => s + u.reviewerTokens.calUsd, 0) / list.length;
     console.log(
-      `  ${label.padEnd(32)} | n=${String(list.length).padStart(3)} | p50=${fmtMin(percentile(sp, 50)).padStart(6)} | p90=${fmtMin(percentile(sp, 90)).padStart(6)} | mean=${fmtMin(mean).padStart(6)} | rev/PR=${revMean.toFixed(2)} | FINDINGS=${fmtPct(findingsRate, list.length)} | ITERATE=${fmtPct(iterRate, list.length)}`,
+      `  ${label.padEnd(32)} | n=${String(list.length).padStart(3)} | p50=${fmtMin(percentile(sp, 50)).padStart(6)} | p90=${fmtMin(percentile(sp, 90)).padStart(6)} | mean=${fmtMin(mean).padStart(6)} | rev/PR=${revMean.toFixed(2)} | FINDINGS=${fmtPct(findingsRate, list.length)} | ITERATE=${fmtPct(iterRate, list.length)} | calUSD=$${unitUsd.toFixed(2)}+$${revUsd.toFixed(2)}/PR`,
     );
   };
   printGroup("Model: sonnet", doneUnits.filter((u) => u.model === "sonnet"));
@@ -2157,6 +2282,51 @@ async function main() {
       .join(", ");
     console.log(
       `  ${u.runName}#u${u.unitNum} (${u.model}, PR#${u.prNumber ?? "?"}): ${fmtMin(u.activeSpanMs)} | ${topPhases}`,
+    );
+  }
+
+  // 8. Token & Weekly-Quota Accounting (Full Tree)
+  console.log("\n## 8. Token & Weekly-Quota Accounting (Full Tree)");
+  const ctrlTokAll = emptyTokens();
+  const advTokAll = emptyTokens();
+  const unitOpusTok = emptyTokens();
+  const unitSonnetTok = emptyTokens();
+  const revInitTok = emptyTokens();
+  const revRecheckTok = emptyTokens();
+  for (const r of runs) {
+    addTokens(ctrlTokAll, r.controllerTokens);
+    addTokens(advTokAll, r.advisorTokens);
+    for (const u of r.units) {
+      addTokens(u.model === "sonnet" ? unitSonnetTok : unitOpusTok, u.tokens);
+    }
+  }
+  for (const rv of allReviewers) {
+    addTokens(rv.isRecheck ? revRecheckTok : revInitTok, rv.tokens);
+  }
+  const quotaRows: Array<[string, TokenTotals]> = [
+    ["controller", ctrlTokAll],
+    ["advisor", advTokAll],
+    ["unit_opus", unitOpusTok],
+    ["unit_sonnet", unitSonnetTok],
+    ["reviewer_initial", revInitTok],
+    ["reviewer_recheck", revRecheckTok],
+  ];
+  const grandTok = emptyTokens();
+  for (const [, t] of quotaRows) addTokens(grandTok, t);
+  console.log("Role             | Calls | Out(M) | C5m(M) | C1h(M) | CRead(M) | CalUSD  | Share | StdUSD  | AvgCtx | 5mCliffs");
+  for (const [label, t] of quotaRows) {
+    if (t.apiCalls === 0) continue;
+    const avgK = Math.round(t.sumCtx / t.apiCalls / 1000);
+    console.log(
+      `${label.padEnd(16)} | ${String(t.apiCalls).padStart(5)} | ${(t.output / 1e6).toFixed(2).padStart(6)} | ${(t.cache5m / 1e6).toFixed(2).padStart(6)} | ${(t.cache1h / 1e6).toFixed(2).padStart(6)} | ${(t.cacheRead / 1e6).toFixed(1).padStart(8)} | $${t.calUsd.toFixed(2).padStart(6)} | ${fmtPct(t.calUsd, grandTok.calUsd).padStart(5)} | $${t.stdUsd.toFixed(2).padStart(6)} | ${String(avgK).padStart(5)}K | ${String(t.cliffCount).padStart(2)} ($${t.cliffUsd.toFixed(2)})`,
+    );
+  }
+  console.log(
+    `${"TOTAL".padEnd(16)} | ${String(grandTok.apiCalls).padStart(5)} | ${(grandTok.output / 1e6).toFixed(2).padStart(6)} | ${(grandTok.cache5m / 1e6).toFixed(2).padStart(6)} | ${(grandTok.cache1h / 1e6).toFixed(2).padStart(6)} | ${(grandTok.cacheRead / 1e6).toFixed(1).padStart(8)} | $${grandTok.calUsd.toFixed(2).padStart(6)} | 100.0% | $${grandTok.stdUsd.toFixed(2).padStart(6)} |   -    | ${String(grandTok.cliffCount).padStart(2)} ($${grandTok.cliffUsd.toFixed(2)})`,
+  );
+  if (totalDonePrs > 0) {
+    console.log(
+      `Per-PR quota: calUSD=$${(grandTok.calUsd / totalDonePrs).toFixed(2)}/PR | stdUSD=$${(grandTok.stdUsd / totalDonePrs).toFixed(2)}/PR | 5m-cliff waste=${fmtPct(grandTok.cliffUsd, grandTok.calUsd)}`,
     );
   }
 

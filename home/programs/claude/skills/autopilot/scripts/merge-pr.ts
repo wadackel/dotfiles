@@ -147,6 +147,8 @@ export type MergeConditions = {
   prRepo: string | null;
   reviewHead: string;
   allPassHead: string | null;
+  /** True when the unit deferred PR check waiting to merge-pr (`none (CI deferred…)`). */
+  deferredCi: boolean;
   /** The branch the unit reported, the first word of the Branch cell; null without the column. */
   branch: string | null;
 };
@@ -195,6 +197,7 @@ export function readConditions(row: UnitsRow): MergeConditions {
     prRepo: url ? url[1]! : null,
     reviewHead: review[1]!,
     allPassHead: sha ? sha[1]! : null,
+    deferredCi: !sha && /\bdeferred\b/i.test(allPass),
     branch: branchAt < 0
       ? null
       : (row.cells[branchAt] ?? "").replace(/`/g, "").split(/\s+/)[0] || null,
@@ -370,6 +373,7 @@ type PrView = {
   isCrossRepository: boolean;
   author: { login: string } | null;
   mergeCommit: { oid: string } | null;
+  reviewDecision?: string | null;
 };
 
 type WorkflowRun = {
@@ -402,7 +406,7 @@ const viewPr = (deps: Deps, repo: string, pr: number) =>
     "-R",
     repo,
     "--json",
-    "state,mergeStateStatus,headRefOid,headRefName,baseRefName,isCrossRepository,author,mergeCommit",
+    "state,mergeStateStatus,headRefOid,headRefName,baseRefName,isCrossRepository,author,mergeCommit,reviewDecision",
   ]);
 
 const failing = (checks: Check[]) => failingChecks(checks).map((c) => c.name);
@@ -1068,6 +1072,42 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
       };
       if (view.mergeStateStatus === "DIRTY") {
         await rebase();
+      } else if (conditions.deferredCi) {
+        // Deferred CI must wait for checks to appear even when listChecks starts empty,
+        // so a fast controller hand-off cannot merge before workflows register.
+        const wf = deps.workflows ? await deps.workflows(repo) : undefined;
+        const settled = await settledChecks(
+          deps,
+          repo,
+          pr,
+          head,
+          undefined,
+          wf,
+        );
+        view = await viewPr(deps, repo, pr);
+        samePr(view, { head, base }, "while waiting");
+        if (settled === "none") {
+          throw new Stop("refused", "no checks appeared for deferred CI");
+        }
+        if (settled === "moved") {
+          throw new Stop("refused", "the PR's head moved while waiting");
+        }
+        if (settled === "timeout") {
+          throw new Stop("iterate", "the PR's checks did not finish");
+        }
+        if (failing(settled).length) {
+          throw new Stop(
+            "iterate",
+            `checks failed: ${failing(settled).join(", ")}`,
+          );
+        }
+        if (view.reviewDecision === "CHANGES_REQUESTED") {
+          throw new Stop("iterate", "PR has CHANGES_REQUESTED review");
+        }
+        await editLedger(opts.ledger, opts.unit, {
+          set: { "ALL_PASS head": head },
+          appendVerified: `deferred checks passed at ${short(head)}`,
+        });
       } else {
         const checks = await listChecks(deps.gh, repo, pr);
         if (pending(checks).length) {

@@ -7,7 +7,7 @@ One Markdown file per run at `~/.claude/plans/YYYYMMDDTHHmm-<slug>.autopilot.md`
 
 Status: running | finished | parked
 Goal: <the goal text as the user wrote it>
-Advisor: <agent id>
+Advisor: <stateless (fresh per consultation), or agent id for legacy runs>
 
 ## Contract
 
@@ -29,7 +29,7 @@ Advisor: <agent id>
 
 | # | Unit | Agent | Model | Branch | Start sha | Do file | Review | Check | PR | ALL_PASS head | Verified by | State |
 |---|------|-------|-------|--------|-----------|---------|--------|-------|----|---------------|-------------|-------|
-| 1 | <unit> | <agent id> | sonnet / opus | <branch> | <sha> | <do file path> | PASS at <Review head> | CLEAR (check 2) | <url> | <full sha from the unit's report> | <how> | done / merged / in progress / parked / todo |
+| 1 | <unit> | <agent id> | sonnet / opus | <branch> | <sha> | <do file path> | PASS at <Review head> | CLEAR (check 2) | <url> | <full sha or none (CI deferred)> | <how> | done / merged / in progress / parked / todo |
 
 ## Run rules
 

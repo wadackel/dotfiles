@@ -77,6 +77,7 @@ test("readConditions reads the row of the unit, with extra columns and a PR URL"
     prRepo: "o/r",
     reviewHead: TWOS,
     allPassHead: null,
+    deferredCi: false,
     branch: "fix/two",
   });
 });
@@ -1161,4 +1162,97 @@ test("withLedgerLock serializes concurrent writes without losing updates", async
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("deferred CI waits for checks starting empty, records ALL_PASS head, and merges", () =>
+  scenario(nothing, async (sim) => {
+    const text = await readFile(sim.ledger, "utf8");
+    await writeFile(
+      sim.ledger,
+      updateRow(findUnitsRow(text, "2"), {
+        set: {
+          Review: `PASS at ${sim.startHead}`,
+          "ALL_PASS head": "none (CI deferred)",
+        },
+      }),
+    );
+    let polls = 0;
+    sim.checks = () => {
+      polls++;
+      if (polls <= 2) return [];
+      if (polls === 3) return [{ name: "ci", bucket: "pending" }];
+      return PASS();
+    };
+    const out = await mergePr(opts(sim, { noWait: true }), fakeDeps(sim));
+    assertEquals(out.result, "landed", out.lines.join("\n"));
+    assertEquals(await cellOf(sim, "ALL_PASS head"), sim.startHead);
+    assertEquals(merges(sim).length, 1);
+  }));
+
+test("deferred CI returns iterate on failing check or CHANGES_REQUESTED, and refuses when no checks appear", async () => {
+  await scenario(nothing, async (sim) => {
+    const text = await readFile(sim.ledger, "utf8");
+    await writeFile(
+      sim.ledger,
+      updateRow(findUnitsRow(text, "2"), {
+        set: {
+          Review: `PASS at ${sim.startHead}`,
+          "ALL_PASS head": "none (CI deferred)",
+        },
+      }),
+    );
+    let polls = 0;
+    sim.checks = () =>
+      polls++ < 1 ? [] : [{ name: "test", bucket: "fail" }];
+    const out = await mergePr(opts(sim, { noWait: true }), fakeDeps(sim));
+    assertEquals(out.result, "iterate", out.lines.join("\n"));
+    assertMatch(out.lines.at(-1)!, /checks failed: test/);
+    assertEquals(merges(sim).length, 0);
+  });
+
+  await scenario(nothing, async (sim) => {
+    const text = await readFile(sim.ledger, "utf8");
+    await writeFile(
+      sim.ledger,
+      updateRow(findUnitsRow(text, "2"), {
+        set: {
+          Review: `PASS at ${sim.startHead}`,
+          "ALL_PASS head": "none (CI deferred)",
+        },
+      }),
+    );
+    const baseDeps = fakeDeps(sim);
+    const deps: Deps = {
+      ...baseDeps,
+      gh: async (args, o) => {
+        const r = await baseDeps.gh(args, o);
+        if (args[0] === "pr" && args[1] === "view") {
+          return ok({ ...JSON.parse(r.stdout), reviewDecision: "CHANGES_REQUESTED" });
+        }
+        return r;
+      },
+    };
+    const out = await mergePr(opts(sim, { noWait: true }), deps);
+    assertEquals(out.result, "iterate", out.lines.join("\n"));
+    assertMatch(out.lines.at(-1)!, /CHANGES_REQUESTED/);
+    assertEquals(merges(sim).length, 0);
+  });
+
+  await scenario(nothing, async (sim) => {
+    const text = await readFile(sim.ledger, "utf8");
+    await writeFile(
+      sim.ledger,
+      updateRow(findUnitsRow(text, "2"), {
+        set: {
+          Review: `PASS at ${sim.startHead}`,
+          "ALL_PASS head": "none (CI deferred)",
+        },
+      }),
+    );
+    sim.checks = () => [];
+    const out = await mergePr(opts(sim, { noWait: true }), fakeDeps(sim));
+    assertEquals(out.result, "refused", out.lines.join("\n"));
+    assertMatch(out.lines.at(-1)!, /no checks appeared for deferred CI/);
+    assertEquals(merges(sim).length, 0);
+  });
 });
