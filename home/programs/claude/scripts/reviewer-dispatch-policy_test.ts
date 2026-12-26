@@ -318,3 +318,21 @@ test("allows labelled and markdown-formatted Diff file variants while keeping pr
     assertEquals(code, 2, `should block: ${bad}`);
   }
 });
+
+test("reports both missing verdict rule and missing diff/read-only requirement in a single denial", async () => {
+  const noBash = await runHook({
+    tool_name: "Agent",
+    tool_input: { subagent_type: "code-reviewer", prompt: "Re-check the fix." },
+  });
+  assertEquals(noBash.code, 2);
+  assertStringIncludes(noBash.stderr, "without the verdict rule");
+  assertStringIncludes(noBash.stderr, "without a diff file path");
+
+  const withBash = await runHook({
+    tool_name: "Agent",
+    tool_input: { subagent_type: "database-reviewer", prompt: "Check migration." },
+  });
+  assertEquals(withBash.code, 2);
+  assertStringIncludes(withBash.stderr, "without the verdict rule");
+  assertStringIncludes(withBash.stderr, "without the read-only sentence");
+});

@@ -6,12 +6,16 @@ import { test } from "bun:test";
 import {
   appearPoll,
   type Check,
+  deferredPoll,
   effectiveSettle,
   finishPoll,
   type Gate,
   inspectLocalWorkflows,
+  isRateLimitError,
+  jittered,
   listChecks,
   parseGithubRepo,
+  parseStatusCheckRollup,
   settleChecks,
   type Settled,
   until,
@@ -218,4 +222,83 @@ test("inspectLocalWorkflows handles .yml/.yaml and fails safe on repo mismatch",
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("parseStatusCheckRollup maps CheckRun and StatusContext entries to Check buckets", () => {
+  const parsed = parseStatusCheckRollup([
+    { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" },
+    { __typename: "CheckRun", name: "lint", status: "IN_PROGRESS", conclusion: null },
+    { __typename: "CheckRun", name: "docs", status: "COMPLETED", conclusion: "SKIPPED" },
+    { __typename: "CheckRun", name: "bench", status: "COMPLETED", conclusion: "FAILURE" },
+    { __typename: "CheckRun", name: "old", status: "COMPLETED", conclusion: "CANCELLED" },
+    { __typename: "StatusContext", context: "gate/all", state: "SUCCESS" },
+    { __typename: "StatusContext", context: "gate/wait", state: "PENDING" },
+    { __typename: "StatusContext", context: "gate/err", state: "ERROR" },
+  ]);
+  assertEquals(
+    parsed.map((c) => [c.name, c.bucket]),
+    [
+      ["ci", "pass"],
+      ["lint", "pending"],
+      ["docs", "skipping"],
+      ["bench", "fail"],
+      ["old", "cancel"],
+      ["gate/all", "pass"],
+      ["gate/wait", "pending"],
+      ["gate/err", "fail"],
+    ],
+  );
+});
+
+test("settleChecks skips listChecks when gate returns inline checks", async () => {
+  let ghCalls = 0;
+  let t = 0;
+  const deps = {
+    now: () => t,
+    sleep: async (ms: number) => {
+      t += ms;
+    },
+    gh: async (): Promise<RunResult> => {
+      ghCalls++;
+      return { code: 0, signal: null, stdout: "[]", stderr: "" };
+    },
+  };
+  const settled = await settleChecks(deps, {
+    repo: "o/r",
+    pr: 1,
+    limits: LIMITS,
+    gate: async () => ({ checks: pass }),
+  });
+  assertEquals(settled, { kind: "settled", checks: pass });
+  assertEquals(ghCalls, 0);
+});
+
+test("until backs off exponentially on rate-limit errors and jittered stays bounded", async () => {
+  assertEquals(isRateLimitError(new Error("HTTP 403: API rate limit exceeded")), true);
+  assertEquals(isRateLimitError(new Error("HTTP 429 Too Many Requests")), true);
+  assertEquals(isRateLimitError(new Error("network reset")), false);
+  const sleeps: number[] = [];
+  let t = 0;
+  let attempts = 0;
+  const res = await until(
+    {
+      now: () => t,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        t += ms;
+      },
+    },
+    10 * MIN,
+    async () => {
+      attempts++;
+      if (attempts <= 2) throw new Error("HTTP 429 rate limit");
+      return "ok";
+    },
+    10_000,
+  );
+  assertEquals(res, "ok");
+  assertEquals(sleeps, [20_000, 40_000]);
+  const j = jittered(deferredPoll, () => 0);
+  assertEquals((j as (ms: number) => number)(0), 12_000);
+  assertEquals((j as (ms: number) => number)(4 * MIN), 24_000);
 });

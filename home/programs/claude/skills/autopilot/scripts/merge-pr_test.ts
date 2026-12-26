@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertMatch, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertRejects, assertThrows } from "@std/assert";
 import { test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,7 +13,9 @@ import {
   readConditions,
   updateRow,
   verifyMerged,
+  withDirLock,
   withLedgerLock,
+  withMergeLock,
 } from "./merge-pr.ts";
 
 const SCRIPT = join(import.meta.dirname, "merge-pr.ts");
@@ -1256,3 +1258,220 @@ test("deferred CI returns iterate on failing check or CHANGES_REQUESTED, and ref
     assertEquals(merges(sim).length, 0);
   });
 });
+
+test("withDirLock fails closed on timeout and atomically recovers dead-PID stale locks under contention", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dir-lock-"));
+  try {
+    const lockDir = join(dir, "res.lockdir");
+    let innerRan = false;
+    // Live lock held by this process: a second waiter with short timeout must throw, never run fn.
+    await withDirLock(
+      lockDir,
+      { timeoutMs: 500, staleMs: 5_000, heartbeatMs: 100 },
+      async () => {
+        await assertRejects(
+          () =>
+            withDirLock(
+              lockDir,
+              { timeoutMs: 80, staleMs: 5_000 },
+              async () => {
+                innerRan = true;
+              },
+            ),
+          Error,
+          "lock timeout",
+        );
+      },
+    );
+    assertEquals(innerRan, false);
+
+    // Dead PID stale lock: 4 concurrent waiters race to recover; all 4 must run mutually exclusively.
+    await mkdir(lockDir, { mode: 0o700 });
+    await writeFile(
+      join(lockDir, "owner.json"),
+      JSON.stringify({ pid: 99999999, token: "dead", startedAt: 0 }),
+    );
+    let active = 0;
+    let maxActive = 0;
+    let completed = 0;
+    await Promise.all(
+      Array.from({ length: 4 }, () =>
+        withDirLock(lockDir, { timeoutMs: 3_000, staleMs: 5_000 }, async () => {
+          active++;
+          if (active > maxActive) maxActive = active;
+          await new Promise((r) => setTimeout(r, 15));
+          completed++;
+          active--;
+        }),
+      ),
+    );
+    assertEquals(completed, 4);
+    assertEquals(maxActive, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("withMergeLock prioritizes rebased PRs (priority 0) ahead of fresh PRs (priority 1)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "merge-lock-prio-"));
+  try {
+    const order: string[] = [];
+    let releaseHolder!: () => void;
+    const holderReady = new Promise<void>((r) => {
+      releaseHolder = r;
+    });
+    const pHolder = withMergeLock(
+      dir,
+      "o/r",
+      { unit: "0", priority: 1, readyAt: 100, timeoutMs: 3_000 },
+      async () => {
+        order.push("holder");
+        await holderReady;
+      },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    const pFresh = withMergeLock(
+      dir,
+      "o/r",
+      { unit: "1", priority: 1, readyAt: 200, timeoutMs: 3_000 },
+      async () => {
+        order.push("fresh");
+      },
+    );
+    const pRebased = withMergeLock(
+      dir,
+      "o/r",
+      { unit: "2", priority: 0, readyAt: 300, timeoutMs: 3_000 },
+      async () => {
+        order.push("rebased");
+      },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    releaseHolder();
+    await Promise.all([pHolder, pFresh, pRebased]);
+    assertEquals(order, ["holder", "rebased", "fresh"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mergePr refuses duplicate in-flight unit merge, honors parked state, checks CHANGES_REQUESTED universally, and writes merge-events sidecar", async () => {
+  await scenario(nothing, async (sim) => {
+    const lockDir = await mkdtemp(join(tmpdir(), "mp-locks-"));
+    try {
+      const text = await readFile(sim.ledger, "utf8");
+      await writeFile(
+        sim.ledger,
+        updateRow(findUnitsRow(text, "2"), {
+          set: {
+            Review: `PASS at ${sim.startHead}`,
+            "ALL_PASS head": "none (CI deferred)",
+          },
+        }),
+      );
+      let releaseFirst!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseFirst = r;
+      });
+      const baseDeps = fakeDeps(sim);
+      let firstEntered = false;
+      const deps: Deps = {
+        ...baseDeps,
+        lockDir,
+        gh: async (args, o) => {
+          if (!firstEntered && args[0] === "pr" && args[1] === "view") {
+            firstEntered = true;
+            await gate;
+          }
+          return baseDeps.gh(args, o);
+        },
+      };
+      const first = mergePr(opts(sim, { noWait: true }), deps);
+      await new Promise((r) => setTimeout(r, 50));
+      const dup = await mergePr(opts(sim, { noWait: true }), {
+        ...baseDeps,
+        lockDir,
+      });
+      assertEquals(dup.result, "refused", dup.lines.join("\n"));
+      assertMatch(dup.lines.at(-1)!, /already running for unit 2/);
+      releaseFirst();
+      const res = await first;
+      assertEquals(res.result, "landed", res.lines.join("\n"));
+      const sidecar = await readFile(`${sim.ledger}.merge-events.jsonl`, "utf8");
+      const kinds = sidecar.trim().split("\n").map((l) => JSON.parse(l).event);
+      assert(kinds.includes("ci_wait_start"));
+      assert(kinds.includes("ci_settled"));
+      assert(kinds.includes("lock_acquired"));
+      assert(kinds.includes("merged"));
+      assert(kinds.includes("lock_released"));
+    } finally {
+      await rm(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  // Universal CHANGES_REQUESTED gate on non-deferred PRs
+  await scenario(nothing, async (sim) => {
+    const lockDir = await mkdtemp(join(tmpdir(), "mp-cr-"));
+    try {
+      const baseDeps = fakeDeps(sim);
+      const deps: Deps = {
+        ...baseDeps,
+        lockDir,
+        gh: async (args, o) => {
+          const r = await baseDeps.gh(args, o);
+          if (args[0] === "pr" && args[1] === "view") {
+            return ok({ ...JSON.parse(r.stdout), reviewDecision: "CHANGES_REQUESTED" });
+          }
+          return r;
+        },
+      };
+      const out = await mergePr(opts(sim, { noWait: true }), deps);
+      assertEquals(out.result, "iterate", out.lines.join("\n"));
+      assertMatch(out.lines.at(-1)!, /CHANGES_REQUESTED/);
+    } finally {
+      await rm(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  // Retargeted stack child returns iterate (not refused), and parked state refuses under lock
+  await scenario(nothing, async (sim) => {
+    const lockDir = await mkdtemp(join(tmpdir(), "mp-retarget-"));
+    try {
+      const out = await mergePr(opts(sim, { base: "fix/parent", noWait: true }), {
+        ...fakeDeps(sim),
+        lockDir,
+      });
+      assertEquals(out.result, "iterate", out.lines.join("\n"));
+      assertMatch(out.lines.at(-1)!, /base moved from fix\/parent to main/);
+    } finally {
+      await rm(lockDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("gh stack merge retries Exit 8 (stack file locked) before succeeding", () =>
+  scenario(nothing, async (sim) => {
+    const lockDir = await mkdtemp(join(tmpdir(), "mp-stack8-"));
+    try {
+      const baseDeps = fakeDeps(sim);
+      let stackAttempts = 0;
+      const deps: Deps = {
+        ...baseDeps,
+        lockDir,
+        gh: async (args, o) => {
+          if (args[0] === "stack" && args[1] === "merge") {
+            stackAttempts++;
+            if (stackAttempts === 1) {
+              return { code: 8, signal: null, stdout: "", stderr: "Stack file locked" };
+            }
+          }
+          return baseDeps.gh(args, o);
+        },
+      };
+      const out = await mergePr(opts(sim, { stack: true, noWait: true }), deps);
+      assertEquals(out.result, "landed", out.lines.join("\n"));
+      assertEquals(stackAttempts, 2);
+    } finally {
+      await rm(lockDir, { recursive: true, force: true });
+    }
+  }));

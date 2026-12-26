@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../../../../agents/lib/proc.ts";
-import { addToSection, gapsOf, parseReport, recordReport } from "./ledger.ts";
+import { addToSection, buildAdvisorBrief, gapsOf, parseReport, recordReport } from "./ledger.ts";
 import { findUnitsRow, readConditions, updateRow } from "./merge-pr.ts";
 
 const SCRIPT = join(import.meta.dirname, "ledger.ts");
@@ -420,6 +420,72 @@ test("pre-clear promotes unchanged DONE diff (even after clean rebase) and refus
     assertEquals(mutRes.code, 0, mutRes.stderr);
     assertMatch(mutRes.stdout, /Check so far: needs closing check \(diff changed since pre-review\)/);
     assertMatch(await readFile(ledger, "utf8"), /\| PRE_CLEAR \([0-9a-f]{16}\) \|/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("advisor-brief bundles only contract, run rules, target unit row, do file, and report", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "adv-brief-"));
+  try {
+    const doFile = join(dir, "u1.do.md");
+    const repFile = join(dir, "report.md");
+    const ledger = join(dir, "run.autopilot.md");
+    const outFile = join(dir, "brief.md");
+    await writeFile(doFile, "# Do u1\n- Done: passes\n");
+    await writeFile(repFile, report({ "Do file": doFile }));
+    const fullLedger = `# Autopilot: shrink brief
+
+Status: running
+Goal: fix two bugs
+
+## Contract
+
+### Done criteria
+- bug 1 fixed — evidence: pending
+
+## Units
+
+| # | Unit | Agent | Branch | Start sha | Do file | Review | Check | PR | ALL_PASS head | Verified by | State |
+|---|------|-------|--------|-----------|---------|--------|-------|----|---------------|-------------|-------|
+| 1 | first | a1 | fix/one | 1111111 | ${doFile} | PASS at ${HEAD} | | #12 | none (CI deferred) | | in progress |
+| 2 | second-secret-other-unit | a2 | fix/two | 1111111 | /p/u2.do.md | | | | | | done |
+
+## Run rules
+
+- u1: always quote paths
+
+## Advisor log
+
+- u2: huge historical entry that must stay out of u1 brief
+`;
+    await writeFile(ledger, fullLedger);
+    const briefUnit = buildAdvisorBrief(fullLedger, "1");
+    assertMatch(briefUnit, /bug 1 fixed/);
+    assertMatch(briefUnit, /always quote paths/);
+    assertMatch(briefUnit, /\| 1 \| first \|/);
+    assertEquals(briefUnit.includes("second-secret-other-unit"), false);
+    assertEquals(briefUnit.includes("huge historical entry"), false);
+
+    const flags = ["--no-env-file", "--no-install", "--config=/dev/null"];
+    const res = await run("bun", [
+      ...flags,
+      SCRIPT,
+      "advisor-brief",
+      "--ledger",
+      ledger,
+      "--unit",
+      "1",
+      "--report",
+      repFile,
+      "--out",
+      outFile,
+    ]);
+    assertEquals(res.code, 0, res.stderr);
+    const written = await readFile(outFile, "utf8");
+    assertMatch(written, /# Do u1/);
+    assertMatch(written, /STATUS: DONE/);
+    assertEquals(written.includes("second-secret-other-unit"), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

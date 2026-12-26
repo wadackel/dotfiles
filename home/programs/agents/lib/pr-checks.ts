@@ -37,6 +37,88 @@ export const appearPoll: PollInterval = (elapsedMs) =>
   elapsedMs < 30 * SECOND ? 5 * SECOND : POLL;
 export const finishPoll: PollInterval = (elapsedMs) =>
   elapsedMs < 3 * MINUTE ? 10 * SECOND : POLL;
+// Background unlocked pollers run in parallel across PRs, so steady-state polling backs off
+// to 30s to stay safely under GitHub's 5,000 GraphQL points/hour ceiling.
+export const deferredPoll: PollInterval = (elapsedMs) =>
+  elapsedMs < 3 * MINUTE ? 15 * SECOND : 30 * SECOND;
+
+export function jittered(
+  poll: PollInterval,
+  random: () => number = Math.random,
+): PollInterval {
+  return (elapsedMs) => {
+    const base = typeof poll === "function" ? poll(elapsedMs) : poll;
+    return Math.max(100, Math.round(base * (0.8 + random() * 0.4)));
+  };
+}
+
+export function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /rate limit|secondary rate|abuse detection|\b403\b|\b429\b/i.test(msg);
+}
+
+type RollupItem = {
+  __typename?: string;
+  name?: string;
+  context?: string;
+  status?: string;
+  conclusion?: string | null;
+  state?: string | null;
+  detailsUrl?: string;
+  targetUrl?: string;
+  workflowName?: string;
+};
+
+// Maps `gh pr view --json statusCheckRollup` entries into the same Check shape as `gh pr checks`,
+// letting callers fetch headRefOid, mergeStateStatus, reviewDecision, and checks in one GraphQL call.
+export function parseStatusCheckRollup(rollup: unknown[]): Check[] {
+  const checks: Check[] = [];
+  for (const raw of rollup) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as RollupItem;
+    if (item.__typename === "StatusContext" || (!item.name && item.context)) {
+      const name = item.context ?? "";
+      if (!name) continue;
+      const st = (item.state ?? "").toUpperCase();
+      const bucket = st === "SUCCESS"
+        ? "pass"
+        : st === "PENDING" || st === "EXPECTED"
+        ? "pending"
+        : "fail";
+      checks.push({
+        name,
+        bucket,
+        state: st || undefined,
+        link: item.targetUrl,
+      });
+      continue;
+    }
+    const name = item.name ?? "";
+    if (!name) continue;
+    const status = (item.status ?? "").toUpperCase();
+    const conclusion = (item.conclusion ?? "").toUpperCase();
+    let bucket: string;
+    if (status && status !== "COMPLETED") {
+      bucket = "pending";
+    } else if (conclusion === "SUCCESS") {
+      bucket = "pass";
+    } else if (conclusion === "SKIPPED" || conclusion === "NEUTRAL") {
+      bucket = "skipping";
+    } else if (conclusion === "CANCELLED") {
+      bucket = "cancel";
+    } else {
+      bucket = "fail";
+    }
+    checks.push({
+      name,
+      bucket,
+      state: status && status !== "COMPLETED" ? status : conclusion || undefined,
+      link: item.detailsUrl,
+      workflow: item.workflowName,
+    });
+  }
+  return checks;
+}
 
 export type LocalWorkflows = {
   matchedRepo: boolean;
@@ -155,20 +237,27 @@ export async function until<T>(
 ): Promise<T | undefined> {
   const start = clock.now();
   const end = start + limit;
+  let rateLimitStreak = 0;
   for (;;) {
     let got: T | undefined;
     let failed: unknown = null;
     try {
       got = await probe();
+      rateLimitStreak = 0;
     } catch (e) {
       failed = e;
+      if (isRateLimitError(e)) rateLimitStreak++;
+      else rateLimitStreak = 0;
     }
     if (got !== undefined) return got;
     if (clock.now() >= end) {
       if (failed) throw failed;
       return undefined;
     }
-    const step = typeof poll === "function" ? poll(clock.now() - start) : poll;
+    let step = typeof poll === "function" ? poll(clock.now() - start) : poll;
+    if (rateLimitStreak > 0) {
+      step = Math.min(5 * MINUTE, step * Math.pow(2, rateLimitStreak));
+    }
     await clock.sleep(step);
   }
 }
@@ -193,10 +282,11 @@ export type Settled =
   | { kind: "stopped"; reason: string };
 
 /**
- * What to do before a look at the checks: `go` looks, `wait` skips this look (the PR does
- * not show the expected head yet), and `stop` ends the wait with its reason.
+ * What to do before a look at the checks: `go` looks via `listChecks`, `{ checks }` supplies
+ * checks already read in the same GraphQL query, `wait` skips this look (the PR does not show
+ * the expected head yet), and `stop` ends the wait with its reason.
  */
-export type Gate = "go" | "wait" | { stop: string };
+export type Gate = "go" | "wait" | { stop: string } | { checks: Check[] };
 
 export type SettleInput = {
   repo: string;
@@ -235,7 +325,10 @@ export async function settleChecks(
   ): Promise<Check[] | Stopped | undefined> => {
     const g = await gate(phase);
     if (g === "wait") return undefined;
-    if (g !== "go") return new Stopped(g.stop);
+    if (g !== "go") {
+      if ("checks" in g) return g.checks;
+      return new Stopped(g.stop);
+    }
     return listChecks(deps.gh, repo, pr, fields);
   };
   const waiting = (checks: Check[]) =>

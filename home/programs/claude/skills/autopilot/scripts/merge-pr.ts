@@ -9,20 +9,35 @@
 // 4 error (a command failed; the lines before it say how far it got).
 
 import { createHash, randomBytes } from "node:crypto";
-import { readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import {
+  appendFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  unlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   appearPoll,
   type Check,
   type Clock,
+  deferredPoll,
   effectiveSettle,
   failing as failingChecks,
   finishPoll,
   type Gh,
   inspectLocalWorkflows,
+  jittered,
   listChecks,
   type LocalWorkflows,
+  parseStatusCheckRollup,
   pending,
   settleChecks,
   until as untilLimit,
@@ -34,6 +49,12 @@ export type { Gh };
 export type Deps = Clock & {
   gh: Gh;
   workflows?: (repo: string) => Promise<LocalWorkflows>;
+  /** Override lock directory root (defaults to ~/.cache/autopilot/locks). */
+  lockDir?: string;
+  /** Flush a `Pushed:` line immediately after git push so a timeout cannot hide it. */
+  onPush?: (line: string) => void;
+  /** Deterministic PRNG hook for polling jitter in tests (omit for Math.random). */
+  random?: () => number;
 };
 
 export type Options = {
@@ -258,47 +279,254 @@ const isPidAlive = (pid: number): boolean => {
   }
 };
 
-// Coordinates read-modify-write between concurrent `ledger.ts` and `merge-pr.ts` runs.
-// A dead PID or a lock older than 10s is broken so a crashed writer cannot stall a run.
-export async function withLedgerLock<T>(
-  path: string,
+export type DirLockOptions = {
+  timeoutMs: number;
+  staleMs: number;
+  heartbeatMs?: number;
+  nonBlocking?: boolean;
+  meta?: Record<string, unknown>;
+  /** Return false while waiting to yield to higher-priority queued waiters. */
+  canAcquire?: () => Promise<boolean>;
+};
+
+// Atomic mkdir lock with periodic mtime heartbeat and atomic rename-based stale takeover.
+// Unlike file-unlink locks, two waiters racing on a dead holder cannot unlink a live successor,
+// and timeout always fails closed instead of running unprotected.
+export async function withDirLock<T>(
+  lockDir: string,
+  opts: DirLockOptions,
   fn: () => Promise<T>,
-): Promise<T> {
-  const lock = `${path}.lock`;
-  const token = `${process.pid}:${randomBytes(4).toString("hex")}`;
+): Promise<T | null> {
+  await mkdir(dirname(lockDir), { recursive: true, mode: 0o700 });
+  const token = `${process.pid}:${randomBytes(6).toString("hex")}`;
+  const ownerFile = join(lockDir, "owner.json");
+  const heartbeatMs = opts.heartbeatMs ?? 2 * SECOND;
   let held = false;
-  const deadline = Date.now() + 15 * SECOND;
-  while (Date.now() < deadline) {
+  const deadline = Date.now() + opts.timeoutMs;
+  for (;;) {
+    if (opts.canAcquire && !(await opts.canAcquire())) {
+      if (opts.nonBlocking) return null;
+      if (Date.now() >= deadline) {
+        throw new Error(`lock timeout after ${opts.timeoutMs}ms: ${lockDir}`);
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      continue;
+    }
     try {
-      await writeFile(lock, token, { flag: "wx" });
+      await mkdir(lockDir, { mode: 0o700 });
+      await writeFile(
+        ownerFile,
+        JSON.stringify({
+          pid: process.pid,
+          token,
+          startedAt: Date.now(),
+          ...(opts.meta ?? {}),
+        }),
+        { flag: "wx", mode: 0o600 },
+      );
       held = true;
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      let stale = false;
       try {
-        const [body, info] = await Promise.all([
-          readFile(lock, "utf8"),
-          stat(lock),
-        ]);
-        const pid = Number(body.split(":")[0]);
-        if (!isPidAlive(pid) || Date.now() - info.mtimeMs > 10 * SECOND) {
-          await unlink(lock).catch(() => {});
-          continue;
+        const info = await stat(lockDir);
+        const ageMs = Date.now() - info.mtimeMs;
+        let pid = -1;
+        try {
+          const parsed = JSON.parse(await readFile(ownerFile, "utf8")) as {
+            pid?: number;
+          };
+          pid = Number(parsed.pid);
+        } catch {
+          // A fresh lockdir may exist for a few ms before owner.json lands; do not evict it.
+          if (ageMs < 2 * SECOND) {
+            pid = process.pid;
+          }
         }
+        stale = !isPidAlive(pid) || ageMs > opts.staleMs;
       } catch {
+        // Lock directory vanished between mkdir and stat; retry immediately.
         continue;
       }
-      await new Promise((r) => setTimeout(r, 25));
+      if (stale) {
+        const graveyard = `${lockDir}.stale.${token}`;
+        try {
+          await rename(lockDir, graveyard);
+          await rm(graveyard, { recursive: true, force: true }).catch(() => {});
+          continue;
+        } catch {
+          // Another waiter won the atomic rename or the holder released cleanly.
+        }
+      }
+      if (opts.nonBlocking) return null;
+      if (Date.now() >= deadline) {
+        throw new Error(`lock timeout after ${opts.timeoutMs}ms: ${lockDir}`);
+      }
+      await new Promise((r) => setTimeout(r, 30));
     }
   }
+
+  const timer = setInterval(() => {
+    const now = new Date();
+    utimes(lockDir, now, now).catch(() => {});
+  }, heartbeatMs);
+  timer.unref?.();
   try {
     return await fn();
   } finally {
+    clearInterval(timer);
     if (held) {
-      const cur = await readFile(lock, "utf8").catch(() => "");
-      if (cur === token) await unlink(lock).catch(() => {});
+      try {
+        const parsed = JSON.parse(await readFile(ownerFile, "utf8")) as {
+          token?: string;
+        };
+        if (parsed.token === token) {
+          await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+        }
+      } catch {
+        // Owner file already gone; avoid removing a directory owned by a successor.
+      }
     }
   }
+}
+
+const shortHash = (value: string) =>
+  createHash("sha256").update(value).digest("hex").slice(0, 12);
+
+function lockRootOf(deps?: Pick<Deps, "lockDir">): string {
+  return deps?.lockDir ?? process.env.AUTOPILOT_LOCK_DIR ??
+    join(homedir(), ".cache", "autopilot", "locks");
+}
+
+// Coordinates read-modify-write between concurrent `ledger.ts` and `merge-pr.ts` runs.
+export async function withLedgerLock<T>(
+  path: string,
+  fn: () => Promise<T>,
+  timeoutMs = 15 * SECOND,
+): Promise<T> {
+  const result = await withDirLock(
+    `${path}.lockdir`,
+    { timeoutMs, staleMs: 20 * SECOND, heartbeatMs: 2 * SECOND },
+    fn,
+  );
+  return result as T;
+}
+
+// FIFO-prioritized per-repo merge lock: rebased PRs enter with priority 0 ahead of fresh
+// PRs (priority 1) so a rebased branch cannot starve behind newly arriving merges.
+export async function withMergeLock<T>(
+  lockRoot: string,
+  repo: string,
+  ticket: { unit: string; priority: number; readyAt: number; timeoutMs?: number },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = shortHash(repo.toLowerCase());
+  const queueDir = join(lockRoot, `merge-${key}.queue`);
+  const lockDir = join(lockRoot, `merge-${key}.lockdir`);
+  await mkdir(queueDir, { recursive: true, mode: 0o700 });
+  const prio = String(Math.max(0, Math.min(9, ticket.priority)));
+  const ts = String(Math.max(0, Math.floor(ticket.readyAt))).padStart(15, "0");
+  const id = `${prio}-${ts}-${randomBytes(4).toString("hex")}`;
+  const ticketFile = join(queueDir, id);
+  await writeFile(
+    ticketFile,
+    JSON.stringify({ pid: process.pid, unit: ticket.unit }),
+    { flag: "wx", mode: 0o600 },
+  );
+  const canAcquire = async (): Promise<boolean> => {
+    let entries: string[];
+    try {
+      entries = (await readdir(queueDir)).sort();
+    } catch {
+      return true;
+    }
+    for (const name of entries) {
+      if (name === id) return true;
+      if (name > id) return true;
+      const p = join(queueDir, name);
+      try {
+        const body = JSON.parse(await readFile(p, "utf8")) as { pid?: number };
+        if (!isPidAlive(Number(body.pid))) {
+          await unlink(p).catch(() => {});
+          continue;
+        }
+        return false;
+      } catch {
+        continue;
+      }
+    }
+    return true;
+  };
+  try {
+    const res = await withDirLock(
+      lockDir,
+      {
+        timeoutMs: ticket.timeoutMs ?? 20 * MINUTE,
+        staleMs: 30 * SECOND,
+        heartbeatMs: 2 * SECOND,
+        meta: { repo, unit: ticket.unit },
+        canAcquire,
+      },
+      fn,
+    );
+    return res as T;
+  } finally {
+    await unlink(ticketFile).catch(() => {});
+  }
+}
+
+const STRICT_TTL_MS = 6 * 60 * MINUTE;
+
+async function isStrictUpToDate(
+  lockRoot: string,
+  repo: string,
+): Promise<boolean> {
+  const flag = join(lockRoot, `strict-${shortHash(repo.toLowerCase())}.flag`);
+  try {
+    const info = await stat(flag);
+    if (Date.now() - info.mtimeMs <= STRICT_TTL_MS) return true;
+    await unlink(flag).catch(() => {});
+  } catch {
+    // No strict-up-to-date marker recorded for this repo.
+  }
+  return false;
+}
+
+async function markStrictUpToDate(
+  lockRoot: string,
+  repo: string,
+): Promise<void> {
+  await mkdir(lockRoot, { recursive: true, mode: 0o700 });
+  const flag = join(lockRoot, `strict-${shortHash(repo.toLowerCase())}.flag`);
+  await writeFile(flag, `${Date.now()}\n`, { mode: 0o600 }).catch(() => {});
+}
+
+export type MergeEventKind =
+  | "ci_wait_start"
+  | "ci_settled"
+  | "lock_wait_start"
+  | "lock_acquired"
+  | "rebased_pushed"
+  | "merged"
+  | "lock_released";
+
+// Appends phase transitions to a sibling sidecar next to the ledger (outside ~/.cache/autopilot/<run>/,
+// which cleanup deletes) so trace-metrics.ts can separate parallel CI wait from actual lock hold.
+export async function appendMergeEvent(
+  ledgerPath: string,
+  event: {
+    ts: number;
+    unit: string;
+    pr: number;
+    event: MergeEventKind;
+    detail?: string;
+  },
+): Promise<void> {
+  const sidecar = `${ledgerPath}.merge-events.jsonl`;
+  await appendFile(sidecar, `${JSON.stringify(event)}\n`, "utf8").catch(
+    () => {},
+  );
 }
 
 async function editLedger(
@@ -374,6 +602,7 @@ type PrView = {
   author: { login: string } | null;
   mergeCommit: { oid: string } | null;
   reviewDecision?: string | null;
+  statusCheckRollup?: unknown[];
 };
 
 type WorkflowRun = {
@@ -398,7 +627,7 @@ async function ghJson<T>(
   }
 }
 
-const viewPr = (deps: Deps, repo: string, pr: number) =>
+const viewPr = (deps: Deps, repo: string, pr: number, withChecks = false) =>
   ghJson<PrView>(deps, [
     "pr",
     "view",
@@ -406,7 +635,9 @@ const viewPr = (deps: Deps, repo: string, pr: number) =>
     "-R",
     repo,
     "--json",
-    "state,mergeStateStatus,headRefOid,headRefName,baseRefName,isCrossRepository,author,mergeCommit,reviewDecision",
+    withChecks
+      ? "state,mergeStateStatus,headRefOid,headRefName,baseRefName,isCrossRepository,author,mergeCommit,reviewDecision,statusCheckRollup"
+      : "state,mergeStateStatus,headRefOid,headRefName,baseRefName,isCrossRepository,author,mergeCommit,reviewDecision",
   ]);
 
 const failing = (checks: Check[]) => failingChecks(checks).map((c) => c.name);
@@ -430,11 +661,15 @@ async function settledChecks(
   head: string,
   previous?: string,
   wf?: LocalWorkflows,
+  unlocked = false,
 ): Promise<Check[] | "none" | "timeout" | "moved"> {
   const { settle, minAgeBeforeSettle } = effectiveSettle(
     wf,
     LIMITS.checksSettle,
   );
+  const pollBase = unlocked ? deferredPoll : finishPoll;
+  const poll = deps.random ? jittered(pollBase, deps.random) : pollBase;
+  const apPoll = deps.random ? jittered(appearPoll, deps.random) : appearPoll;
   const settled = await settleChecks(deps, {
     repo,
     pr,
@@ -443,12 +678,16 @@ async function settledChecks(
       finish: LIMITS.checksFinish,
       settle,
       minAgeBeforeSettle,
-      appearPoll,
-      poll: finishPoll,
+      appearPoll: apPoll,
+      poll,
     },
     gate: async (phase) => {
-      const view = await viewPr(deps, repo, pr);
-      if (sameSha(head, view.headRefOid)) return "go";
+      const view = await viewPr(deps, repo, pr, true);
+      if (sameSha(head, view.headRefOid)) {
+        return Array.isArray(view.statusCheckRollup)
+          ? { checks: parseStatusCheckRollup(view.statusCheckRollup) }
+          : "go";
+      }
       const lagging = phase === "appear" && previous !== undefined &&
         sameSha(previous, view.headRefOid);
       return lagging ? "wait" : { stop: "moved" };
@@ -493,16 +732,40 @@ type RebaseInput = {
   pr: number;
   view: PrView;
   branch: string | null;
+  skipEmptyCheckGuard?: boolean;
   note: (line: string) => void;
 };
 
-// Rebases the unit's own branch in its worktree when the change stays what was reviewed,
-// pushes it, and waits for its checks. Anything else is the unit's to do, so it throws
-// `iterate` with the worktree and the PR left as they were, unless the push already happened.
-async function rebaseInWorktree(
+type RebasePushed = {
+  head: string;
+  old: string;
+  baseSha: string;
+};
+
+const FETCH_LOCK_ERR = /Unable to create .*\.lock|cannot lock ref|File exists/i;
+
+async function gitFetchWithRetry(
   deps: Deps,
-  { opts, repo, pr, view, branch, note }: RebaseInput,
-) {
+  wt: string,
+  baseRef: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const r = await git(wt, ["fetch", "--quiet", "origin", baseRef]);
+    if (r.code === 0) return;
+    if (attempt < 3 && FETCH_LOCK_ERR.test(r.stderr)) {
+      await deps.sleep(500);
+      continue;
+    }
+    throw new Error(`git fetch --quiet origin ${baseRef}: ${firstLine(r.stderr)}`);
+  }
+}
+
+// Rebases the unit's own branch in its worktree when the change stays what was reviewed
+// and pushes it, flushing the `Pushed:` line immediately before CI wait begins.
+async function rebaseAndPushInWorktree(
+  deps: Deps,
+  { opts, repo, pr, view, branch, skipEmptyCheckGuard, note }: RebaseInput,
+): Promise<RebasePushed> {
   const iterate = (why: string) => new Stop("iterate", why);
   if (opts.stack) throw iterate("a stack layer is rebased by its unit");
   const foreign = await notOwned(deps, opts, view, branch);
@@ -510,7 +773,7 @@ async function rebaseInWorktree(
   if (!opts.worktree) {
     throw iterate("no --worktree given for the unit's worktree");
   }
-  if (!(await listChecks(deps.gh, repo, pr)).length) {
+  if (!skipEmptyCheckGuard && !(await listChecks(deps.gh, repo, pr)).length) {
     throw iterate("the PR has no checks to run on a rebased head");
   }
   const wt = opts.worktree;
@@ -534,7 +797,7 @@ async function rebaseInWorktree(
   ];
   const base = `origin/${view.baseRefName}`;
 
-  await gitOut(wt, ["fetch", "--quiet", "origin", view.baseRefName]);
+  await gitFetchWithRetry(deps, wt, view.baseRefName);
   const forkPoint = await gitOut(wt, ["merge-base", old, base]);
   const before = changeOf(await gitOut(wt, diffArgs(forkPoint, old)));
 
@@ -570,14 +833,54 @@ async function rebaseInWorktree(
     await gitOut(wt, ["reset", "--quiet", "--hard", old]);
     throw iterate(`the push was refused: ${firstLine(push.stderr)}`);
   }
-  note(
-    `Pushed: ${short(old)} → ${short(head)}, rebased onto ${
-      short(baseSha)
-    } with the same change`,
-  );
+  const pushLine = `Pushed: ${short(old)} → ${short(head)}, rebased onto ${
+    short(baseSha)
+  } with the same change`;
+  note(pushLine);
+  deps.onPush?.(pushLine);
+  await appendMergeEvent(opts.ledger, {
+    ts: deps.now(),
+    unit: opts.unit,
+    pr,
+    event: "rebased_pushed",
+    detail: `${short(old)}->${short(head)}`,
+  });
+  return { head, old, baseSha };
+}
 
+async function waitRebasedChecks(
+  deps: Deps,
+  opts: Options,
+  repo: string,
+  pr: number,
+  pushed: RebasePushed,
+  unlocked: boolean,
+): Promise<void> {
+  const iterate = (why: string) => new Stop("iterate", why);
   const wf = deps.workflows ? await deps.workflows(repo) : undefined;
-  const checks = await settledChecks(deps, repo, pr, head, old, wf);
+  await appendMergeEvent(opts.ledger, {
+    ts: deps.now(),
+    unit: opts.unit,
+    pr,
+    event: "ci_wait_start",
+    detail: `rebased ${short(pushed.head)}`,
+  });
+  const checks = await settledChecks(
+    deps,
+    repo,
+    pr,
+    pushed.head,
+    pushed.old,
+    wf,
+    unlocked,
+  );
+  await appendMergeEvent(opts.ledger, {
+    ts: deps.now(),
+    unit: opts.unit,
+    pr,
+    event: "ci_settled",
+    detail: Array.isArray(checks) ? `n=${checks.length}` : checks,
+  });
   if (checks === "none") throw iterate("no checks ran on the rebased head");
   if (checks === "moved") {
     throw iterate("the PR's head moved again after the rebased push");
@@ -591,12 +894,11 @@ async function rebaseInWorktree(
   }
 
   await editLedger(opts.ledger, opts.unit, {
-    set: { Review: `PASS at ${head}`, "ALL_PASS head": head },
-    appendVerified: `rebased by the controller ${short(old)} → ${
-      short(head)
-    } onto ${short(baseSha)}, same change, checks passed`,
+    set: { Review: `PASS at ${pushed.head}`, "ALL_PASS head": pushed.head },
+    appendVerified: `rebased by the controller ${short(pushed.old)} → ${
+      short(pushed.head)
+    } onto ${short(pushed.baseSha)}, same change, checks passed`,
   });
-  return head;
 }
 
 // ---- merge -------------------------------------------------------------
@@ -675,7 +977,19 @@ async function mergeOnce(
         `gh stack merge would act on ${here}, not ${repo}`,
       );
     }
-    return deps.gh(args, { cwd: opts.cwd });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const r = await deps.gh(args, { cwd: opts.cwd });
+      if (
+        r.code === 8 ||
+        (r.code !== 0 && /stack file locked/i.test(r.stderr + r.stdout))
+      ) {
+        if (attempt < 3) {
+          await deps.sleep(5 * SECOND);
+          continue;
+        }
+      }
+      return r;
+    }
   }
   // From outside the repository, so --delete-branch removes only the remote branch: the
   // local one is checked out in the unit's worktree, where gh cannot delete it.
@@ -888,13 +1202,20 @@ async function harvestMergedRows(
       });
       lines.push(`Harvested: unit ${unit} done (${summary})`);
     } else {
-      failed = true;
-      await editLedger(ledgerPath, unit, {
-        set: { State: "merged" },
-        appendVerified: `runs on ${short(sha)}: ${summary}`,
-      });
-      for (const r of bad) {
-        lines.push(`Failed (unit ${unit}): ${r.workflowName} ${r.url}`);
+      const verified = cell(row, "Verified by");
+      const entry = `runs on ${short(sha)}: ${summary}`;
+      // Skip re-reporting a failure already recorded on an earlier harvest so one failed
+      // post-merge run does not turn every subsequent PR merge into RESULT: merged.
+      const alreadyReported = verified.includes(entry);
+      if (!alreadyReported) {
+        failed = true;
+        await editLedger(ledgerPath, unit, {
+          set: { State: "merged" },
+          appendVerified: entry,
+        });
+        for (const r of bad) {
+          lines.push(`Failed (unit ${unit}): ${r.workflowName} ${r.url}`);
+        }
       }
     }
   }
@@ -983,259 +1304,492 @@ export async function verifyMerged(
   }
 }
 
+const MAX_REBASES = 3;
+
 export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
   const lines: string[] = [];
+  const lockRoot = lockRootOf(deps);
+  const unitLockDir = join(
+    lockRoot,
+    `unit-${shortHash(opts.ledger)}-${opts.unit}.lockdir`,
+  );
   try {
-    const conditions = readConditions(
-      findUnitsRow(await readFile(opts.ledger, "utf8"), opts.unit),
-    );
-    const { pr } = conditions;
-    if (
-      opts.repo && conditions.prRepo &&
-      opts.repo.toLowerCase() !== conditions.prRepo.toLowerCase()
-    ) {
-      throw new Stop(
-        "refused",
-        `the PR cell is in ${conditions.prRepo}, not ${opts.repo}`,
-      );
-    }
-    const repo = opts.repo ?? conditions.prRepo ??
-      (await ghJson<{ nameWithOwner: string }>(deps, [
-        "repo",
-        "view",
-        "--json",
-        "nameWithOwner",
-      ]))
-        .nameWithOwner;
-
-    const covered = (view: PrView) => {
-      for (
-        const [label, sha] of [
-          ["Review head", conditions.reviewHead],
-          ["ALL_PASS head", conditions.allPassHead],
-        ] as const
-      ) {
-        if (sha && !sameSha(sha, view.headRefOid)) {
+    const outcome = await withDirLock<Outcome>(
+      unitLockDir,
+      {
+        timeoutMs: 0,
+        staleMs: 30 * SECOND,
+        heartbeatMs: 2 * SECOND,
+        nonBlocking: true,
+        meta: { ledger: opts.ledger, unit: opts.unit },
+      },
+      async () => {
+        const conditions = readConditions(
+          findUnitsRow(await readFile(opts.ledger, "utf8"), opts.unit),
+        );
+        const { pr } = conditions;
+        if (
+          opts.repo && conditions.prRepo &&
+          opts.repo.toLowerCase() !== conditions.prRepo.toLowerCase()
+        ) {
           throw new Stop(
             "refused",
-            `${label} ${short(sha)} is not the PR's head ${
-              short(view.headRefOid)
-            }`,
+            `the PR cell is in ${conditions.prRepo}, not ${opts.repo}`,
           );
         }
-      }
-    };
+        const repo = opts.repo ?? conditions.prRepo ??
+          (await ghJson<{ nameWithOwner: string }>(deps, [
+            "repo",
+            "view",
+            "--json",
+            "nameWithOwner",
+          ]))
+            .nameWithOwner;
 
-    let view = await viewPr(deps, repo, pr);
-    if (view.state === "CLOSED") throw new Stop("refused", `#${pr} is closed`);
-    covered(view);
-    if (view.state === "OPEN") {
-      // A base changed after the review would take the reviewed head somewhere else.
-      const trunk = (await ghJson<{ defaultBranchRef: { name: string } }>(
-        deps,
-        ["repo", "view", repo, "--json", "defaultBranchRef"],
-      )).defaultBranchRef.name;
-      if (opts.stack && opts.base && opts.base !== trunk) {
-        throw new Stop(
-          "refused",
-          "a stack merges from its bottom layer, which targets the default branch",
-        );
-      }
-      const base = opts.base ?? trunk;
-      if (view.baseRefName !== base) {
-        throw new Stop(
-          "refused",
-          `the PR targets ${view.baseRefName}, not ${base}${
-            opts.base ? "" : " (pass --base for another branch)"
-          }`,
-        );
-      }
-      const head = view.headRefOid;
-      view = await waitMergeable(deps, repo, pr);
-      samePr(view, { head, base }, "while waiting");
-      if (opts.deleteBranch) {
-        const foreign = await notOwned(deps, opts, view, conditions.branch);
-        if (foreign) {
-          throw new Stop("refused", `--delete-branch: ${foreign}`);
+        const covered = (view: PrView, reviewHead: string, allPassHead: string | null) => {
+          for (
+            const [label, sha] of [
+              ["Review head", reviewHead],
+              ["ALL_PASS head", allPassHead],
+            ] as const
+          ) {
+            if (sha && !sameSha(sha, view.headRefOid)) {
+              throw new Stop(
+                "refused",
+                `${label} ${short(sha)} is not the PR's head ${
+                  short(view.headRefOid)
+                }`,
+              );
+            }
+          }
+        };
+
+        let view = await viewPr(deps, repo, pr);
+        if (view.state === "CLOSED") throw new Stop("refused", `#${pr} is closed`);
+        covered(view, conditions.reviewHead, conditions.allPassHead);
+
+        if (view.state === "OPEN") {
+          // A base changed after the review would take the reviewed head somewhere else.
+          const trunk = (await ghJson<{ defaultBranchRef: { name: string } }>(
+            deps,
+            ["repo", "view", repo, "--json", "defaultBranchRef"],
+          )).defaultBranchRef.name;
+          if (opts.stack && opts.base && opts.base !== trunk) {
+            throw new Stop(
+              "refused",
+              "a stack merges from its bottom layer, which targets the default branch",
+            );
+          }
+          const base = opts.base ?? trunk;
+          if (view.baseRefName !== base) {
+            if (opts.base && opts.base !== trunk && view.baseRefName === trunk) {
+              throw new Stop(
+                "iterate",
+                `the PR's base moved from ${base} to ${trunk} after the parent layer merged`,
+              );
+            }
+            throw new Stop(
+              "refused",
+              `the PR targets ${view.baseRefName}, not ${base}${
+                opts.base ? "" : " (pass --base for another branch)"
+              }`,
+            );
+          }
+          const head = view.headRefOid;
+          view = await waitMergeable(deps, repo, pr);
+          samePr(view, { head, base }, "while waiting");
+          if (opts.deleteBranch) {
+            const foreign = await notOwned(deps, opts, view, conditions.branch);
+            if (foreign) {
+              throw new Stop("refused", `--delete-branch: ${foreign}`);
+            }
+          }
+
+          let pinned = head;
+          const wf = deps.workflows ? await deps.workflows(repo) : undefined;
+
+          // Phase 1 (unlocked): wait for checks in parallel without holding the merge lock.
+          // Already-DIRTY PRs skip initial CI wait so they rebase onto main before burning CI.
+          if (view.mergeStateStatus !== "DIRTY") {
+            if (conditions.deferredCi) {
+              await appendMergeEvent(opts.ledger, {
+                ts: deps.now(),
+                unit: opts.unit,
+                pr,
+                event: "ci_wait_start",
+                detail: short(head),
+              });
+              const settled = await settledChecks(
+                deps,
+                repo,
+                pr,
+                head,
+                undefined,
+                wf,
+                true,
+              );
+              await appendMergeEvent(opts.ledger, {
+                ts: deps.now(),
+                unit: opts.unit,
+                pr,
+                event: "ci_settled",
+                detail: Array.isArray(settled) ? `n=${settled.length}` : settled,
+              });
+              view = await viewPr(deps, repo, pr);
+              samePr(view, { head, base }, "while waiting");
+              if (settled === "none") {
+                throw new Stop("refused", "no checks appeared for deferred CI");
+              }
+              if (settled === "moved") {
+                throw new Stop("refused", "the PR's head moved while waiting");
+              }
+              if (settled === "timeout") {
+                throw new Stop("iterate", "the PR's checks did not finish");
+              }
+              if (failing(settled).length) {
+                throw new Stop(
+                  "iterate",
+                  `checks failed: ${failing(settled).join(", ")}`,
+                );
+              }
+              if (view.reviewDecision === "CHANGES_REQUESTED") {
+                throw new Stop("iterate", "PR has CHANGES_REQUESTED review");
+              }
+              await editLedger(opts.ledger, opts.unit, {
+                set: { "ALL_PASS head": head },
+                appendVerified: `deferred checks passed at ${short(head)}`,
+              });
+            } else {
+              const checks = await listChecks(deps.gh, repo, pr);
+              if (pending(checks).length) {
+                await appendMergeEvent(opts.ledger, {
+                  ts: deps.now(),
+                  unit: opts.unit,
+                  pr,
+                  event: "ci_wait_start",
+                  detail: short(head),
+                });
+                const settled = await settledChecks(
+                  deps,
+                  repo,
+                  pr,
+                  head,
+                  undefined,
+                  wf,
+                  true,
+                );
+                await appendMergeEvent(opts.ledger, {
+                  ts: deps.now(),
+                  unit: opts.unit,
+                  pr,
+                  event: "ci_settled",
+                  detail: Array.isArray(settled)
+                    ? `n=${settled.length}`
+                    : settled,
+                });
+                view = await viewPr(deps, repo, pr);
+                samePr(view, { head, base }, "while waiting");
+                if (settled === "none" || settled === "moved") {
+                  throw new Stop(
+                    "refused",
+                    "the PR's head moved or its checks disappeared while waiting",
+                  );
+                }
+                if (settled === "timeout") {
+                  throw new Stop("refused", "the PR's checks did not finish");
+                }
+                if (failing(settled).length) {
+                  throw new Stop(
+                    "refused",
+                    `checks failed: ${failing(settled).join(", ")}`,
+                  );
+                }
+              } else if (failing(checks).length) {
+                throw new Stop(
+                  "refused",
+                  `checks failed: ${failing(checks).join(", ")}`,
+                );
+              }
+            }
+          }
+
+          // Phase 2 (per-repo merge lock): narrow critical section covering only final
+          // validation, rebase if needed, gh pr merge, and writing State: merged.
+          const readyAt = deps.now();
+          let rebaseCount = 0;
+          let priority = 1;
+          for (;;) {
+            await appendMergeEvent(opts.ledger, {
+              ts: deps.now(),
+              unit: opts.unit,
+              pr,
+              event: "lock_wait_start",
+            });
+            let pendingUnlockedRebase: RebasePushed | null = null;
+            const lockedView = await withMergeLock<PrView | null>(
+              lockRoot,
+              repo,
+              { unit: opts.unit, priority, readyAt },
+              async () => {
+                await appendMergeEvent(opts.ledger, {
+                  ts: deps.now(),
+                  unit: opts.unit,
+                  pr,
+                  event: "lock_acquired",
+                });
+                try {
+                  // Re-validate ledger state under lock so a unit parked during CI wait never merges.
+                  const freshRow = findUnitsRow(
+                    await readFile(opts.ledger, "utf8"),
+                    opts.unit,
+                  );
+                  const stateAt = freshRow.header.indexOf("state");
+                  const freshState = stateAt >= 0
+                    ? (freshRow.cells[stateAt] ?? "").trim()
+                    : "";
+                  if (freshState === "parked") {
+                    throw new Stop(
+                      "refused",
+                      "the unit was parked while waiting to merge",
+                    );
+                  }
+                  const freshCond = readConditions(freshRow);
+                  view = await viewPr(deps, repo, pr);
+                  if (view.state === "MERGED") return view;
+                  if (view.state === "CLOSED") {
+                    throw new Stop("refused", `#${pr} is closed`);
+                  }
+                  samePr(view, { head: pinned, base }, "before the merge");
+                  covered(view, freshCond.reviewHead, freshCond.allPassHead);
+                  if (view.mergeStateStatus === "UNKNOWN") {
+                    view = await waitMergeable(deps, repo, pr);
+                    samePr(view, { head: pinned, base }, "while waiting");
+                  }
+                  if (view.reviewDecision === "CHANGES_REQUESTED") {
+                    throw new Stop("iterate", "PR has CHANGES_REQUESTED review");
+                  }
+                  const strict = await isStrictUpToDate(lockRoot, repo);
+                  if (view.mergeStateStatus === "DIRTY") {
+                    if (rebaseCount >= MAX_REBASES) {
+                      throw new Stop(
+                        "iterate",
+                        `PR stayed DIRTY after ${MAX_REBASES} rebases`,
+                      );
+                    }
+                    const pushed = await rebaseAndPushInWorktree(deps, {
+                      opts,
+                      repo,
+                      pr,
+                      view,
+                      branch: conditions.branch,
+                      skipEmptyCheckGuard: Boolean(
+                        conditions.deferredCi && wf?.matchedRepo,
+                      ),
+                      note: (line) => lines.push(line),
+                    });
+                    pinned = pushed.head;
+                    rebaseCount++;
+                    if (!strict) {
+                      pendingUnlockedRebase = pushed;
+                      return null;
+                    }
+                    await waitRebasedChecks(deps, opts, repo, pr, pushed, false);
+                    view = await viewPr(deps, repo, pr);
+                    samePr(view, { head: pinned, base }, "after rebase");
+                    if (view.reviewDecision === "CHANGES_REQUESTED") {
+                      throw new Stop("iterate", "PR has CHANGES_REQUESTED review");
+                    }
+                  }
+
+                  let merged = await mergeOnce(deps, opts, repo, pr, {
+                    head: pinned,
+                    base,
+                  });
+                  if (
+                    merged.code !== 0 &&
+                    outOfDate(merged.stderr + merged.stdout)
+                  ) {
+                    if (rebaseCount >= MAX_REBASES) {
+                      throw new Stop(
+                        "iterate",
+                        `PR stayed out of date after ${MAX_REBASES} rebases`,
+                      );
+                    }
+                    await markStrictUpToDate(lockRoot, repo);
+                    const pushed = await rebaseAndPushInWorktree(deps, {
+                      opts,
+                      repo,
+                      pr,
+                      view,
+                      branch: conditions.branch,
+                      skipEmptyCheckGuard: Boolean(
+                        conditions.deferredCi && wf?.matchedRepo,
+                      ),
+                      note: (line) => lines.push(line),
+                    });
+                    pinned = pushed.head;
+                    rebaseCount++;
+                    // Hold lock across rebased CI once strict up-to-date is detected so parallel
+                    // PRs do not all rebase onto the same base and cause an O(N^2) CI storm.
+                    await waitRebasedChecks(deps, opts, repo, pr, pushed, false);
+                    view = await viewPr(deps, repo, pr);
+                    samePr(view, { head: pinned, base }, "after rebase");
+                    if (view.reviewDecision === "CHANGES_REQUESTED") {
+                      throw new Stop("iterate", "PR has CHANGES_REQUESTED review");
+                    }
+                    merged = await mergeOnce(deps, opts, repo, pr, {
+                      head: pinned,
+                      base,
+                    });
+                  }
+                  // A lost response can hide a merge that happened, so a failure counts only once
+                  // GitHub shows the PR still open.
+                  if (
+                    merged.code !== 0 &&
+                    (await viewPr(deps, repo, pr)).state !== "MERGED"
+                  ) {
+                    throw new Stop(
+                      "refused",
+                      `the merge failed: ${
+                        firstLine(merged.stderr || merged.stdout)
+                      }`,
+                    );
+                  }
+                  view = (await until(deps, LIMITS.mergeable, async () => {
+                    const v = await viewPr(deps, repo, pr);
+                    return v.state === "MERGED" && v.mergeCommit ? v : undefined;
+                  })) ?? (await viewPr(deps, repo, pr));
+                  if (view.state !== "MERGED") {
+                    throw new Error(
+                      `the merge command succeeded but #${pr} is ${view.state}`,
+                    );
+                  }
+                  if (view.headRefOid !== pinned || view.baseRefName !== base) {
+                    throw new Error(
+                      `#${pr} was merged at ${
+                        short(view.headRefOid)
+                      } into ${view.baseRefName}, not at the checked ${
+                        short(pinned)
+                      } into ${base}`,
+                    );
+                  }
+                  const sha = view.mergeCommit?.oid;
+                  if (!sha) {
+                    throw new Error(`#${pr} is merged but has no merge commit`);
+                  }
+                  await editLedger(opts.ledger, opts.unit, {
+                    set: { State: "merged" },
+                    appendVerified: `merged ${short(sha)}`,
+                  });
+                  await appendMergeEvent(opts.ledger, {
+                    ts: deps.now(),
+                    unit: opts.unit,
+                    pr,
+                    event: "merged",
+                    detail: short(sha),
+                  });
+                  return view;
+                } finally {
+                  await appendMergeEvent(opts.ledger, {
+                    ts: deps.now(),
+                    unit: opts.unit,
+                    pr,
+                    event: "lock_released",
+                  });
+                }
+              },
+            );
+            if (pendingUnlockedRebase) {
+              await waitRebasedChecks(
+                deps,
+                opts,
+                repo,
+                pr,
+                pendingUnlockedRebase,
+                true,
+              );
+              priority = 0;
+              continue;
+            }
+            if (lockedView) view = lockedView;
+            break;
+          }
+        } else {
+          const sha = view.mergeCommit?.oid;
+          if (!sha) throw new Error(`#${pr} is merged but has no merge commit`);
+          await editLedger(opts.ledger, opts.unit, {
+            set: { State: "merged" },
+            appendVerified: `merged ${short(sha)}`,
+          });
         }
-      }
-      let pinned = head;
-      const rebase = async () => {
-        pinned = await rebaseInWorktree(deps, {
-          opts,
-          repo,
-          pr,
-          view,
-          branch: conditions.branch,
-          note: (line) => lines.push(line),
-        });
-      };
-      if (view.mergeStateStatus === "DIRTY") {
-        await rebase();
-      } else if (conditions.deferredCi) {
-        // Deferred CI must wait for checks to appear even when listChecks starts empty,
-        // so a fast controller hand-off cannot merge before workflows register.
+
+        const sha = view.mergeCommit?.oid;
+        if (!sha) throw new Error(`#${pr} is merged but has no merge commit`);
+        lines.unshift(`PR: #${pr} merged as ${short(sha)}`);
+
+        // Phase 3 (unlocked): harvest prior rows under a non-blocking try-lock, or wait on --surface.
+        if (opts.noWait && !opts.surface) {
+          const harvestLock = join(
+            lockRoot,
+            `harvest-${shortHash(opts.ledger)}.lockdir`,
+          );
+          const harvest = await withDirLock(
+            harvestLock,
+            {
+              timeoutMs: 0,
+              staleMs: 2 * MINUTE,
+              heartbeatMs: 2 * SECOND,
+              nonBlocking: true,
+              meta: { unit: opts.unit },
+            },
+            () => harvestMergedRows(deps, opts.ledger, opts.unit, repo),
+          );
+          if (harvest) lines.push(...harvest.lines);
+          lines.push(
+            `Ledger: unit ${opts.unit} merged (post-merge runs deferred to --verify)`,
+          );
+          return { result: harvest?.failed ? "merged" : "landed", lines };
+        }
+
         const wf = deps.workflows ? await deps.workflows(repo) : undefined;
-        const settled = await settledChecks(
+        const { runs, finished, coveredBy } = await runsOn(
           deps,
           repo,
-          pr,
-          head,
-          undefined,
+          sha,
+          view.baseRefName,
           wf,
         );
-        view = await viewPr(deps, repo, pr);
-        samePr(view, { head, base }, "while waiting");
-        if (settled === "none") {
-          throw new Stop("refused", "no checks appeared for deferred CI");
-        }
-        if (settled === "moved") {
-          throw new Stop("refused", "the PR's head moved while waiting");
-        }
-        if (settled === "timeout") {
-          throw new Stop("iterate", "the PR's checks did not finish");
-        }
-        if (failing(settled).length) {
-          throw new Stop(
-            "iterate",
-            `checks failed: ${failing(settled).join(", ")}`,
-          );
-        }
-        if (view.reviewDecision === "CHANGES_REQUESTED") {
-          throw new Stop("iterate", "PR has CHANGES_REQUESTED review");
-        }
+        const { summary, bad } = summarizeRuns(runs, coveredBy);
+        lines.push(
+          `Runs on ${short(sha)}: ${summary}${
+            finished ? "" : " (still running at the limit)"
+          }`,
+        );
+        for (const r of bad) lines.push(`Failed: ${r.workflowName} ${r.url}`);
+        const done = finished && !bad.length && !opts.surface;
         await editLedger(opts.ledger, opts.unit, {
-          set: { "ALL_PASS head": head },
-          appendVerified: `deferred checks passed at ${short(head)}`,
+          set: { State: done ? "done" : "merged" },
+          appendVerified: `runs on ${short(sha)}: ${summary}`,
         });
-      } else {
-        const checks = await listChecks(deps.gh, repo, pr);
-        if (pending(checks).length) {
-          const wf = deps.workflows ? await deps.workflows(repo) : undefined;
-          const settled = await settledChecks(
-            deps,
-            repo,
-            pr,
-            head,
-            undefined,
-            wf,
-          );
-          samePr(await viewPr(deps, repo, pr), { head, base }, "while waiting");
-          if (settled === "none" || settled === "moved") {
-            throw new Stop(
-              "refused",
-              "the PR's head moved or its checks disappeared while waiting",
-            );
-          }
-          if (settled === "timeout") {
-            throw new Stop("refused", "the PR's checks did not finish");
-          }
-          if (failing(settled).length) {
-            throw new Stop(
-              "refused",
-              `checks failed: ${failing(settled).join(", ")}`,
-            );
-          }
-        } else if (failing(checks).length) {
-          throw new Stop(
-            "refused",
-            `checks failed: ${failing(checks).join(", ")}`,
-          );
-        }
-      }
-      let merged = await mergeOnce(deps, opts, repo, pr, {
-        head: pinned,
-        base,
-      });
-      if (
-        merged.code !== 0 && pinned === head &&
-        outOfDate(merged.stderr + merged.stdout)
-      ) {
-        await rebase();
-        merged = await mergeOnce(deps, opts, repo, pr, { head: pinned, base });
-      }
-      // A lost response can hide a merge that happened, so a failure counts only once
-      // GitHub shows the PR still open.
-      if (
-        merged.code !== 0 && (await viewPr(deps, repo, pr)).state !== "MERGED"
-      ) {
-        throw new Stop(
-          "refused",
-          `the merge failed: ${firstLine(merged.stderr || merged.stdout)}`,
+        lines.push(
+          done
+            ? `Ledger: unit ${opts.unit} done`
+            : `Ledger: unit ${opts.unit} merged; ${
+              opts.surface && finished && !bad.length
+                ? "check the page or artifact, then mark it done"
+                : "look at the runs before marking it done"
+            }`,
         );
-      }
-      view = (await until(deps, LIMITS.mergeable, async () => {
-        const v = await viewPr(deps, repo, pr);
-        return v.state === "MERGED" && v.mergeCommit ? v : undefined;
-      })) ?? (await viewPr(deps, repo, pr));
-      if (view.state !== "MERGED") {
-        throw new Error(
-          `the merge command succeeded but #${pr} is ${view.state}`,
-        );
-      }
-      if (view.headRefOid !== pinned || view.baseRefName !== base) {
-        throw new Error(
-          `#${pr} was merged at ${
-            short(view.headRefOid)
-          } into ${view.baseRefName}, not at the checked ${
-            short(pinned)
-          } into ${base}`,
-        );
-      }
-    }
-
-    const sha = view.mergeCommit?.oid;
-    if (!sha) throw new Error(`#${pr} is merged but has no merge commit`);
-    lines.unshift(`PR: #${pr} merged as ${short(sha)}`);
-    await editLedger(opts.ledger, opts.unit, {
-      set: { State: "merged" },
-      appendVerified: `merged ${short(sha)}`,
-    });
-
-    if (opts.noWait && !opts.surface) {
-      const harvest = await harvestMergedRows(
-        deps,
-        opts.ledger,
-        opts.unit,
-        repo,
+        return { result: done ? "done" : "merged", lines };
+      },
+    );
+    if (outcome === null) {
+      throw new Stop(
+        "refused",
+        `another merge-pr.ts is already running for unit ${opts.unit}`,
       );
-      lines.push(...harvest.lines);
-      lines.push(
-        `Ledger: unit ${opts.unit} merged (post-merge runs deferred to --verify)`,
-      );
-      return { result: harvest.failed ? "merged" : "landed", lines };
     }
-
-    const wf = deps.workflows ? await deps.workflows(repo) : undefined;
-    const { runs, finished, coveredBy } = await runsOn(
-      deps,
-      repo,
-      sha,
-      view.baseRefName,
-      wf,
-    );
-    const { summary, bad } = summarizeRuns(runs, coveredBy);
-    lines.push(
-      `Runs on ${short(sha)}: ${summary}${
-        finished ? "" : " (still running at the limit)"
-      }`,
-    );
-    for (const r of bad) lines.push(`Failed: ${r.workflowName} ${r.url}`);
-    const done = finished && !bad.length && !opts.surface;
-    await editLedger(opts.ledger, opts.unit, {
-      set: { State: done ? "done" : "merged" },
-      appendVerified: `runs on ${short(sha)}: ${summary}`,
-    });
-    lines.push(
-      done
-        ? `Ledger: unit ${opts.unit} done`
-        : `Ledger: unit ${opts.unit} merged; ${
-          opts.surface && finished && !bad.length
-            ? "check the page or artifact, then mark it done"
-            : "look at the runs before marking it done"
-        }`,
-    );
-    return { result: done ? "done" : "merged", lines };
+    return outcome;
   } catch (e) {
     if (e instanceof Stop) {
       return { result: e.result, lines: [...lines, `Why: ${e.message}`] };
@@ -1292,6 +1846,10 @@ async function main() {
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
     workflows: (repo) => inspectLocalWorkflows(process.cwd(), repo),
+    onPush: (line) => {
+      process.stderr.write(`${line}\n`);
+    },
+    random: () => Math.random(),
   };
   if (values.verify) {
     if (!values.ledger) {

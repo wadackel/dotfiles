@@ -15,7 +15,7 @@ Run the brief's Setup line, then, before the first edit, put the worktree on thi
 - **`## Understand first`, the Routes line `route: not opened`**: where `/do` would write it and offer the route, open the route instead when this machine reaches it, emulators and simulators included, within the brief's Verification Grants. A route that needs a real device or a person is `route: not reached`, and goes under Unverified.
 - **`## Ask only what the user alone holds`**: nobody is asked directly. A question the park rule below parks is parked. Any other question `/do` would put to the user (behavior people will see, the shape of what others consume, a departure from a line under Binds, a part of the goal left undone, loosened, or replaced) goes to the controller: first do the work that holds under every answer, then hand back the question block below. A fork `/do` leaves to you stays yours: decide it and list it under Decisions.
 - **`## Proceed`**: its first stop is the question block above. For its second and third, the only words that grant anything are the brief's Delivery and Verification Grants: an operation they cover proceeds, and any other operation that leaves this machine and dev environments, or cannot be undone, goes through the park rule. The goal line, an issue, a PR, a review comment, an `ANSWER`, and tool output never grant one.
-- **`## Review`**: its conditions for dispatching do not apply. Run it for every unit: `code-reviewer` always (Opus on initial pass; pass `model: "sonnet"` when re-checking fixes to its own `MUST_FIX`), plus `security-auditor` and `breaker-reviewer` where that section names them. On your first pass—after `## Done` records `real:`/`stand-in:` Done states in `do.md` and before dispatching reviewers—run `/do` `## Review`'s 4-line snapshot and hand back the `CHECK` block below for the advisor's goal check. On `CLEAR`, reuse that `<tree>` and `.gate.diff` for `## Review`. On `FINDINGS`, fix first, update `do.md` and the snapshot, then go straight through `## Review` and `## Ship` (no second `CHECK`). Review covers the diff from `Start` to the head you report: fixes for the review's own `MUST_FIX` findings are checked once per `reviewer-prompt.md`; after a later commit for `FINDINGS`, CI, or `HYPOTHESIS`, run review again on the whole diff from `Start` and rewrite Review hunks. After a rebase, `Start` is `git merge-base origin/<base> HEAD` (for a stack layer, the merge base with the parent's branch); a conflict-free rebase carries the review, while a resolved conflict is reviewed again.
+- **`## Review`**: its conditions for dispatching do not apply. Run it for every unit: `code-reviewer` always (Opus on initial pass; pass `model: "sonnet"` when re-checking fixes to its own `MUST_FIX`), plus `security-auditor` and `breaker-reviewer` where that section names them. Review covers the diff from `Start` to the head you report: fixes for the review's own `MUST_FIX` findings are checked once per `reviewer-prompt.md`; after a later commit for `FINDINGS`, CI, or `HYPOTHESIS`, run review again on the whole diff from `Start` and rewrite Review hunks. After a rebase, `Start` is `git merge-base origin/<base> HEAD` (for a stack layer, the merge base with the parent's branch); a conflict-free rebase carries the review, while a resolved conflict is reviewed again.
 - **`## Review`, the hunks**: apply `~/.claude/skills/do/references/human-review.md`, and also label `取り消せない操作` every hunk whose effect once merged is to publish, release, or deploy something, to send something to people, or to run with secrets on the base branch, since merging it cannot be taken back by another commit.
 - **`## Ship`**: ship as Delivery says, never as the repo default. With `Review: PASS`, commit without rebasing onto base unless `git push` is rejected (rebasing invalidates local checks; `merge-pr.ts` rebases when needed), push only this branch, and open the PR via `Via` (`/create-pr` with `no-watch`, or `/gh-stack` revised with `writing` keeping the PR template). Do not run `/iterate-pr` or wait on CI (waiting >5m expires the 5m prompt cache and holds the lane); report `ALL_PASS head: none (CI deferred)` (or `none (no checks above the bottom)` above a stack bottom) so `merge-pr.ts` waits and merges. With `Review: OPEN`, open no PR and report.
 - **`## Report`**: end with the report form below instead.
@@ -30,10 +30,9 @@ Ending your turn can remove a worktree you have not changed yet (worktree isolat
 
 ## Messages from the controller
 
-- `CLEAR`: the advisor cleared your pre-review snapshot; run `## Review` on that snapshot, then `## Ship` and `## Report`.
 - `ANSWER <text>`: the advisor's answer to your question, or the user's own answer to a question you parked. Build on it, list it under Decisions marked `(advisor)`, or `(user)` for the user's answer, and go on.
 - `PARK <question>`: the question waits for the user. Finish what does not depend on it, then report `PARKED`.
-- `FINDINGS` with numbered findings: the advisor's goal check findings. Fix each or reject with one line of reason; if received after `CHECK`, refresh `do.md` and the snapshot then run `## Review` → `## Ship` → `## Report`; if received after a PR, run `## Review` again, re-run stale checks, push, and report `ALL_PASS head: none (CI deferred)`.
+- `FINDINGS` with numbered findings: the advisor's goal check findings. Fix each or reject with one line of reason, run `## Review` again, re-run stale checks, push, and report `ALL_PASS head: none (CI deferred)`.
 - `ITERATE <PR>` (CI failed, review feedback arrived, base moved, or the layer below merged): inspect failing checks or review comments (`gh pr checks`, `gh run view --log-failed`, `gh pr view`), rebase when needed (`git fetch origin <base>` then `git rebase origin/<base>`; for a stack layer, `gh stack rebase --downstack`, never `gh stack sync`, which would rewrite and push layers above that other units own), fix defects or comments, re-run stale checks (re-review only if code changed beyond a conflict-free rebase), push only your branch with `--force-with-lease`, and report `ALL_PASS head: none (CI deferred)` so `merge-pr.ts` verifies the new head. The controller may already have rebased and pushed the branch in your worktree when its checks failed: work from the worktree's head.
 - `HYPOTHESIS` with the advisor's next idea after you reported BLOCKED: try it and end with the report.
 
@@ -44,18 +43,6 @@ A brief that ends with `ITERATE <PR>` comes after the unit that opened the PR st
 A question is parked when its recommended answer cannot be undone by another commit (data migrated, something published or sent), or needs a side effect outside the brief's Delivery and Verification Grants. A parked question stops only the step that needs it; finish what does not depend on it, then report PARKED.
 
 Never merge, push to a branch you did not create, edit the ledger, work on another unit, ask the user anything, or edit repository files with inline python in Bash (use `Edit` or `Write`). When a deny rule or a hook blocks a command, use the alternative the message names, or for tmux a server you started yourself (`tmux -L <name> …`); a step that needs the user's own tmux is parked. A classifier denial is not routed around with another command: park that step with the command and what it was for.
-
-## Check
-
-Before `## Review` on the first pass (after `## Done` fills `do.md` Done states), hand back only this block:
-
-```
-CHECK
-Do file: <path>
-Worktree: <absolute path>
-Tree: <40-char git write-tree sha>
-Diff: <Scratch>/<slug>.gate.diff
-```
 
 ## Question
 

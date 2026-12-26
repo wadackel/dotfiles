@@ -104,6 +104,9 @@ type PhaseKey =
   | "findings_rework"
   | "merge_queue_other_merge"
   | "merge_queue_other"
+  | "deferred_ci_wait"
+  | "merge_lock_wait"
+  | "merge_lock_held"
   | "merge_pre_merge"
   | "merge_post_wait"
   | "iterate_rework"
@@ -157,6 +160,7 @@ type ReviewerRecord = {
   verdict: "PASS" | "OPEN_OR_FIX" | "UNKNOWN";
   triggeredCodeEditAfter: boolean;
   isRecheck: boolean;
+  recheckKind?: "fix_recheck" | "post_rework_full_review";
   tokens: TokenTotals;
   model: string;
 };
@@ -274,6 +278,9 @@ const EMPTY_PHASES = (): Record<PhaseKey, number> => ({
   findings_rework: 0,
   merge_queue_other_merge: 0,
   merge_queue_other: 0,
+  deferred_ci_wait: 0,
+  merge_lock_wait: 0,
+  merge_lock_held: 0,
   merge_pre_merge: 0,
   merge_post_wait: 0,
   iterate_rework: 0,
@@ -716,6 +723,7 @@ type CtrlToolCall = {
   notifMs: number | null;
   notifStatus: string | null;
   notifSummary: string | null;
+  notifResult: string | null;
   resultText: string;
   isError: boolean;
 };
@@ -754,6 +762,7 @@ function parseController(ctrlPath: string): ParsedController {
             notifMs: null,
             notifStatus: null,
             notifSummary: null,
+            notifResult: null,
             resultText: "",
             isError: false,
           };
@@ -780,17 +789,52 @@ function parseController(ctrlPath: string): ParsedController {
           const tid = content.match(/<tool-use-id>([^<]+)<\/tool-use-id>/)?.[1];
           const status = content.match(/<status>([^<]+)<\/status>/)?.[1] ?? null;
           const summary = content.match(/<summary>([^<]+)<\/summary>/)?.[1] ?? null;
+          const resBody = content.match(/<result>([\s\S]*?)<\/result>/)?.[1] ?? null;
           if (tid) {
             const call = callsById.get(tid);
             if (call) {
-              call.notifMs = ts;
-              call.notifStatus = status;
-              call.notifSummary = summary;
+              call.notifMs = call.notifMs ?? ts;
+              call.notifStatus = status ?? call.notifStatus;
+              call.notifSummary = summary ?? call.notifSummary;
+              call.notifResult = resBody ?? call.notifResult;
             }
           }
         }
         // Check agent-message
         for (const m of content.matchAll(/<agent-message\s+from="([a-f0-9]+)"[^>]*>([\s\S]*?)(?:<\/agent-message>|$)/g)) {
+          agentMessages.push({
+            from: m[1]!,
+            ts,
+            text: m[2]!.trim(),
+          });
+        }
+      }
+    } else {
+      // Mid-turn absorbed notifications land as queue-operation (enqueue) or attachment (queued_command),
+      // never as type: "user", so parse both <task-notification> and <agent-message> from them too.
+      const extraText =
+        l.type === "queue-operation" && (l as Record<string, unknown>).operation === "enqueue" && typeof (l as Record<string, unknown>).content === "string"
+          ? ((l as Record<string, unknown>).content as string)
+          : l.type === "attachment" && typeof ((l as Record<string, unknown>).attachment as Record<string, unknown> | undefined)?.prompt === "string"
+          ? (((l as Record<string, unknown>).attachment as Record<string, unknown>).prompt as string)
+          : null;
+      if (extraText) {
+        if (extraText.includes("<task-notification>")) {
+          const tid = extraText.match(/<tool-use-id>([^<]+)<\/tool-use-id>/)?.[1];
+          const status = extraText.match(/<status>([^<]+)<\/status>/)?.[1] ?? null;
+          const summary = extraText.match(/<summary>([^<]+)<\/summary>/)?.[1] ?? null;
+          const resBody = extraText.match(/<result>([\s\S]*?)<\/result>/)?.[1] ?? null;
+          if (tid) {
+            const call = callsById.get(tid);
+            if (call) {
+              call.notifMs = call.notifMs ?? ts;
+              call.notifStatus = status ?? call.notifStatus;
+              call.notifSummary = summary ?? call.notifSummary;
+              call.notifResult = resBody ?? call.notifResult;
+            }
+          }
+        }
+        for (const m of extraText.matchAll(/<agent-message\s+from="([a-f0-9]+)"[^>]*>([\s\S]*?)(?:<\/agent-message>|$)/g)) {
           agentMessages.push({
             from: m[1]!,
             ts,
@@ -893,6 +937,21 @@ function parseUnitEvents(jsonlPath: string): {
               text: textOf(b.content),
             });
           }
+        }
+      }
+    } else {
+      const extraText =
+        l.type === "queue-operation" && (l as Record<string, unknown>).operation === "enqueue" && typeof (l as Record<string, unknown>).content === "string"
+          ? ((l as Record<string, unknown>).content as string)
+          : l.type === "attachment" && typeof ((l as Record<string, unknown>).attachment as Record<string, unknown> | undefined)?.prompt === "string"
+          ? (((l as Record<string, unknown>).attachment as Record<string, unknown>).prompt as string)
+          : null;
+      if (extraText) {
+        if (extraText.includes("<agent-message")) {
+          const from = extraText.match(/<agent-message\s+from="([a-f0-9]+)"/)?.[1];
+          events.push({ ts, kind: "reviewer_msg", fromAgent: from, text: extraText });
+        } else if (extraText.includes("<task-notification>") || extraText.includes("[SYSTEM NOTIFICATION")) {
+          events.push({ ts, kind: "bg_notif", text: extraText });
         }
       }
     }
@@ -1243,12 +1302,41 @@ async function main() {
 
     const mergeCallsByUnit = new Map<string, { startMs: number; endMs: number; exitCode: number | null; summary: string }[]>();
     const allRunMergeSpans: { unitNum: string; startMs: number; endMs: number }[] = [];
+    // Parse durable sibling sidecar (<ledger>.merge-events.jsonl) when written by parallel merge-pr.ts
+    type SidecarMergeEvent = { ts: number; unit: string; pr: number; event: string; detail?: string };
+    const sidecarPath = `${ledgerPath}.merge-events.jsonl`;
+    const sidecarByUnit = new Map<string, SidecarMergeEvent[]>();
+    const sidecarLockSpans: { unitNum: string; startMs: number; endMs: number }[] = [];
+    if (existsSync(sidecarPath)) {
+      const openLockByUnit = new Map<string, number>();
+      for (const rawLine of readFileSync(sidecarPath, "utf8").split("\n")) {
+        if (!rawLine.trim()) continue;
+        try {
+          const ev = JSON.parse(rawLine) as SidecarMergeEvent;
+          if (!ev || typeof ev.ts !== "number" || !ev.unit || !ev.event) continue;
+          const list = sidecarByUnit.get(ev.unit) ?? [];
+          list.push(ev);
+          sidecarByUnit.set(ev.unit, list);
+          if (ev.event === "lock_acquired") {
+            openLockByUnit.set(ev.unit, ev.ts);
+          } else if (ev.event === "lock_released") {
+            const start = openLockByUnit.get(ev.unit);
+            if (start !== undefined && ev.ts >= start) {
+              sidecarLockSpans.push({ unitNum: ev.unit, startMs: start, endMs: ev.ts });
+            }
+            openLockByUnit.delete(ev.unit);
+          }
+        } catch {
+          // Ignore partial trailing JSONL line from a killed process.
+        }
+      }
+    }
     let cleanupMs = 0;
 
     for (const tc of ctrl.toolCalls) {
       if (tc.name !== "Bash") continue;
       const cmd = String(tc.input.command ?? "");
-      if (cmd.includes("merge-pr.ts")) {
+      if (cmd.includes("merge-pr.ts") && !cmd.includes("--wait-only")) {
         const matchesLedger =
           cmd.includes(ledgerFileName) ||
           [...runUnitAgentIds].some((aid) => cmd.includes(aid)) ||
@@ -1338,14 +1426,20 @@ async function main() {
       const unitMatch = msg.match(/\bUnit\s+#?(\d+)\b/i) ?? msg.match(/-u(\d+)\b/);
       const unitNum = unitMatch ? unitMatch[1]! : null;
       let kind: AdvisorCallRecord["kind"] = "other";
-      if (/Closing\s+check|pre-review|CHECK\b/i.test(msg)) {
+      const header = msg.match(/^\s*Consultation:\s*([^\n.]+)/i)?.[1] ?? "";
+      if (/^Final\s+check\b/i.test(header) || (!header && /\bFinal\s+check\b/i.test(msg))) {
+        kind = "final";
+      } else if (/^Contract\b/i.test(header) || (!header && /\bContract\b/i.test(msg) && !/Closing\s+check|pre-review/i.test(msg))) {
+        kind = "contract";
+      } else if (/^Question\b/i.test(header) || (!header && /\bQUESTION\b/.test(msg) && !/Closing\s+check/i.test(msg))) {
+        kind = "question";
+      } else if (/^Failure\b|BLOCKED/i.test(header) || (!header && /\b(?:BLOCKED|Failure)\b/.test(msg) && !/Closing\s+check/i.test(msg))) {
+        kind = "failure";
+      } else if (/Closing\s+check|pre-review|CHECK\b/i.test(header || msg)) {
         const prevCount = unitNum ? (closingCountByUnit.get(unitNum) ?? 0) : 0;
         kind = prevCount === 0 ? "closing_1" : "closing_2";
         if (unitNum) closingCountByUnit.set(unitNum, prevCount + 1);
-      } else if (/Contract/i.test(msg)) kind = "contract";
-      else if (/QUESTION/i.test(msg)) kind = "question";
-      else if (/Final\s+check/i.test(msg)) kind = "final";
-      else if (/BLOCKED|Failure/i.test(msg)) kind = "failure";
+      }
       return { unitNum, kind };
     };
 
@@ -1359,7 +1453,18 @@ async function main() {
       const { unitNum, kind } = classifyAdv(prompt);
       if (kind === "other") continue;
       const endMs = tc.notifMs ?? tc.resultMs ?? tc.startMs;
-      const replyText = tc.notifSummary ?? tc.resultText ?? "";
+      let replyText = tc.notifResult ?? tc.resultText ?? tc.notifSummary ?? "";
+      if (!/\b(VERDICT:\s*\S+|ANSWER:|PARK:)/i.test(replyText) && entry) {
+        for (const al of parseJsonl(entry.jsonl)) {
+          if (al.type === "assistant" && Array.isArray(al.message?.content)) {
+            for (const ab of al.message.content as ContentBlock[]) {
+              if (ab.type === "tool_use" && ab.name === "SubagentHandback" && ab.input?.message) {
+                replyText = String(ab.input.message);
+              }
+            }
+          }
+        }
+      }
       const verdictMatch = replyText.match(/\b(VERDICT:\s*\S+|ANSWER:|PARK:)/i);
       const rec: AdvisorCallRecord = {
         runName: ledger.runName,
@@ -1494,16 +1599,29 @@ async function main() {
         .filter((x) => x.startMs > 0)
         .sort((a, b) => a.startMs - b.startMs);
 
-      let seenCodeReviewer = false;
+      let prevCodeReviewerEndMs: number | null = null;
       for (const rp of revParsed) {
         addTokens(reviewerTokens, rp.tok.tokens);
         const rtype = rp.re.meta.agentType ?? "code-reviewer";
         if (rtype === "breaker-reviewer") breakerCount++;
         if (rtype === "security-auditor") securityCount++;
-        const isRecheck =
-          /re-?check|check review fix|verify fix|re-?review|after findings|after iterate/i.test(rp.re.meta.description ?? "") ||
-          (rtype === "code-reviewer" && seenCodeReviewer);
-        if (rtype === "code-reviewer") seenCodeReviewer = true;
+        let recheckKind: "fix_recheck" | "post_rework_full_review" | undefined;
+        if (rtype === "code-reviewer" && prevCodeReviewerEndMs !== null) {
+          const reworkBetween = allUnitEvents.some(
+            (ev) =>
+              ev.ts > prevCodeReviewerEndMs! &&
+              ev.ts < rp.startMs &&
+              ev.kind === "controller_msg" &&
+              /^(?:FINDINGS|ITERATE|HYPOTHESIS)\b/.test(ev.text ?? ""),
+          );
+          recheckKind = reworkBetween ? "post_rework_full_review" : "fix_recheck";
+        } else if (/re-?check|check review fix|verify fix/i.test(rp.re.meta.description ?? "")) {
+          recheckKind = "fix_recheck";
+        } else if (/re-?review|after findings|after iterate/i.test(rp.re.meta.description ?? "")) {
+          recheckKind = "post_rework_full_review";
+        }
+        const isRecheck = recheckKind !== undefined;
+        if (rtype === "code-reviewer") prevCodeReviewerEndMs = rp.endMs;
         if (isRecheck) reviewRecheckCount++;
 
         // Check if unit edited repo code within 10 minutes after this reviewer ended (before next PR/handback)
@@ -1524,6 +1642,7 @@ async function main() {
           verdict: rp.verdict,
           triggeredCodeEditAfter: editedAfter,
           isRecheck,
+          recheckKind,
           tokens: rp.tok.tokens,
           model: rp.tok.model,
         });
@@ -1817,16 +1936,49 @@ async function main() {
         }
       }
 
-      // Merge-pr calls split at mergedAtMs into merge_pre_merge and merge_post_wait
-      for (const mc of unitMergeCalls) {
-        if (mergedAtMs && mergedAtMs >= mc.startMs && mergedAtMs <= mc.endMs) {
-          intervals.push({ start: mc.startMs, end: mergedAtMs, phase: "merge_pre_merge" });
-          intervals.push({ start: mergedAtMs, end: mc.endMs, phase: "merge_post_wait" });
-        } else if (mergedAtMs && mc.startMs > mergedAtMs) {
-          // Re-run of merge-pr.ts on already-merged PR (only post-merge wait)
-          intervals.push({ start: mc.startMs, end: mc.endMs, phase: "merge_post_wait" });
-        } else {
-          intervals.push({ start: mc.startMs, end: mc.endMs, phase: "merge_pre_merge" });
+      // Merge-pr phases: prefer durable sidecar (<ledger>.merge-events.jsonl) to separate
+      // unlocked parallel CI wait from lock queuing and actual merge lock hold; fall back
+      // to legacy merge_pre_merge / merge_post_wait for older runs without a sidecar.
+      const unitSidecar = (sidecarByUnit.get(lu.unitNum) ?? []).sort((a, b) => a.ts - b.ts);
+      if (unitSidecar.length > 0) {
+        let ciStart: number | null = null;
+        let lockWaitStart: number | null = null;
+        let lockAcqStart: number | null = null;
+        for (const ev of unitSidecar) {
+          if (ev.event === "ci_wait_start") ciStart = ev.ts;
+          else if (ev.event === "ci_settled" && ciStart !== null) {
+            intervals.push({ start: ciStart, end: ev.ts, phase: "deferred_ci_wait" });
+            ciStart = null;
+          } else if (ev.event === "lock_wait_start") {
+            lockWaitStart = ev.ts;
+          } else if (ev.event === "lock_acquired") {
+            if (lockWaitStart !== null && ev.ts > lockWaitStart) {
+              intervals.push({ start: lockWaitStart, end: ev.ts, phase: "merge_lock_wait" });
+            }
+            lockWaitStart = null;
+            lockAcqStart = ev.ts;
+          } else if (ev.event === "lock_released" && lockAcqStart !== null) {
+            intervals.push({ start: lockAcqStart, end: ev.ts, phase: "merge_lock_held" });
+            lockAcqStart = null;
+          }
+        }
+        for (const mc of unitMergeCalls) {
+          if (mergedAtMs && mc.endMs > mergedAtMs) {
+            const postStart = Math.max(mc.startMs, mergedAtMs);
+            intervals.push({ start: postStart, end: mc.endMs, phase: "merge_post_wait" });
+          }
+        }
+      } else {
+        for (const mc of unitMergeCalls) {
+          if (mergedAtMs && mergedAtMs >= mc.startMs && mergedAtMs <= mc.endMs) {
+            intervals.push({ start: mc.startMs, end: mergedAtMs, phase: "merge_pre_merge" });
+            intervals.push({ start: mergedAtMs, end: mc.endMs, phase: "merge_post_wait" });
+          } else if (mergedAtMs && mc.startMs > mergedAtMs) {
+            // Re-run of merge-pr.ts on already-merged PR (only post-merge wait)
+            intervals.push({ start: mc.startMs, end: mc.endMs, phase: "merge_post_wait" });
+          } else {
+            intervals.push({ start: mc.startMs, end: mc.endMs, phase: "merge_pre_merge" });
+          }
         }
       }
 
@@ -1867,8 +2019,13 @@ async function main() {
       for (const g of gaps) {
         const dur = g.end - g.start;
         if (dur <= 0) continue;
-        // Check if this gap falls while another unit's merge-pr.ts is running (and we are past closing check or waiting to merge)
-        const overlappingOtherMerges = allRunMergeSpans.filter(
+        // Check if this gap falls while another unit holds the merge lock (prefer sidecar per-unit when available)
+        const sidecarUnits = new Set(sidecarByUnit.keys());
+        const lockSpansForOverlap = [
+          ...sidecarLockSpans,
+          ...allRunMergeSpans.filter((m) => !sidecarUnits.has(m.unitNum)),
+        ];
+        const overlappingOtherMerges = lockSpansForOverlap.filter(
           (m) => m.unitNum !== lu.unitNum && m.endMs > g.start && m.startMs < g.end,
         );
         if (lastClosingEnd && g.start >= lastClosingEnd - 1000 && unitMergeCalls.length > 0 && g.end <= unitMergeCalls[unitMergeCalls.length - 1]!.startMs + 1000) {
@@ -2023,6 +2180,11 @@ async function main() {
 
     // Build exact active intervals per unit (excluding parked_human_wait by checking actual subagent/controller activity within 15m)
     const mergeSpans = allRunMergeSpans;
+    const sidecarUnits = new Set(sidecarByUnit.keys());
+    const lockSpans = [
+      ...sidecarLockSpans,
+      ...allRunMergeSpans.filter((m) => !sidecarUnits.has(m.unitNum)),
+    ];
     for (let t = runStart; t <= runEnd; t += STEP) {
       let activeUnitsHere = 0;
       let unfinishedUnitsHere = 0;
@@ -2033,11 +2195,12 @@ async function main() {
         }
       }
       const mergeActive = mergeSpans.some((m) => m.startMs <= t && t <= m.endMs);
+      const lockHeldHere = lockSpans.some((m) => m.startMs <= t && t <= m.endMs);
       const advActive = allAdvisorCalls.some((a) => a.runName === ledger.runName && a.startMs <= t && t <= a.endMs);
       if (activeUnitsHere > 0 || mergeActive || advActive) {
         activeSamples++;
         totalActiveUnitSamples += activeUnitsHere;
-        if (mergeActive) mergeLockSamples++;
+        if (lockHeldHere) mergeLockSamples++;
         if (activeUnitsHere < Math.min(ledger.laneCap, unfinishedUnitsHere)) {
           underfilledSamples++;
         }
@@ -2149,6 +2312,9 @@ async function main() {
     "findings_rework",
     "merge_queue_other_merge",
     "merge_queue_other",
+    "deferred_ci_wait",
+    "merge_lock_wait",
+    "merge_lock_held",
     "merge_pre_merge",
     "merge_post_wait",
     "iterate_rework",

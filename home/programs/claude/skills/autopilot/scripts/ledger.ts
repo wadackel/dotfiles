@@ -2,16 +2,18 @@
 // Writes the /autopilot ledger for the controller, so that its bookkeeping costs one short call
 // and never passes through its context.
 // Usage:
-//   ledger.ts report    --ledger <path> --unit <#> --file <report file> [--base <ref>]
-//   ledger.ts pre-clear --ledger <path> --unit <#> --worktree <path> --tree <sha> [--base <ref>]
-//   ledger.ts set       --ledger <path> --unit <#> <Column>=<value>...
-//   ledger.ts add       --ledger <path> --section <heading> <line>...
+//   ledger.ts report        --ledger <path> --unit <#> --file <report file> [--base <ref>]
+//   ledger.ts advisor-brief --ledger <path> --unit <#> [--report <report file>] --out <path>
+//   ledger.ts pre-clear     --ledger <path> --unit <#> --worktree <path> --tree <sha> [--base <ref>]
+//   ledger.ts set           --ledger <path> --unit <#> <Column>=<value>...
+//   ledger.ts add           --ledger <path> --section <heading> <line>...
 // `report` records a unit's report in its row and in the Review hunks, Decisions and Parked
 // sections, and prints a short summary; a report with gaps writes nothing and lists them.
 // Exit 0 written, 1 gaps in the report, 2 bad input.
 
 import { randomBytes } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { run } from "../../../../agents/lib/proc.ts";
 import {
@@ -269,6 +271,58 @@ export function recordReport(
   return { text: out, summary };
 }
 
+function extractSection(text: string, heading: string): string {
+  const all = text.split("\n");
+  const title = new RegExp(
+    `^##\\s+${heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`,
+  );
+  const at = all.findIndex((l) => title.test(l));
+  if (at < 0) return "";
+  let end = all.findIndex((l, i) => i > at && /^##\s/.test(l));
+  if (end < 0) end = all.length;
+  return all.slice(at, end).join("\n").trim();
+}
+
+// Bundles only the contract, run rules, target unit row, do file, and report so a stateless
+// advisor does not spend multiple Bash turns reading a 50+ KB growing ledger.
+export function buildAdvisorBrief(
+  ledgerText: string,
+  unit: string,
+  extra?: { doPath?: string; doContent?: string; reportPath?: string; reportContent?: string },
+): string {
+  const lines = ledgerText.split("\n");
+  const firstH2 = lines.findIndex((l) => /^##\s/.test(l));
+  const header = (firstH2 >= 0 ? lines.slice(0, firstH2) : lines)
+    .join("\n")
+    .trim();
+  const contract = extractSection(ledgerText, "Contract");
+  const runRules = extractSection(ledgerText, "Run rules");
+  const row = findUnitsRow(ledgerText, unit);
+  const headerIdx = row.lines.findIndex((l, i) =>
+    i < row.index && l.trim().startsWith("|") &&
+    row.lines[i + 1]?.trim().startsWith("|")
+  );
+  const unitTable = headerIdx >= 0
+    ? [row.lines[headerIdx]!, row.lines[headerIdx + 1]!, row.lines[row.index]!]
+      .join("\n")
+    : row.lines[row.index]!;
+  const parts = [
+    header,
+    contract,
+    runRules,
+    `## Unit ${unit} row\n\n${unitTable}`,
+  ].filter(Boolean);
+  if (extra?.doContent !== undefined) {
+    parts.push(`## Do file (${extra.doPath ?? ""})\n\n${extra.doContent.trim()}`);
+  }
+  if (extra?.reportContent !== undefined) {
+    parts.push(
+      `## Report (${extra.reportPath ?? ""})\n\n${extra.reportContent.trim()}`,
+    );
+  }
+  return `${parts.join("\n\n")}\n`;
+}
+
 async function writeLedger(path: string, text: string) {
   // A new name each time, created exclusively: a fixed one could already be a link elsewhere.
   const tmp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
@@ -277,10 +331,11 @@ async function writeLedger(path: string, text: string) {
 }
 
 const USAGE = `usage:
-  ledger.ts report    --ledger <path> --unit <#> --file <report file> [--base <ref>]
-  ledger.ts pre-clear --ledger <path> --unit <#> --worktree <path> --tree <sha> [--base <ref>]
-  ledger.ts set       --ledger <path> --unit <#> <Column>=<value>...
-  ledger.ts add       --ledger <path> --section <heading> <line>...`;
+  ledger.ts report        --ledger <path> --unit <#> --file <report file> [--base <ref>]
+  ledger.ts advisor-brief --ledger <path> --unit <#> [--report <report file>] --out <path>
+  ledger.ts pre-clear     --ledger <path> --unit <#> --worktree <path> --tree <sha> [--base <ref>]
+  ledger.ts set           --ledger <path> --unit <#> <Column>=<value>...
+  ledger.ts add           --ledger <path> --section <heading> <line>...`;
 
 async function main() {
   const [verb, ...rest] = process.argv.slice(2);
@@ -291,6 +346,8 @@ async function main() {
       ledger: { type: "string" },
       unit: { type: "string" },
       file: { type: "string" },
+      report: { type: "string" },
+      out: { type: "string" },
       section: { type: "string" },
       worktree: { type: "string" },
       tree: { type: "string" },
@@ -313,38 +370,41 @@ async function main() {
       );
       process.exit(1);
     }
+    // Compute git diff hash outside withLedgerLock so slow git subprocesses never block
+    // concurrent merge-pr.ts ledger updates.
+    const snapshot = await readFile(ledgerPath, "utf8");
+    const preRow = findUnitsRow(snapshot, values.unit!);
+    const preCheckAt = preRow.header.indexOf("check");
+    const preCheckCell = preCheckAt >= 0
+      ? (preRow.cells[preCheckAt] ?? "").replace(/`/g, "").trim()
+      : "";
+    let currentHash: string | null = null;
+    if (
+      PRE_CLEAR.test(preCheckCell) &&
+      one(report, "STATUS") === "DONE" &&
+      one(report, "Worktree") &&
+      one(report, "Review head")
+    ) {
+      const wt = one(report, "Worktree");
+      const head = one(report, "Review head").split(/\s/)[0]!;
+      const startAt = preRow.header.indexOf("start sha");
+      const startSha = startAt >= 0
+        ? (preRow.cells[startAt] ?? "").replace(/`/g, "").trim()
+        : "";
+      try {
+        const baseRef = await resolveDiffBase(
+          wt,
+          head,
+          startSha,
+          values.base,
+        );
+        currentHash = await changeHash(wt, baseRef, head);
+      } catch {
+        currentHash = null;
+      }
+    }
     const summary = await withLedgerLock(ledgerPath, async () => {
       const text = await readFile(ledgerPath, "utf8");
-      const row = findUnitsRow(text, values.unit!);
-      const checkAt = row.header.indexOf("check");
-      const checkCell = checkAt >= 0
-        ? (row.cells[checkAt] ?? "").replace(/`/g, "").trim()
-        : "";
-      let currentHash: string | null = null;
-      if (
-        PRE_CLEAR.test(checkCell) &&
-        one(report, "STATUS") === "DONE" &&
-        one(report, "Worktree") &&
-        one(report, "Review head")
-      ) {
-        const wt = one(report, "Worktree");
-        const head = one(report, "Review head").split(/\s/)[0]!;
-        const startAt = row.header.indexOf("start sha");
-        const startSha = startAt >= 0
-          ? (row.cells[startAt] ?? "").replace(/`/g, "").trim()
-          : "";
-        try {
-          const baseRef = await resolveDiffBase(
-            wt,
-            head,
-            startSha,
-            values.base,
-          );
-          currentHash = await changeHash(wt, baseRef, head);
-        } catch {
-          currentHash = null;
-        }
-      }
       const { text: out, summary: lines } = recordReport(
         text,
         values.unit!,
@@ -355,6 +415,47 @@ async function main() {
       return lines;
     });
     console.log(summary.join("\n"));
+  } else if (verb === "advisor-brief") {
+    if (!values.unit || !values.out) {
+      fail("advisor-brief needs --unit and --out");
+    }
+    const ledgerText = await readFile(ledgerPath, "utf8");
+    const row = findUnitsRow(ledgerText, values.unit!);
+    const doAt = row.header.indexOf("do file");
+    const rawDo = doAt >= 0
+      ? (row.cells[doAt] ?? "").replace(/`/g, "").trim()
+      : "";
+    const doPath = rawDo.startsWith("~/")
+      ? `${process.env.HOME ?? ""}${rawDo.slice(1)}`
+      : rawDo;
+    let doContent: string | undefined;
+    if (doPath) {
+      try {
+        doContent = await readFile(doPath, "utf8");
+      } catch {
+        doContent = undefined;
+      }
+    }
+    let reportContent: string | undefined;
+    const reportPath = values.report;
+    if (reportPath) {
+      try {
+        reportContent = await readFile(reportPath, "utf8");
+      } catch {
+        reportContent = undefined;
+      }
+    }
+    const brief = buildAdvisorBrief(ledgerText, values.unit!, {
+      doPath: rawDo || undefined,
+      doContent,
+      reportPath,
+      reportContent,
+    });
+    await mkdir(dirname(values.out!), { recursive: true });
+    await writeFile(values.out!, brief, "utf8");
+    console.log(
+      `Wrote advisor brief: ${values.out!} (${Buffer.byteLength(brief)} bytes)`,
+    );
   } else if (verb === "pre-clear") {
     if (!values.unit || !values.worktree || !values.tree) {
       fail("pre-clear needs --unit, --worktree and --tree");
@@ -362,25 +463,26 @@ async function main() {
     if (!FULL_SHA.test(values.tree!)) {
       fail("--tree must be a 40-character git tree sha");
     }
-    const hash = await withLedgerLock(ledgerPath, async () => {
+    const snapshot = await readFile(ledgerPath, "utf8");
+    const preRow = findUnitsRow(snapshot, values.unit!);
+    const startAt = preRow.header.indexOf("start sha");
+    const startSha = startAt >= 0
+      ? (preRow.cells[startAt] ?? "").replace(/`/g, "").trim()
+      : "";
+    const baseRef = await resolveDiffBase(
+      values.worktree!,
+      "HEAD",
+      startSha,
+      values.base,
+    );
+    const hash = await changeHash(values.worktree!, baseRef, values.tree!);
+    await withLedgerLock(ledgerPath, async () => {
       const text = await readFile(ledgerPath, "utf8");
       const row = findUnitsRow(text, values.unit!);
-      const startAt = row.header.indexOf("start sha");
-      const startSha = startAt >= 0
-        ? (row.cells[startAt] ?? "").replace(/`/g, "").trim()
-        : "";
-      const baseRef = await resolveDiffBase(
-        values.worktree!,
-        "HEAD",
-        startSha,
-        values.base,
-      );
-      const h = await changeHash(values.worktree!, baseRef, values.tree!);
       await writeLedger(
         ledgerPath,
-        updateRow(row, { set: { Check: `PRE_CLEAR (${h})` } }),
+        updateRow(row, { set: { Check: `PRE_CLEAR (${hash})` } }),
       );
-      return h;
     });
     console.log(`unit ${values.unit}: Check set to PRE_CLEAR (${hash})`);
   } else if (verb === "set") {

@@ -81,14 +81,14 @@ export function missingRequirement(
   subagentType: string,
   prompt: string | undefined,
 ): Missing | null {
-  if (!prompt || !/FAIL otherwise/i.test(prompt)) return null;
+  const text = prompt ?? "";
   if (NO_BASH.has(subagentType)) {
-    return DIFF_REFERENCE.test(prompt) ? null : "a diff file path";
+    return DIFF_REFERENCE.test(text) ? null : "a diff file path";
   }
   if (subagentType === BREAKER) {
-    return WORKSPACE_SENTENCE.test(prompt) ? null : "the workspace sentence";
+    return WORKSPACE_SENTENCE.test(text) ? null : "the workspace sentence";
   }
-  return READ_ONLY_SENTENCE.test(prompt) ? null : "the read-only sentence";
+  return READ_ONLY_SENTENCE.test(text) ? null : "the read-only sentence";
 }
 
 export function requirementMessage(
@@ -132,13 +132,16 @@ if (import.meta.main) {
   const subagentType = input.tool_input?.subagent_type;
   if (!subagentType || !isReviewerAgent(subagentType)) process.exit(0);
   const prompt = input.tool_input?.prompt;
+  const errors: string[] = [];
   if (!hasVerdictRule(prompt)) {
-    console.error(denialMessage(subagentType));
-    process.exit(2);
+    errors.push(denialMessage(subagentType));
   }
   const missing = missingRequirement(subagentType, prompt);
   if (missing !== null) {
-    console.error(requirementMessage(subagentType, missing));
+    errors.push(requirementMessage(subagentType, missing));
+  }
+  if (errors.length > 0) {
+    console.error(errors.join("\n\n"));
     process.exit(2);
   }
   process.exit(0);
