@@ -1059,23 +1059,31 @@ async function checkDescendantCoverage(
   return { coveredBy, pendingNames };
 }
 
-function summarizeRuns(
+export function summarizeRuns(
   runs: WorkflowRun[],
   coveredBy: Map<string, string>,
 ): { summary: string; bad: WorkflowRun[] } {
-  const summary = runs.length
-    ? runs
-      .map((r) => {
-        if (r.status !== "completed") return `${r.workflowName} ${r.status}`;
+  let summary = "none";
+  if (runs.length) {
+    const counts = new Map<string, number>();
+    for (const r of runs) {
+      let label: string;
+      if (r.status !== "completed") {
+        label = `${r.workflowName} ${r.status}`;
+      } else {
         const cov = r.conclusion === "cancelled"
           ? coveredBy.get(r.workflowName)
           : undefined;
-        return cov
+        label = cov
           ? `${r.workflowName} cancelled (covered by ${cov})`
           : `${r.workflowName} ${r.conclusion}`;
-      })
-      .join(", ")
-    : "none";
+      }
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    summary = [...counts.entries()]
+      .map(([label, n]) => (n > 1 ? `${label} ×${n}` : label))
+      .join(", ");
+  }
   const bad = runs.filter(
     (r) =>
       r.status === "completed" &&

@@ -8,6 +8,7 @@
  *   trace-metrics.ts [--from YYYYMMDD] [--ledger <path>] [--gh] [--json <out.json>] [--include-running]
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -534,12 +535,16 @@ function parseLedger(path: string): ParsedLedger {
 
   const prShapeSection = txt.split(/^###\s+PR shape\b/m)[1]?.split(/^##/m)[0] ?? "";
   const stackUnits = new Set<string>();
-  const prShapeDefault: "standalone" | "stack" = /\bstack\b|スタック/i.test(prShapeSection) && !/own PR/i.test(prShapeSection)
+  const stripNegatedStack = (s: string) =>
+    s.replace(/(?:stack\s*なし|no\s+stack|without\s+(?:a\s+)?stack|not\s+(?:a\s+)?stack|スタックなし|スタック不要)/gi, "");
+  const positivePrShape = stripNegatedStack(prShapeSection);
+  const prShapeDefault: "standalone" | "stack" = /\bstack\b|スタック/i.test(positivePrShape) && !/own PR/i.test(positivePrShape)
     ? "stack"
     : "standalone";
   for (const line of prShapeSection.split("\n")) {
-    if (/\bstack\b/i.test(line)) {
-      for (const m of line.matchAll(/\b(?:unit\s*|#)?(\d+)\b/gi)) {
+    const cleaned = stripNegatedStack(line);
+    if (/\bstack\b|スタック/i.test(cleaned) && !/\bown PR\b/i.test(cleaned)) {
+      for (const m of cleaned.matchAll(/\b(?:unit\s*|#)?(\d+)\b/gi)) {
         stackUnits.add(m[1]!);
       }
     }
@@ -1021,15 +1026,31 @@ function classifyReviewerVerdict(lines: JsonLine[]): "PASS" | "OPEN_OR_FIX" | "U
   return "UNKNOWN";
 }
 
-function paintIntervals(
+const UNIT_ACTIVE_PHASES = new Set<PhaseKey>([
+  "spawn",
+  "setup_understand",
+  "implement_verify",
+  "review_wait",
+  "review_fix",
+  "pr_create",
+  "ci_wait",
+  "ci_fix",
+  "report_handback",
+  "goal_check_pause",
+  "question_pause",
+  "findings_rework",
+  "iterate_rework",
+]);
+
+function paintIntervalsDetailed(
   startMs: number,
   endMs: number,
   intervals: Interval[],
   defaultPhase: PhaseKey,
-): Record<PhaseKey, number> {
+): { phases: Record<PhaseKey, number>; activeWorkSpans: [number, number][] } {
   const res = EMPTY_PHASES();
-  if (endMs <= startMs) return res;
-  // Collect all breakpoints in [startMs, endMs]
+  const activeWorkSpans: [number, number][] = [];
+  if (endMs <= startMs) return { phases: res, activeWorkSpans };
   const pts = new Set<number>([startMs, endMs]);
   for (const iv of intervals) {
     const s = Math.max(startMs, Math.min(endMs, iv.start));
@@ -1044,7 +1065,6 @@ function paintIntervals(
     const a = sorted[i]!;
     const b = sorted[i + 1]!;
     const mid = (a + b) / 2;
-    // Later intervals in array override earlier ones (more specific wins)
     let chosen: PhaseKey = defaultPhase;
     for (const iv of intervals) {
       if (iv.start <= mid && mid <= iv.end) {
@@ -1052,8 +1072,22 @@ function paintIntervals(
       }
     }
     res[chosen] += b - a;
+    if (UNIT_ACTIVE_PHASES.has(chosen)) {
+      const prev = activeWorkSpans[activeWorkSpans.length - 1];
+      if (prev && prev[1] === a) prev[1] = b;
+      else activeWorkSpans.push([a, b]);
+    }
   }
-  return res;
+  return { phases: res, activeWorkSpans };
+}
+
+function paintIntervals(
+  startMs: number,
+  endMs: number,
+  intervals: Interval[],
+  defaultPhase: PhaseKey,
+): Record<PhaseKey, number> {
+  return paintIntervalsDetailed(startMs, endMs, intervals, defaultPhase).phases;
 }
 
 // Compute inner breakdown of a rework slice (FINDINGS or ITERATE) inside a unit's event stream
@@ -1233,6 +1267,7 @@ async function main() {
     parsedLedgers.map((x) => x.ledger.advisorId).filter((x): x is string => Boolean(x)),
   );
   const countedAdvisorIds = new Set<string>();
+  const claimedAdvisorToolUseIds = new Set<string>();
 
   for (const { path: ledgerPath, ledger } of parsedLedgers) {
     if (ledger.status === "running" && !values["include-running"] && !values.ledger) {
@@ -1391,13 +1426,52 @@ async function main() {
       addTokens(advisorTokens, extractTokens(advLines).tokens);
     }
 
-    // Find all SendMessage calls to advisor (including respawned or stateless advisors)
+    // Find all SendMessage calls to advisor (including respawned or stateless advisors).
+    // A newer run's contract prompt can cite an older ledger for context, so when a prompt names
+    // multiple ledgers, only the latest ledger name (or explicit Ledger: path) owns the call.
+    const runTsPrefix = ledger.runName.match(/^(\d{8}T\d{4})/)?.[1] ?? "";
+    const runHash6 = createHash("sha256").update(ledger.runName).digest("hex").slice(0, 6);
+    const fileHash6 = createHash("sha256").update(ledgerFileName).digest("hex").slice(0, 6);
+    const sameTsOtherLedgerInCtrl = runTsPrefix !== "" && [...distinctLedgersInCtrl].some(
+      (f) => f !== ledgerFileName && f.startsWith(`${runTsPrefix}-`),
+    );
+    const promptBelongsToRun = (prompt: string): boolean => {
+      const explicitLedger = prompt.match(/^\s*Ledger:\s*\S*?(20\d{6}T\d{4}-[a-z0-9-]+)\.autopilot\.md/im)?.[1];
+      if (explicitLedger) return explicitLedger === ledger.runName;
+      const mentionedLedgers = [...new Set(
+        [...prompt.matchAll(/\b(20\d{6}T\d{4}-[a-z0-9-]+)\.autopilot\.md\b/g)].map((m) => m[1]!),
+      )].sort();
+      if (mentionedLedgers.length > 0) {
+        return mentionedLedgers[mentionedLedgers.length - 1] === ledger.runName;
+      }
+      if (prompt.includes(ledger.runName)) return true;
+      if (runTsPrefix) {
+        if (
+          prompt.includes(`autopilot-${runTsPrefix}-${runHash6}-u`) ||
+          prompt.includes(`autopilot-${runTsPrefix}-${fileHash6}-u`)
+        ) {
+          return true;
+        }
+        // Legacy Scratch paths without a slug hash belong to this ledger unless another ledger
+        // in the same controller session started in the exact same minute without repo/PR disambiguation.
+        if (
+          prompt.includes(`autopilot-${runTsPrefix}-u`) &&
+          (!sameTsOtherLedgerInCtrl ||
+            prompt.includes(repo) ||
+            [...runPrNums].some((pn) => prompt.includes(`/pull/${pn}`)))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const advisorIds = new Set<string>();
     if (ledger.advisorId) advisorIds.add(ledger.advisorId);
     for (const tc of ctrl.toolCalls) {
       if (tc.name === "Agent" && tc.input.subagent_type === "autopilot-advisor") {
         const prompt = String(tc.input.prompt ?? "");
-        if (prompt.includes(ledgerFileName) || prompt.includes(ledger.runName)) {
+        if (promptBelongsToRun(prompt)) {
           for (const entry of agentIndex.values()) {
             if (entry.meta.toolUseId === tc.id) {
               if (entry.agentId !== ledger.advisorId && ledgerOwnerAdvisorIds.has(entry.agentId)) {
@@ -1424,13 +1498,15 @@ async function main() {
     const closingCountByUnit = new Map<string, number>();
     const classifyAdv = (msg: string): { unitNum: string | null; kind: AdvisorCallRecord["kind"] } => {
       const unitMatch = msg.match(/\bUnit\s+#?(\d+)\b/i) ?? msg.match(/-u(\d+)\b/);
-      const unitNum = unitMatch ? unitMatch[1]! : null;
+      let unitNum = unitMatch ? unitMatch[1]! : null;
       let kind: AdvisorCallRecord["kind"] = "other";
       const header = msg.match(/^\s*Consultation:\s*([^\n.]+)/i)?.[1] ?? "";
       if (/^Final\s+check\b/i.test(header) || (!header && /\bFinal\s+check\b/i.test(msg))) {
         kind = "final";
+        unitNum = null;
       } else if (/^Contract\b/i.test(header) || (!header && /\bContract\b/i.test(msg) && !/Closing\s+check|pre-review/i.test(msg))) {
         kind = "contract";
+        unitNum = null;
       } else if (/^Question\b/i.test(header) || (!header && /\bQUESTION\b/.test(msg) && !/Closing\s+check/i.test(msg))) {
         kind = "question";
       } else if (/^Failure\b|BLOCKED/i.test(header) || (!header && /\b(?:BLOCKED|Failure)\b/.test(msg) && !/Closing\s+check/i.test(msg))) {
@@ -1446,12 +1522,14 @@ async function main() {
     // Track stateless fresh Agent(autopilot-advisor) consultations directly
     for (const tc of ctrl.toolCalls) {
       if (tc.name !== "Agent" || tc.input.subagent_type !== "autopilot-advisor") continue;
+      if (claimedAdvisorToolUseIds.has(tc.id)) continue;
       const prompt = String(tc.input.prompt ?? "");
-      if (!prompt.includes(ledgerFileName) && !prompt.includes(ledger.runName)) continue;
+      if (!promptBelongsToRun(prompt)) continue;
       const entry = [...agentIndex.values()].find((e) => e.meta.toolUseId === tc.id);
       if (entry && entry.agentId === ledger.advisorId && advMsgsFromCtrl.length > 0) continue;
       const { unitNum, kind } = classifyAdv(prompt);
       if (kind === "other") continue;
+      claimedAdvisorToolUseIds.add(tc.id);
       const endMs = tc.notifMs ?? tc.resultMs ?? tc.startMs;
       let replyText = tc.notifResult ?? tc.resultText ?? tc.notifSummary ?? "";
       if (!/\b(VERDICT:\s*\S+|ANSWER:|PARK:)/i.test(replyText) && entry) {
@@ -1519,6 +1597,7 @@ async function main() {
 
     // Analyze each unit
     const unitMetricsList: UnitMetrics[] = [];
+    const unitActiveWorkSpans: [number, number][] = [];
     for (const lu of ledger.units) {
       const agentEntries = lu.agentIds
         .map((id) => agentIndex.get(id))
@@ -1599,6 +1678,17 @@ async function main() {
         .filter((x) => x.startMs > 0)
         .sort((a, b) => a.startMs - b.startMs);
 
+      // Controller -> unit SendMessage events (needed before reviewer classification so wrapped
+      // coordinator messages do not hide FINDINGS/ITERATE rework between code-reviewer calls).
+      const unitAgentIdSet = new Set(lu.agentIds);
+      const ctrlMsgsToUnit = ctrl.toolCalls
+        .filter((tc) => tc.name === "SendMessage" && unitAgentIdSet.has(String(tc.input.to ?? tc.input.recipient ?? "")))
+        .map((tc) => ({
+          ts: tc.startMs,
+          text: String(tc.input.message ?? "").trim(),
+        }))
+        .sort((a, b) => a.ts - b.ts);
+
       let prevCodeReviewerEndMs: number | null = null;
       for (const rp of revParsed) {
         addTokens(reviewerTokens, rp.tok.tokens);
@@ -1607,12 +1697,11 @@ async function main() {
         if (rtype === "security-auditor") securityCount++;
         let recheckKind: "fix_recheck" | "post_rework_full_review" | undefined;
         if (rtype === "code-reviewer" && prevCodeReviewerEndMs !== null) {
-          const reworkBetween = allUnitEvents.some(
-            (ev) =>
-              ev.ts > prevCodeReviewerEndMs! &&
-              ev.ts < rp.startMs &&
-              ev.kind === "controller_msg" &&
-              /^(?:FINDINGS|ITERATE|HYPOTHESIS)\b/.test(ev.text ?? ""),
+          const reworkBetween = ctrlMsgsToUnit.some(
+            (m) =>
+              m.ts > prevCodeReviewerEndMs! &&
+              m.ts < rp.startMs &&
+              /\b(?:FINDINGS|ITERATE|HYPOTHESIS)\b/.test(m.text),
           );
           recheckKind = reworkBetween ? "post_rework_full_review" : "fix_recheck";
         } else if (/re-?check|check review fix|verify fix/i.test(rp.re.meta.description ?? "")) {
@@ -1664,7 +1753,9 @@ async function main() {
           const t = ev.text;
           if (/worktree isolation|disallowed|refus.*git|github.*expansion/i.test(t)) {
             allFrictions.push({ runName: ledger.runName, unitKey, category: "worktree_isolation_refusal", durationMs: 0, detail: t.slice(0, 100) });
-          } else if (/denied|blocked|write-policy|classifier|permission|hook/i.test(t)) {
+          } else if (
+            /PreToolUse(?::\w+)?\s+hook error|\[write-policy\]|\[reviewer-dispatch-policy\]|Permission for this command was denied|Permission to use \w+|hook denied|classifier.*denied|auto mode.*blocked|blocked by.*hook/i.test(t)
+          ) {
             allFrictions.push({ runName: ledger.runName, unitKey, category: "classifier_or_hook_denial", durationMs: 0, detail: t.slice(0, 100) });
           } else {
             allFrictions.push({ runName: ledger.runName, unitKey, category: "bash_error", durationMs: 0, detail: t.slice(0, 100) });
@@ -1676,16 +1767,6 @@ async function main() {
           }
         }
       }
-
-      // Collect controller -> unit SendMessage events (ANSWER, FINDINGS, ITERATE, PARK, HYPOTHESIS)
-      const unitAgentIdSet = new Set(lu.agentIds);
-      const ctrlMsgsToUnit = ctrl.toolCalls
-        .filter((tc) => tc.name === "SendMessage" && unitAgentIdSet.has(String(tc.input.to ?? tc.input.recipient ?? "")))
-        .map((tc) => ({
-          ts: tc.startMs,
-          text: String(tc.input.message ?? "").trim(),
-        }))
-        .sort((a, b) => a.ts - b.ts);
 
       // Collect unit -> controller handbacks (from controller agentMessages OR unit SubagentHandback tool calls)
       const handbacks = allUnitEvents
@@ -1962,9 +2043,16 @@ async function main() {
             lockAcqStart = null;
           }
         }
+        const lastLockReleased = unitSidecar
+          .filter((e) => e.event === "lock_released")
+          .map((e) => e.ts)
+          .sort((a, b) => b - a)[0] ?? null;
         for (const mc of unitMergeCalls) {
-          if (mergedAtMs && mc.endMs > mergedAtMs) {
-            const postStart = Math.max(mc.startMs, mergedAtMs);
+          const postFloor = lastLockReleased && mergedAtMs
+            ? Math.max(mergedAtMs, lastLockReleased)
+            : mergedAtMs;
+          if (postFloor && mc.endMs > postFloor) {
+            const postStart = Math.max(mc.startMs, postFloor);
             intervals.push({ start: postStart, end: mc.endMs, phase: "merge_post_wait" });
           }
         }
@@ -2076,7 +2164,9 @@ async function main() {
         }
       }
 
-      const phases = paintIntervals(dispatchMs, doneMs, intervals, "residual_gap");
+      const painted = paintIntervalsDetailed(dispatchMs, doneMs, intervals, "residual_gap");
+      const phases = painted.phases;
+      for (const span of painted.activeWorkSpans) unitActiveWorkSpans.push(span);
       const totalSpanMs = doneMs - dispatchMs;
       const activeSpanMs = Math.max(0, totalSpanMs - phases.parked_human_wait - phases.usage_limit_pause);
       const residualPct = totalSpanMs > 0 ? (phases.residual_gap / totalSpanMs) * 100 : 0;
@@ -2161,24 +2251,13 @@ async function main() {
     const runEnd = Math.max(...unitMetricsList.map((u) => u.doneMs));
     const rawWallMs = runEnd - runStart;
 
-    // Compute union of active intervals (units working or merge-pr running or advisor running)
-    const activeBlocks: [number, number][] = [];
-    for (const u of unitMetricsList) {
-      // Active unit work = [dispatchMs, doneMs] minus parked_human_wait approximated by excluding >15m global quiet windows
-      activeBlocks.push([u.dispatchMs, u.unitFirstHandbackMs ?? u.doneMs]);
-      for (const mc of u.mergePrCalls) activeBlocks.push([mc.startMs, mc.endMs]);
-    }
-    for (const ac of allAdvisorCalls.filter((a) => a.runName === ledger.runName)) {
-      activeBlocks.push([ac.startMs, ac.endMs]);
-    }
-    // Sample every 10 seconds across [runStart, runEnd] to compute activeWallMs, avgActiveUnits, lane underfill, mergeLockHeldMs
+    // Sample every 10 seconds across [runStart, runEnd] for activeWallMs / avgActiveUnits / underfill
+    // using painted active work intervals (includes rework, excludes parked/usage-limit waits).
     const STEP = 10_000;
     let activeSamples = 0;
     let totalActiveUnitSamples = 0;
-    let mergeLockSamples = 0;
     let underfilledSamples = 0;
 
-    // Build exact active intervals per unit (excluding parked_human_wait by checking actual subagent/controller activity within 15m)
     const mergeSpans = allRunMergeSpans;
     const sidecarUnits = new Set(sidecarByUnit.keys());
     const lockSpans = [
@@ -2190,17 +2269,15 @@ async function main() {
       let unfinishedUnitsHere = 0;
       for (const u of unitMetricsList) {
         if (u.doneMs > t) unfinishedUnitsHere++;
-        if (u.dispatchMs <= t && t <= (u.unitFirstHandbackMs ?? u.doneMs)) {
-          activeUnitsHere++;
-        }
+      }
+      for (const [s, e] of unitActiveWorkSpans) {
+        if (s <= t && t <= e) activeUnitsHere++;
       }
       const mergeActive = mergeSpans.some((m) => m.startMs <= t && t <= m.endMs);
-      const lockHeldHere = lockSpans.some((m) => m.startMs <= t && t <= m.endMs);
       const advActive = allAdvisorCalls.some((a) => a.runName === ledger.runName && a.startMs <= t && t <= a.endMs);
       if (activeUnitsHere > 0 || mergeActive || advActive) {
         activeSamples++;
         totalActiveUnitSamples += activeUnitsHere;
-        if (lockHeldHere) mergeLockSamples++;
         if (activeUnitsHere < Math.min(ledger.laneCap, unfinishedUnitsHere)) {
           underfilledSamples++;
         }
@@ -2208,7 +2285,19 @@ async function main() {
     }
 
     const activeWallMs = activeSamples * STEP;
-    const mergeLockHeldMs = mergeLockSamples * STEP;
+    // Exact interval union avoids 10s grid quantization for ~6s sidecar lock holds.
+    const sortedLocks = [...lockSpans].filter((x) => x.endMs > x.startMs).sort((a, b) => a.startMs - b.startMs);
+    let mergeLockHeldMs = 0;
+    let curLock: { s: number; e: number } | null = null;
+    for (const l of sortedLocks) {
+      if (!curLock) curLock = { s: l.startMs, e: l.endMs };
+      else if (l.startMs <= curLock.e) curLock.e = Math.max(curLock.e, l.endMs);
+      else {
+        mergeLockHeldMs += curLock.e - curLock.s;
+        curLock = { s: l.startMs, e: l.endMs };
+      }
+    }
+    if (curLock) mergeLockHeldMs += curLock.e - curLock.s;
     const avgActiveUnits = activeSamples > 0 ? totalActiveUnitSamples / activeSamples : 0;
     const laneUnderfilledWhileReadyMs = underfilledSamples * STEP;
 

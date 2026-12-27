@@ -2,9 +2,8 @@
 // Writes the /autopilot ledger for the controller, so that its bookkeeping costs one short call
 // and never passes through its context.
 // Usage:
-//   ledger.ts report        --ledger <path> --unit <#> --file <report file> [--base <ref>]
+//   ledger.ts report        --ledger <path> --unit <#> --file <report file>
 //   ledger.ts advisor-brief --ledger <path> --unit <#> [--report <report file>] --out <path>
-//   ledger.ts pre-clear     --ledger <path> --unit <#> --worktree <path> --tree <sha> [--base <ref>]
 //   ledger.ts set           --ledger <path> --unit <#> <Column>=<value>...
 //   ledger.ts add           --ledger <path> --section <heading> <line>...
 // `report` records a unit's report in its row and in the Review hunks, Decisions and Parked
@@ -14,10 +13,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { parseArgs } from "node:util";
-import { run } from "../../../../agents/lib/proc.ts";
 import {
-  changeHash,
   findUnitsRow,
   updateRow,
   withLedgerLock,
@@ -148,48 +144,10 @@ const numberedCount = (text: string, heading: string) => {
 const HOLD = "取り消せない操作";
 const HOLD_FOREIGN = ["権限・信頼境界", "秘密情報・認証"];
 
-const PRE_CLEAR = /^PRE_CLEAR \(([0-9a-f]{16})\)$/;
-
-// Resolves the base commit for a unit's diff so a clean rebase onto a newer base
-// produces the same changeHash: prefers `merge-base(ref, baseRef)` when baseRef resolves,
-// falling back to the ledger row's Start sha.
-export async function resolveDiffBase(
-  worktree: string,
-  ref: string,
-  startSha: string,
-  base?: string,
-): Promise<string> {
-  const candidates: string[] = [];
-  if (base) {
-    candidates.push(base, `origin/${base}`);
-  } else {
-    const sym = await run("git", [
-      "-C",
-      worktree,
-      "symbolic-ref",
-      "--quiet",
-      "refs/remotes/origin/HEAD",
-    ]);
-    if (sym.code === 0 && sym.stdout.trim()) {
-      candidates.push(sym.stdout.trim());
-    }
-    candidates.push("origin/main", "origin/master");
-  }
-  for (const c of candidates) {
-    const mb = await run("git", ["-C", worktree, "merge-base", ref, c]);
-    if (mb.code === 0 && FULL_SHA.test(mb.stdout.trim())) {
-      return mb.stdout.trim();
-    }
-  }
-  if (/^[0-9a-f]{7,40}$/.test(startSha)) return startSha;
-  throw new Error(`cannot resolve diff base in ${worktree}`);
-}
-
 export function recordReport(
   text: string,
   unit: string,
   r: Report,
-  opts?: { currentHash?: string | null },
 ): { text: string; summary: string[] } {
   const row = findUnitsRow(text, unit);
   const has = (c: string) => row.header.includes(c.toLowerCase());
@@ -209,21 +167,13 @@ export function recordReport(
   const existingCheck = row.header.includes("check")
     ? (row.cells[row.header.indexOf("check")] ?? "").replace(/`/g, "").trim()
     : "";
-  const pre = existingCheck.match(PRE_CLEAR);
-  let checkNote = existingCheck || (has("Check") ? "none" : "no column");
-  if (pre) {
-    if (status === "DONE" && opts?.currentHash && opts.currentHash === pre[1]) {
-      set.Check = "CLEAR (check 1)";
-      checkNote = "CLEAR (check 1) (promoted from PRE_CLEAR; diff unchanged)";
-    } else {
-      const why = status !== "DONE"
-        ? `STATUS is ${status}`
-        : opts?.currentHash
-        ? "diff changed since pre-review"
-        : "could not verify diff hash";
-      checkNote = `needs closing check (${why})`;
-    }
-  }
+  const checkNote = existingCheck || (has("Check") ? "none" : "no column");
+  const agentAt = row.header.indexOf("agent");
+  const existingAgent = agentAt >= 0
+    ? (row.cells[agentAt] ?? "").replace(/`/g, "").trim()
+    : null;
+  const missingAgent = existingAgent !== null &&
+    (!existingAgent || /^(-|—|none)$/i.test(existingAgent));
   let out = updateRow(row, { set });
   const prRef = pr.match(/\/pull\/(\d+)/)?.[1]
     ? `#${pr.match(/\/pull\/(\d+)/)![1]}`
@@ -257,6 +207,11 @@ export function recordReport(
     }`,
     `Worktree: ${one(r, "Worktree") || "none"}`,
     `Check so far: ${checkNote}`,
+    ...(missingAgent
+      ? [
+        `Warning: Agent column is empty (run \`ledger.ts set --ledger <path> --unit ${unit} Agent=<id>\`)`,
+      ]
+      : []),
     ...hunks.filter((h) => h.includes(HOLD)).map((h) =>
       `Holds the merge: ${h}`
     ),
@@ -331,29 +286,61 @@ async function writeLedger(path: string, text: string) {
 }
 
 const USAGE = `usage:
-  ledger.ts report        --ledger <path> --unit <#> --file <report file> [--base <ref>]
+  ledger.ts report        --ledger <path> --unit <#> --file <report file>
   ledger.ts advisor-brief --ledger <path> --unit <#> [--report <report file>] --out <path>
-  ledger.ts pre-clear     --ledger <path> --unit <#> --worktree <path> --tree <sha> [--base <ref>]
   ledger.ts set           --ledger <path> --unit <#> <Column>=<value>...
   ledger.ts add           --ledger <path> --section <heading> <line>...`;
 
+const VALUE_OPTS = new Set([
+  "ledger",
+  "unit",
+  "file",
+  "report",
+  "out",
+  "section",
+]);
+
+// node:util parseArgs treats `- ...` bullet lines passed to `add` as an unknown short option
+// unless the caller remembers `--`. Parse known `--opt` pairs directly so bullets pass through.
+export function parseCliArgs(args: string[]): {
+  values: Record<string, string | undefined>;
+  positionals: string[];
+} {
+  const values: Record<string, string | undefined> = {};
+  const positionals: string[] = [];
+  let afterDashDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (afterDashDash) {
+      positionals.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterDashDash = true;
+      continue;
+    }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = eq >= 0 ? a.slice(2, eq) : a.slice(2);
+      if (!VALUE_OPTS.has(name)) {
+        throw new Error(`Unknown option '--${name}'`);
+      }
+      if (eq >= 0) {
+        values[name] = a.slice(eq + 1);
+      } else {
+        if (i + 1 >= args.length) throw new Error(`Option '--${name}' requires a value`);
+        values[name] = args[++i]!;
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+  return { values, positionals };
+}
+
 async function main() {
   const [verb, ...rest] = process.argv.slice(2);
-  const { values, positionals } = parseArgs({
-    args: rest,
-    allowPositionals: true,
-    options: {
-      ledger: { type: "string" },
-      unit: { type: "string" },
-      file: { type: "string" },
-      report: { type: "string" },
-      out: { type: "string" },
-      section: { type: "string" },
-      worktree: { type: "string" },
-      tree: { type: "string" },
-      base: { type: "string" },
-    },
-  });
+  const { values, positionals } = parseCliArgs(rest);
   const fail = (why: string) => {
     console.error(`${why}\n${USAGE}`);
     process.exit(2);
@@ -370,46 +357,12 @@ async function main() {
       );
       process.exit(1);
     }
-    // Compute git diff hash outside withLedgerLock so slow git subprocesses never block
-    // concurrent merge-pr.ts ledger updates.
-    const snapshot = await readFile(ledgerPath, "utf8");
-    const preRow = findUnitsRow(snapshot, values.unit!);
-    const preCheckAt = preRow.header.indexOf("check");
-    const preCheckCell = preCheckAt >= 0
-      ? (preRow.cells[preCheckAt] ?? "").replace(/`/g, "").trim()
-      : "";
-    let currentHash: string | null = null;
-    if (
-      PRE_CLEAR.test(preCheckCell) &&
-      one(report, "STATUS") === "DONE" &&
-      one(report, "Worktree") &&
-      one(report, "Review head")
-    ) {
-      const wt = one(report, "Worktree");
-      const head = one(report, "Review head").split(/\s/)[0]!;
-      const startAt = preRow.header.indexOf("start sha");
-      const startSha = startAt >= 0
-        ? (preRow.cells[startAt] ?? "").replace(/`/g, "").trim()
-        : "";
-      try {
-        const baseRef = await resolveDiffBase(
-          wt,
-          head,
-          startSha,
-          values.base,
-        );
-        currentHash = await changeHash(wt, baseRef, head);
-      } catch {
-        currentHash = null;
-      }
-    }
     const summary = await withLedgerLock(ledgerPath, async () => {
       const text = await readFile(ledgerPath, "utf8");
       const { text: out, summary: lines } = recordReport(
         text,
         values.unit!,
         report,
-        { currentHash },
       );
       await writeLedger(ledgerPath, out);
       return lines;
@@ -456,35 +409,6 @@ async function main() {
     console.log(
       `Wrote advisor brief: ${values.out!} (${Buffer.byteLength(brief)} bytes)`,
     );
-  } else if (verb === "pre-clear") {
-    if (!values.unit || !values.worktree || !values.tree) {
-      fail("pre-clear needs --unit, --worktree and --tree");
-    }
-    if (!FULL_SHA.test(values.tree!)) {
-      fail("--tree must be a 40-character git tree sha");
-    }
-    const snapshot = await readFile(ledgerPath, "utf8");
-    const preRow = findUnitsRow(snapshot, values.unit!);
-    const startAt = preRow.header.indexOf("start sha");
-    const startSha = startAt >= 0
-      ? (preRow.cells[startAt] ?? "").replace(/`/g, "").trim()
-      : "";
-    const baseRef = await resolveDiffBase(
-      values.worktree!,
-      "HEAD",
-      startSha,
-      values.base,
-    );
-    const hash = await changeHash(values.worktree!, baseRef, values.tree!);
-    await withLedgerLock(ledgerPath, async () => {
-      const text = await readFile(ledgerPath, "utf8");
-      const row = findUnitsRow(text, values.unit!);
-      await writeLedger(
-        ledgerPath,
-        updateRow(row, { set: { Check: `PRE_CLEAR (${hash})` } }),
-      );
-    });
-    console.log(`unit ${values.unit}: Check set to PRE_CLEAR (${hash})`);
   } else if (verb === "set") {
     if (!values.unit || !positionals.length) {
       fail("set needs --unit and <Column>=<value>");

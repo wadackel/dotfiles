@@ -11,6 +11,7 @@ import {
   mergePr,
   type Options,
   readConditions,
+  summarizeRuns,
   updateRow,
   verifyMerged,
   withDirLock,
@@ -1508,3 +1509,21 @@ test("gh stack merge retries Exit 8 (stack file locked) before succeeding", () =
       await rm(lockDir, { recursive: true, force: true });
     }
   }));
+
+test("summarizeRuns folds duplicate (workflowName, conclusion) entries with ×N in first-seen order", () => {
+  const runs = [
+    { workflowName: "Re-run automerge-gate", status: "completed", conclusion: "skipped", url: "u1" },
+    { workflowName: "Re-run automerge-gate", status: "completed", conclusion: "success", url: "u2" },
+    { workflowName: "Re-run automerge-gate", status: "completed", conclusion: "skipped", url: "u3" },
+    { workflowName: "Re-run automerge-gate", status: "completed", conclusion: "skipped", url: "u4" },
+    { workflowName: "CI", status: "completed", conclusion: "cancelled", url: "u5" },
+    { workflowName: "Install", status: "completed", conclusion: "failure", url: "u6" },
+    { workflowName: "Homebrew", status: "in_progress", conclusion: "", url: "u7" },
+  ];
+  const { summary, bad } = summarizeRuns(runs, new Map([["CI", "abc1234"]]));
+  assertEquals(
+    summary,
+    "Re-run automerge-gate skipped ×3, Re-run automerge-gate success, CI cancelled (covered by abc1234), Install failure, Homebrew in_progress",
+  );
+  assertEquals(bad.map((r) => r.workflowName), ["Install"]);
+});
