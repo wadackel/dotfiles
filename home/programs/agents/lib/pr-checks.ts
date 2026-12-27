@@ -71,6 +71,8 @@ type RollupItem = {
 
 // Maps `gh pr view --json statusCheckRollup` entries into the same Check shape as `gh pr checks`,
 // letting callers fetch headRefOid, mergeStateStatus, reviewDecision, and checks in one GraphQL call.
+// The rollup keeps runs that a newer run of the same check replaced, a cancelled one included, so
+// it says whether anything still runs, not whether the PR passed: take the verdict from `listChecks`.
 export function parseStatusCheckRollup(rollup: unknown[]): Check[] {
   const checks: Check[] = [];
   for (const raw of rollup) {
@@ -185,15 +187,21 @@ export async function inspectLocalWorkflows(
   return { matchedRepo: true, hasChained, hasPush };
 }
 
-// When no chained workflow exists, a 5s settle with a 15s floor from first check appearance
-// avoids false early passes when a 2s labeler finishes before sibling CI workflows register.
+// A 5s settle with a 15s floor from first check appearance avoids false early passes when a 2s
+// labeler finishes before sibling CI workflows register. A longer wait for repositories with chained
+// workflows found nothing more: a `workflow_run` run belongs to the default branch, not to the PR.
+// One that posts a status on the PR's head later than this is missed.
+export const SHORT_SETTLE = {
+  settle: 5 * SECOND,
+  minAgeBeforeSettle: 15 * SECOND,
+};
+
+// For the runs on the default branch, where a chained workflow does add a run later.
 export function effectiveSettle(
   wf: LocalWorkflows | undefined,
   longSettle: number,
 ): { settle: number; minAgeBeforeSettle: number } {
-  if (wf?.matchedRepo && !wf.hasChained) {
-    return { settle: 5 * SECOND, minAgeBeforeSettle: 15 * SECOND };
-  }
+  if (wf?.matchedRepo && !wf.hasChained) return SHORT_SETTLE;
   return { settle: longSettle, minAgeBeforeSettle: 0 };
 }
 
@@ -283,8 +291,9 @@ export type Settled =
 
 /**
  * What to do before a look at the checks: `go` looks via `listChecks`, `{ checks }` supplies
- * checks already read in the same GraphQL query, `wait` skips this look (the PR does not show
- * the expected head yet), and `stop` ends the wait with its reason.
+ * the rollup read in the same GraphQL query (one point a look instead of three; the verdict still
+ * comes from `listChecks`), `wait` skips this look (the PR does not show the expected head yet),
+ * and `stop` ends the wait with its reason.
  */
 export type Gate = "go" | "wait" | { stop: string } | { checks: Check[] };
 
@@ -311,7 +320,7 @@ class Stopped {
 }
 
 // Waits until the PR's checks have all finished and stayed the same for a short while,
-// since a workflow that another one starts appears only after the first.
+// since the checks of one push are not all registered at once.
 export async function settleChecks(
   deps: Clock & { gh: Gh },
   input: SettleInput,
@@ -333,7 +342,8 @@ export async function settleChecks(
   };
   const waiting = (checks: Check[]) =>
     pending(checks).filter((c) => !idle(c)).length > 0;
-  const key = (cs: Check[]) => cs.map((c) => `${c.name}=${c.bucket}`).sort();
+  const key = (cs: Check[]) =>
+    cs.map((c) => `${c.name}=${c.bucket}`).sort().join("\n");
 
   const appeared = await until(deps, limits.appear, async () => {
     const got = await look("appear");
@@ -360,9 +370,16 @@ export async function settleChecks(
     const again = await look("finish");
     if (again instanceof Stopped || again === undefined) return again;
     last = again;
-    return key(again).join("\n") === key(got).join("\n") ? again : undefined;
+    if (key(again) !== key(got)) return undefined;
+    const verdict = await listChecks(deps.gh, repo, pr, fields);
+    if (!verdict.length || waiting(verdict)) return undefined;
+    return verdict;
   }, poll);
-  if (!finished) return { kind: "timeout", checks: last };
+  if (!finished) {
+    // `gh pr checks` leaves out a replaced run that is still going; only the last look names it.
+    const listed = await listChecks(deps.gh, repo, pr, fields).catch(() => last);
+    return { kind: "timeout", checks: waiting(listed) ? listed : last };
+  }
   if (finished instanceof Stopped) {
     return { kind: "stopped", reason: finished.reason };
   }

@@ -1191,6 +1191,39 @@ test("deferred CI waits for checks starting empty, records ALL_PASS head, and me
     assertEquals(merges(sim).length, 1);
   }));
 
+test("a cancelled run that a newer run replaced does not hold the merge", () =>
+  scenario(nothing, async (sim) => {
+    const text = await readFile(sim.ledger, "utf8");
+    await writeFile(
+      sim.ledger,
+      updateRow(findUnitsRow(text, "2"), {
+        set: {
+          Review: `PASS at ${sim.startHead}`,
+          "ALL_PASS head": "none (CI deferred)",
+        },
+      }),
+    );
+    const run = { __typename: "CheckRun", name: "title", status: "COMPLETED" };
+    const baseDeps = fakeDeps(sim);
+    const deps: Deps = {
+      ...baseDeps,
+      gh: async (args, o) => {
+        const r = await baseDeps.gh(args, o);
+        if (args[0] !== "pr" || args[1] !== "view") return r;
+        return ok({
+          ...JSON.parse(r.stdout),
+          statusCheckRollup: [
+            { ...run, conclusion: "SUCCESS" },
+            { ...run, conclusion: "CANCELLED" },
+          ],
+        });
+      },
+    };
+    const out = await mergePr(opts(sim, { noWait: true }), deps);
+    assertEquals(out.result, "landed", out.lines.join("\n"));
+    assertEquals(merges(sim).length, 1);
+  }));
+
 test("deferred CI returns iterate on failing check or CHANGES_REQUESTED, and refuses when no checks appear", async () => {
   await scenario(nothing, async (sim) => {
     const text = await readFile(sim.ledger, "utf8");

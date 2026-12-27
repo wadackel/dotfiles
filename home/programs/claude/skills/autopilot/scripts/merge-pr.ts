@@ -40,6 +40,7 @@ import {
   parseStatusCheckRollup,
   pending,
   settleChecks,
+  SHORT_SETTLE,
   until as untilLimit,
 } from "../../../../agents/lib/pr-checks.ts";
 import { run } from "../../../../agents/lib/proc.ts";
@@ -93,7 +94,6 @@ export const LIMITS = {
   poll: 20 * SECOND,
   checksAppear: 10 * MINUTE,
   checksFinish: 45 * MINUTE,
-  checksSettle: 30 * SECOND,
   mergeable: 2 * MINUTE,
   runsAppear: 2 * MINUTE,
   runsFinish: 30 * MINUTE,
@@ -660,13 +660,8 @@ async function settledChecks(
   pr: number,
   head: string,
   previous?: string,
-  wf?: LocalWorkflows,
   unlocked = false,
 ): Promise<Check[] | "none" | "timeout" | "moved"> {
-  const { settle, minAgeBeforeSettle } = effectiveSettle(
-    wf,
-    LIMITS.checksSettle,
-  );
   const pollBase = unlocked ? deferredPoll : finishPoll;
   const poll = deps.random ? jittered(pollBase, deps.random) : pollBase;
   const apPoll = deps.random ? jittered(appearPoll, deps.random) : appearPoll;
@@ -676,8 +671,7 @@ async function settledChecks(
     limits: {
       appear: LIMITS.checksAppear,
       finish: LIMITS.checksFinish,
-      settle,
-      minAgeBeforeSettle,
+      ...SHORT_SETTLE,
       appearPoll: apPoll,
       poll,
     },
@@ -857,7 +851,6 @@ async function waitRebasedChecks(
   unlocked: boolean,
 ): Promise<void> {
   const iterate = (why: string) => new Stop("iterate", why);
-  const wf = deps.workflows ? await deps.workflows(repo) : undefined;
   await appendMergeEvent(opts.ledger, {
     ts: deps.now(),
     unit: opts.unit,
@@ -871,7 +864,6 @@ async function waitRebasedChecks(
     pr,
     pushed.head,
     pushed.old,
-    wf,
     unlocked,
   );
   await appendMergeEvent(opts.ledger, {
@@ -1425,7 +1417,6 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
                 pr,
                 head,
                 undefined,
-                wf,
                 true,
               );
               await appendMergeEvent(opts.ledger, {
@@ -1475,7 +1466,6 @@ export async function mergePr(opts: Options, deps: Deps): Promise<Outcome> {
                   pr,
                   head,
                   undefined,
-                  wf,
                   true,
                 );
                 await appendMergeEvent(opts.ledger, {

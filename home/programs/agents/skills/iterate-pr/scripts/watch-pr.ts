@@ -21,16 +21,15 @@ import {
   appearPoll,
   type Check,
   type Clock,
-  effectiveSettle,
   failing,
   finishPoll,
   type Gh,
-  inspectLocalWorkflows,
-  type LocalWorkflows,
   MINUTE,
+  parseStatusCheckRollup,
   pending,
   SECOND,
   settleChecks,
+  SHORT_SETTLE,
   until,
 } from "../../../lib/pr-checks.ts";
 import { run } from "../../../lib/proc.ts";
@@ -39,8 +38,6 @@ export type Deps = Clock & {
   gh: Gh;
   /** Saves a full job log and returns its path. */
   saveLog: (name: string, text: string) => Promise<string>;
-  /** Inspects local workflow triggers when cwd matches the target repo. */
-  workflows?: (repo: string) => Promise<LocalWorkflows>;
 };
 
 export type Options = {
@@ -58,7 +55,6 @@ export type Options = {
 export const LIMITS = {
   poll: 20 * SECOND,
   appear: 2 * MINUTE,
-  settle: 30 * SECOND,
   finish: 45 * MINUTE,
   botWait: 10 * MINUTE,
   botPoll: 30 * SECOND,
@@ -141,9 +137,10 @@ type PrView = {
   headRefOid: string;
   baseRefName: string;
   mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  statusCheckRollup?: unknown[];
 };
 
-const viewPr = (deps: Deps, repo: string, pr: number) =>
+const viewPr = (deps: Deps, repo: string, pr: number, withChecks = false) =>
   ghJson<PrView>(deps, [
     "pr",
     "view",
@@ -151,7 +148,9 @@ const viewPr = (deps: Deps, repo: string, pr: number) =>
     "-R",
     repo,
     "--json",
-    "url,state,isDraft,headRefOid,baseRefName,mergeable",
+    `url,state,isDraft,headRefOid,baseRefName,mergeable${
+      withChecks ? ",statusCheckRollup" : ""
+    }`,
   ]);
 
 // A check that will not finish without a person: a job held by an environment's approval
@@ -981,8 +980,6 @@ export async function watchPr(opts: Options, deps: Deps): Promise<string> {
     report.state = "conflict";
   } else {
     let movedTo = "";
-    const wf = deps.workflows ? await deps.workflows(repo) : undefined;
-    const { settle, minAgeBeforeSettle } = effectiveSettle(wf, LIMITS.settle);
     const settled = await settleChecks(deps, {
       repo,
       pr,
@@ -990,20 +987,19 @@ export async function watchPr(opts: Options, deps: Deps): Promise<string> {
       limits: {
         appear: LIMITS.appear,
         finish: opts.limit,
-        settle,
-        minAgeBeforeSettle,
+        ...SHORT_SETTLE,
         appearPoll,
         poll: finishPoll,
       },
       gate: async () => {
-        const v = await viewPr(deps, repo, pr);
+        const v = await viewPr(deps, repo, pr, true);
         if (v.state !== "OPEN") return { stop: v.state.toLowerCase() };
         if (v.headRefOid !== view.headRefOid) {
           movedTo = v.headRefOid;
           return { stop: "head-moved" };
         }
         if (v.mergeable === "CONFLICTING") return { stop: "conflict" };
-        return "go";
+        return { checks: parseStatusCheckRollup(v.statusCheckRollup ?? []) };
       },
       idle: awaitsApproval,
     });
@@ -1148,7 +1144,6 @@ async function main() {
     gh: (args) => run("gh", args),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
-    workflows: (repo) => inspectLocalWorkflows(process.cwd(), repo),
     saveLog: async (name, text) => {
       dir ??= await mkdtemp(join(tmpdir(), "watch-pr-"));
       const path = join(dir, name);

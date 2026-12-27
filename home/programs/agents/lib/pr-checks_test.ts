@@ -18,6 +18,7 @@ import {
   parseStatusCheckRollup,
   settleChecks,
   type Settled,
+  SHORT_SETTLE,
   until,
 } from "./pr-checks.ts";
 import { run, type RunResult } from "./proc.ts";
@@ -116,6 +117,46 @@ test("a check that appears during the settle restarts it", async () => {
   assertEquals(t >= 3 * MIN, true);
 });
 
+test("the verdict comes from gh pr checks, not from a rollup holding a replaced run", async () => {
+  const replaced = [...pass, { name: "t", bucket: "cancel" }];
+  const [r] = await settle(() => pass, () => ({ checks: replaced }));
+  assertEquals(r, { kind: "settled", checks: pass });
+});
+
+test("a failure only gh pr checks shows is not passed over", async () => {
+  const bad = [{ name: "t", bucket: "fail" }];
+  const [r] = await settle(() => bad, () => ({ checks: pass }));
+  assertEquals(r, { kind: "settled", checks: bad });
+});
+
+test("a finished rollup waits while gh pr checks still shows a pending check", async () => {
+  const [r, t] = await settle(
+    (t) => [{ name: "t", bucket: t < 3 * MIN ? "pending" : "pass" }],
+    () => ({ checks: pass }),
+  );
+  assertEquals(r, { kind: "settled", checks: pass });
+  assertEquals(t >= 3 * MIN, true);
+});
+
+test("a timeout lists what gh pr checks shows, and the last look when that fails", async () => {
+  const running = { name: "e2e", bucket: "pending" };
+  const looked = [...pass, { name: "t", bucket: "cancel" }, running];
+  const [r] = await settle(() => [...pass, running], () => ({ checks: looked }));
+  assertEquals(r, { kind: "timeout", checks: [...pass, running] });
+  const [replaced] = await settle(() => pass, () => ({ checks: looked }));
+  assertEquals(replaced, { kind: "timeout", checks: looked });
+  const [down] = await settle(() => "HTTP 502", () => ({ checks: looked }));
+  assertEquals(down, { kind: "timeout", checks: looked });
+});
+
+test("only the runs on the default branch wait longer for a chained workflow", () => {
+  const wf = { matchedRepo: true, hasChained: false, hasPush: true };
+  const long = { settle: MIN, minAgeBeforeSettle: 0 };
+  assertEquals(effectiveSettle(wf, MIN), SHORT_SETTLE);
+  assertEquals(effectiveSettle({ ...wf, hasChained: true }, MIN), long);
+  assertEquals(effectiveSettle(undefined, MIN), long);
+});
+
 test("until rethrows a probe still failing at the limit", async () => {
   const { deps } = clockAndGh(() => []);
   await assertRejects(
@@ -155,18 +196,13 @@ test("progressive polls and minAgeBeforeSettle guard fast labeler races", async 
       return { code: 0, signal: null, stdout: JSON.stringify(checks), stderr: "" };
     },
   };
-  const { settle: s, minAgeBeforeSettle } = effectiveSettle(
-    { matchedRepo: true, hasChained: false, hasPush: true },
-    30_000,
-  );
   const res = await settleChecks(deps, {
     repo: "o/r",
     pr: 1,
     limits: {
       appear: 2 * MIN,
       finish: 10 * MIN,
-      settle: s,
-      minAgeBeforeSettle,
+      ...SHORT_SETTLE,
       appearPoll,
       poll: finishPoll,
     },
@@ -250,7 +286,7 @@ test("parseStatusCheckRollup maps CheckRun and StatusContext entries to Check bu
   );
 });
 
-test("settleChecks skips listChecks when gate returns inline checks", async () => {
+test("settleChecks reads gh pr checks once, for the verdict, when the gate returns the rollup", async () => {
   let ghCalls = 0;
   let t = 0;
   const deps = {
@@ -260,17 +296,24 @@ test("settleChecks skips listChecks when gate returns inline checks", async () =
     },
     gh: async (): Promise<RunResult> => {
       ghCalls++;
-      return { code: 0, signal: null, stdout: "[]", stderr: "" };
+      return {
+        code: 0,
+        signal: null,
+        stdout: JSON.stringify(pass),
+        stderr: "",
+      };
     },
   };
   const settled = await settleChecks(deps, {
     repo: "o/r",
     pr: 1,
     limits: LIMITS,
-    gate: async () => ({ checks: pass }),
+    gate: async () => ({
+      checks: t < 5 * MIN ? [{ name: "t", bucket: "pending" }] : pass,
+    }),
   });
   assertEquals(settled, { kind: "settled", checks: pass });
-  assertEquals(ghCalls, 0);
+  assertEquals(ghCalls, 1);
 });
 
 test("until backs off exponentially on rate-limit errors and jittered stays bounded", async () => {

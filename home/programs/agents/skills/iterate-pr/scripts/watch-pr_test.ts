@@ -56,6 +56,8 @@ type Sim = {
     isDraft?: boolean;
   };
   checks: (t: number) => Check[] | "none";
+  /** Names of cancelled runs a newer run replaced: in the rollup, not in `gh pr checks`. */
+  replaced: string[];
   feedback: (t: number) => FeedbackInput;
   logs: Record<string, string>;
   jobs: Record<string, unknown>;
@@ -84,11 +86,31 @@ const emptyFeedback = (): Feedback => ({
   comments: { totalCount: 0, nodes: [] },
 });
 
+const UNFINISHED = /^(IN_PROGRESS|QUEUED|WAITING|PENDING)$/;
+const rollup = (checks: Check[] | "none", replaced: string[]) => [
+  ...(checks === "none" ? [] : checks).map((c) => ({
+    __typename: "CheckRun",
+    name: c.name,
+    workflowName: c.workflow,
+    detailsUrl: c.link,
+    ...(UNFINISHED.test(c.state ?? "")
+      ? { status: c.state, conclusion: "" }
+      : { status: "COMPLETED", conclusion: c.state }),
+  })),
+  ...replaced.map((name) => ({
+    __typename: "CheckRun",
+    name,
+    status: "COMPLETED",
+    conclusion: "CANCELLED",
+  })),
+];
+
 function sim(extra: Partial<Sim> = {}): Sim {
   return {
     t: Date.UTC(2026, 11, 1, 1),
     view: () => ({ state: "OPEN", headRefOid: HEAD, mergeable: "MERGEABLE" }),
     checks: () => [{ name: "test", bucket: "pass", state: "SUCCESS" }],
+    replaced: [],
     feedback: () => ({}),
     logs: {},
     jobs: {},
@@ -127,6 +149,9 @@ function fakeDeps(s: Sim): Deps {
           isDraft: false,
           baseRefName: "main",
           ...s.view(s.t),
+          ...(args.at(-1)!.includes("statusCheckRollup")
+            ? { statusCheckRollup: rollup(s.checks(s.t), s.replaced) }
+            : {}),
         });
       }
       if (a === "pr" && b === "checks") {
@@ -305,7 +330,7 @@ test("all passing with nothing to read is one line", async () => {
   assertEquals(out.split("\n").length, 1);
   assertMatch(
     out,
-    /^pass: https:\/\/github\.com\/o\/r\/pull\/7 at a{40}; 1 checks passed; 0 unresolved threads; seen 2026-12-01T00:59:30Z$/,
+    /^pass: https:\/\/github\.com\/o\/r\/pull\/7 at a{40}; 1 checks passed; 0 unresolved threads; seen 2026-12-01T00:59:15Z$/,
   );
 });
 
@@ -319,6 +344,16 @@ test("waits for pending checks, then settles", async () => {
   const out = await watchPr(opts(), fakeDeps(s));
   assertMatch(out, /^pass: /);
   assert(s.t >= Date.UTC(2026, 11, 1, 1, 10));
+  assertEquals(
+    s.calls.filter((c) => c[1] === "checks").length,
+    1,
+    "each look is one gh pr view; gh pr checks runs once, for the verdict",
+  );
+});
+
+test("a cancelled run that a newer run replaced does not fail the PR", async () => {
+  const out = await watchPr(opts(), fakeDeps(sim({ replaced: ["test"] })));
+  assertMatch(out, /^pass: .*; 1 checks passed;/);
 });
 
 test("a push during the wait ends it with the new head", async () => {
@@ -377,6 +412,11 @@ test("checks still running at the limit are pending, with their names", async ()
   const out = await watchPr(opts({ limit: 3 * MIN }), fakeDeps(s));
   assertMatch(out, /^pending: .*1 of 2 checks still running after 3 min/);
   assertMatch(out, /Still running:\n- "e2e"/);
+  s.replaced = ["lint"];
+  assertNotMatch(
+    await watchPr(opts({ limit: 3 * MIN }), fakeDeps(s)),
+    /failed so far|Failed checks/,
+  );
 });
 
 test("a closed or merged PR says so and stops", async () => {
