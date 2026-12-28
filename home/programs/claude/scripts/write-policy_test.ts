@@ -437,14 +437,18 @@ test("hasInlinePythonFileWrite lets a write through only when every target is in
   // Path('/tmp/...').write_text(...) and variable-assigned Path('/tmp/...') stay allowed in scratch.
   assertEquals(
     hasInlinePythonFileWrite(
-      py("from pathlib import Path\nPath('/tmp/autopilot-u1/a.txt').write_text('hi')"),
+      py(
+        "from pathlib import Path\nPath('/tmp/batch-u1/a.txt').write_text('hi')",
+      ),
       repo,
     ),
     false,
   );
   assertEquals(
     hasInlinePythonFileWrite(
-      py("import pathlib\np = pathlib.Path('/tmp/autopilot-u1/b.bin')\np.write_bytes(b'x')"),
+      py(
+        "import pathlib\np = pathlib.Path('/tmp/batch-u1/b.bin')\np.write_bytes(b'x')",
+      ),
       repo,
     ),
     false,

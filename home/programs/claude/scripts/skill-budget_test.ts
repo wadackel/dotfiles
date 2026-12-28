@@ -10,11 +10,9 @@ const BUDGETS: Record<string, number> = {
   // 2900 → 3150 when /do became shared: agents without the named reviewers get
   // only the prompt, so rules that lived in Claude's agent definitions moved in.
   "home/programs/agents/skills/do": 3150,
-  // Keeps SKILL.md under Claude Code's 5,000-token post-compaction re-attach cap.
-  "home/programs/claude/skills/autopilot/SKILL.md": 2900,
-  "home/programs/claude/skills/autopilot": 4700,
-  "home/programs/claude/agents/autopilot-unit.md": 2050,
-  "home/programs/claude/agents/autopilot-advisor.md": 750,
+  // The version this replaced had a budget of 7,500 words with its two agents, plus a
+  // ledger script. A line is added only for a failure seen in a run.
+  "home/programs/agents/skills/autopilot": 950,
 };
 
 const root = join(import.meta.dirname, "../../../..");

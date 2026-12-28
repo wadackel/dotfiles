@@ -1,27 +1,19 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { assertEquals, assertRejects } from "@std/assert";
 import { test } from "bun:test";
 import {
   appearPoll,
   type Check,
-  deferredPoll,
-  effectiveSettle,
   finishPoll,
   type Gate,
-  inspectLocalWorkflows,
   isRateLimitError,
-  jittered,
   listChecks,
-  parseGithubRepo,
   parseStatusCheckRollup,
   settleChecks,
   type Settled,
   SHORT_SETTLE,
   until,
 } from "./pr-checks.ts";
-import { run, type RunResult } from "./proc.ts";
+import type { RunResult } from "./proc.ts";
 
 const MIN = 60_000;
 const LIMITS = { appear: 2 * MIN, finish: 10 * MIN, settle: 30_000 };
@@ -141,20 +133,15 @@ test("a finished rollup waits while gh pr checks still shows a pending check", a
 test("a timeout lists what gh pr checks shows, and the last look when that fails", async () => {
   const running = { name: "e2e", bucket: "pending" };
   const looked = [...pass, { name: "t", bucket: "cancel" }, running];
-  const [r] = await settle(() => [...pass, running], () => ({ checks: looked }));
+  const [r] = await settle(
+    () => [...pass, running],
+    () => ({ checks: looked }),
+  );
   assertEquals(r, { kind: "timeout", checks: [...pass, running] });
   const [replaced] = await settle(() => pass, () => ({ checks: looked }));
   assertEquals(replaced, { kind: "timeout", checks: looked });
   const [down] = await settle(() => "HTTP 502", () => ({ checks: looked }));
   assertEquals(down, { kind: "timeout", checks: looked });
-});
-
-test("only the runs on the default branch wait longer for a chained workflow", () => {
-  const wf = { matchedRepo: true, hasChained: false, hasPush: true };
-  const long = { settle: MIN, minAgeBeforeSettle: 0 };
-  assertEquals(effectiveSettle(wf, MIN), SHORT_SETTLE);
-  assertEquals(effectiveSettle({ ...wf, hasChained: true }, MIN), long);
-  assertEquals(effectiveSettle(undefined, MIN), long);
 });
 
 test("until rethrows a probe still failing at the limit", async () => {
@@ -193,7 +180,12 @@ test("progressive polls and minAgeBeforeSettle guard fast labeler races", async 
           { name: "labeler", bucket: "pass" },
           { name: "ci", bucket: "pass" },
         ];
-      return { code: 0, signal: null, stdout: JSON.stringify(checks), stderr: "" };
+      return {
+        code: 0,
+        signal: null,
+        stdout: JSON.stringify(checks),
+        stderr: "",
+      };
     },
   };
   const res = await settleChecks(deps, {
@@ -216,57 +208,38 @@ test("progressive polls and minAgeBeforeSettle guard fast labeler races", async 
   assertEquals(sleeps.at(-1), 5_000);
 });
 
-test("inspectLocalWorkflows handles .yml/.yaml and fails safe on repo mismatch", async () => {
-  assertEquals(parseGithubRepo("git@github.com:org/repo.git"), "org/repo");
-  assertEquals(parseGithubRepo("https://github.com/org/repo"), "org/repo");
-  const dir = await mkdtemp(join(tmpdir(), "pr-checks-wf-"));
-  try {
-    await run("git", ["-C", dir, "init", "-q"]);
-    await run("git", [
-      "-C",
-      dir,
-      "remote",
-      "add",
-      "origin",
-      "https://github.com/o/r.git",
-    ]);
-    await mkdir(join(dir, ".github/workflows"), { recursive: true });
-    await writeFile(
-      join(dir, ".github/workflows/ci.yaml"),
-      "on:\n  pull_request:\njobs: {}\n",
-    );
-    assertEquals(await inspectLocalWorkflows(dir, "o/r"), {
-      matchedRepo: true,
-      hasChained: false,
-      hasPush: false,
-    });
-    // Repo mismatch falls back conservatively.
-    assertEquals(await inspectLocalWorkflows(dir, "other/repo"), {
-      matchedRepo: false,
-      hasChained: true,
-      hasPush: true,
-    });
-    await writeFile(
-      join(dir, ".github/workflows/deploy.yml"),
-      "on:\n  push:\n  workflow_run:\njobs: {}\n",
-    );
-    assertEquals(await inspectLocalWorkflows(dir, "o/r"), {
-      matchedRepo: true,
-      hasChained: true,
-      hasPush: true,
-    });
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 test("parseStatusCheckRollup maps CheckRun and StatusContext entries to Check buckets", () => {
   const parsed = parseStatusCheckRollup([
-    { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" },
-    { __typename: "CheckRun", name: "lint", status: "IN_PROGRESS", conclusion: null },
-    { __typename: "CheckRun", name: "docs", status: "COMPLETED", conclusion: "SKIPPED" },
-    { __typename: "CheckRun", name: "bench", status: "COMPLETED", conclusion: "FAILURE" },
-    { __typename: "CheckRun", name: "old", status: "COMPLETED", conclusion: "CANCELLED" },
+    {
+      __typename: "CheckRun",
+      name: "ci",
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+    },
+    {
+      __typename: "CheckRun",
+      name: "lint",
+      status: "IN_PROGRESS",
+      conclusion: null,
+    },
+    {
+      __typename: "CheckRun",
+      name: "docs",
+      status: "COMPLETED",
+      conclusion: "SKIPPED",
+    },
+    {
+      __typename: "CheckRun",
+      name: "bench",
+      status: "COMPLETED",
+      conclusion: "FAILURE",
+    },
+    {
+      __typename: "CheckRun",
+      name: "old",
+      status: "COMPLETED",
+      conclusion: "CANCELLED",
+    },
     { __typename: "StatusContext", context: "gate/all", state: "SUCCESS" },
     { __typename: "StatusContext", context: "gate/wait", state: "PENDING" },
     { __typename: "StatusContext", context: "gate/err", state: "ERROR" },
@@ -316,8 +289,11 @@ test("settleChecks reads gh pr checks once, for the verdict, when the gate retur
   assertEquals(ghCalls, 1);
 });
 
-test("until backs off exponentially on rate-limit errors and jittered stays bounded", async () => {
-  assertEquals(isRateLimitError(new Error("HTTP 403: API rate limit exceeded")), true);
+test("until backs off exponentially on rate-limit errors", async () => {
+  assertEquals(
+    isRateLimitError(new Error("HTTP 403: API rate limit exceeded")),
+    true,
+  );
   assertEquals(isRateLimitError(new Error("HTTP 429 Too Many Requests")), true);
   assertEquals(isRateLimitError(new Error("network reset")), false);
   const sleeps: number[] = [];
@@ -341,7 +317,4 @@ test("until backs off exponentially on rate-limit errors and jittered stays boun
   );
   assertEquals(res, "ok");
   assertEquals(sleeps, [20_000, 40_000]);
-  const j = jittered(deferredPoll, () => 0);
-  assertEquals((j as (ms: number) => number)(0), 12_000);
-  assertEquals((j as (ms: number) => number)(4 * MIN), 24_000);
 });

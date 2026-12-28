@@ -173,9 +173,9 @@ test("allows a no-Bash reviewer given a .gate.diff path", async () => {
 test("allows any .diff or .patch path on the Diff file line, and rejects non-diff paths", async () => {
   for (
     const diffPath of [
-      "/tmp/autopilot-u7/u7.gate2.diff",
-      "/tmp/autopilot-u2/review.diff",
-      "/tmp/autopilot-u4/diff.patch",
+      "/tmp/batch-u7/u7.gate2.diff",
+      "/tmp/batch-u2/review.diff",
+      "/tmp/batch-u4/diff.patch",
     ]
   ) {
     const { code, stderr } = await runHook({
@@ -287,13 +287,13 @@ test("breaker-reviewer needs the verdict rule and the workspace sentence, not th
 test("allows labelled and markdown-formatted Diff file variants while keeping prose blocked", async () => {
   for (
     const line of [
-      "Diff file (whole change): /tmp/autopilot-u1/u1.diff",
-      "Diff file (only the fixes): /tmp/autopilot-u1/fix.patch",
-      "Full diff: /tmp/autopilot-u1/u1.diff",
-      "Check breaks nothing. Fix diff: /tmp/autopilot-u10/u10.fixes2.diff; whole change: /tmp/u10.diff",
-      "**Diff file:** `/tmp/autopilot-u1/u1.diff`",
-      "- Diff file: /tmp/autopilot-u1/u1.diff",
-      "`Diff file: /tmp/autopilot-u1/u1.diff`",
+      "Diff file (whole change): /tmp/batch-u1/u1.diff",
+      "Diff file (only the fixes): /tmp/batch-u1/fix.patch",
+      "Full diff: /tmp/batch-u1/u1.diff",
+      "Check breaks nothing. Fix diff: /tmp/batch-u10/u10.fixes2.diff; whole change: /tmp/u10.diff",
+      "**Diff file:** `/tmp/batch-u1/u1.diff`",
+      "- Diff file: /tmp/batch-u1/u1.diff",
+      "`Diff file: /tmp/batch-u1/u1.diff`",
     ]
   ) {
     const { code, stderr } = await runHook({
@@ -330,7 +330,10 @@ test("reports both missing verdict rule and missing diff/read-only requirement i
 
   const withBash = await runHook({
     tool_name: "Agent",
-    tool_input: { subagent_type: "database-reviewer", prompt: "Check migration." },
+    tool_input: {
+      subagent_type: "database-reviewer",
+      prompt: "Check migration.",
+    },
   });
   assertEquals(withBash.code, 2);
   assertStringIncludes(withBash.stderr, "without the verdict rule");

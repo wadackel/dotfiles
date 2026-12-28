@@ -263,7 +263,7 @@ export async function proposeVocab(
 
 // --- Summary pacing ---
 
-// A Stop comes at the end of every turn, and an autopilot controller ends a
+// A Stop comes at the end of every turn, and an /autopilot conversation ends a
 // turn on every notification, so summarizing on each new user entry (tool
 // results included) called the model about 150 times a day. Counting only
 // typed prompts would freeze Agentower's task line for the whole of a long

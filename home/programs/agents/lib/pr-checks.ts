@@ -1,11 +1,9 @@
 /**
- * Waits for a pull request's checks, for the scripts that act on a PR once CI is done
- * (iterate-pr's watch-pr.ts, autopilot's merge-pr.ts). The wait lives here alone, so a
+ * Waits for a pull request's checks, for a script that acts on a PR once CI is done
+ * (iterate-pr's watch-pr.ts). The wait lives here alone, so a
  * switch from polling to `gh event listen` is a change to this file.
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { run, type RunResult } from "./proc.ts";
+import type { RunResult } from "./proc.ts";
 
 export type Gh = (
   args: string[],
@@ -37,21 +35,6 @@ export const appearPoll: PollInterval = (elapsedMs) =>
   elapsedMs < 30 * SECOND ? 5 * SECOND : POLL;
 export const finishPoll: PollInterval = (elapsedMs) =>
   elapsedMs < 3 * MINUTE ? 10 * SECOND : POLL;
-// Background unlocked pollers run in parallel across PRs, so steady-state polling backs off
-// to 30s to stay safely under GitHub's 5,000 GraphQL points/hour ceiling.
-export const deferredPoll: PollInterval = (elapsedMs) =>
-  elapsedMs < 3 * MINUTE ? 15 * SECOND : 30 * SECOND;
-
-export function jittered(
-  poll: PollInterval,
-  random: () => number = Math.random,
-): PollInterval {
-  return (elapsedMs) => {
-    const base = typeof poll === "function" ? poll(elapsedMs) : poll;
-    return Math.max(100, Math.round(base * (0.8 + random() * 0.4)));
-  };
-}
-
 export function isRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /rate limit|secondary rate|abuse detection|\b403\b|\b429\b/i.test(msg);
@@ -114,77 +97,14 @@ export function parseStatusCheckRollup(rollup: unknown[]): Check[] {
     checks.push({
       name,
       bucket,
-      state: status && status !== "COMPLETED" ? status : conclusion || undefined,
+      state: status && status !== "COMPLETED"
+        ? status
+        : conclusion || undefined,
       link: item.detailsUrl,
       workflow: item.workflowName,
     });
   }
   return checks;
-}
-
-export type LocalWorkflows = {
-  matchedRepo: boolean;
-  hasChained: boolean;
-  hasPush: boolean;
-};
-
-export function parseGithubRepo(remoteUrl: string): string | null {
-  const m = remoteUrl
-    .trim()
-    .match(/github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i);
-  return m ? m[1]! : null;
-}
-
-// Inspects local workflow triggers only when `cwd`'s origin remote matches `expectedRepo`,
-// failing safe to the conservative defaults when invoked from another directory or repo.
-export async function inspectLocalWorkflows(
-  cwd: string,
-  expectedRepo: string,
-): Promise<LocalWorkflows> {
-  const fallback: LocalWorkflows = {
-    matchedRepo: false,
-    hasChained: true,
-    hasPush: true,
-  };
-  const [remote, top] = await Promise.all([
-    run("git", ["-C", cwd, "remote", "get-url", "origin"]),
-    run("git", ["-C", cwd, "rev-parse", "--show-toplevel"]),
-  ]);
-  if (remote.code !== 0 || top.code !== 0) return fallback;
-  const originRepo = parseGithubRepo(remote.stdout);
-  if (!originRepo || originRepo.toLowerCase() !== expectedRepo.toLowerCase()) {
-    return fallback;
-  }
-  const wfDir = join(top.stdout.trim(), ".github/workflows");
-  if (!existsSync(wfDir)) {
-    return { matchedRepo: true, hasChained: false, hasPush: false };
-  }
-  let hasChained = false;
-  let hasPush = false;
-  try {
-    for (const name of readdirSync(wfDir)) {
-      if (!/\.ya?ml$/i.test(name)) continue;
-      const text = readFileSync(join(wfDir, name), "utf8");
-      if (
-        /^\s*(?:workflow_run|repository_dispatch)\s*:/m.test(text) ||
-        /\bon\s*:\s*(?:workflow_run|repository_dispatch)\b/m.test(text) ||
-        /\bon\s*:\s*\[[^\]]*\b(?:workflow_run|repository_dispatch)\b/m.test(
-          text,
-        )
-      ) {
-        hasChained = true;
-      }
-      if (
-        /^\s*push\s*:/m.test(text) ||
-        /\bon\s*:\s*(?:push\b|\[[^\]]*\bpush\b)/m.test(text)
-      ) {
-        hasPush = true;
-      }
-    }
-  } catch {
-    return fallback;
-  }
-  return { matchedRepo: true, hasChained, hasPush };
 }
 
 // A 5s settle with a 15s floor from first check appearance avoids false early passes when a 2s
@@ -195,15 +115,6 @@ export const SHORT_SETTLE = {
   settle: 5 * SECOND,
   minAgeBeforeSettle: 15 * SECOND,
 };
-
-// For the runs on the default branch, where a chained workflow does add a run later.
-export function effectiveSettle(
-  wf: LocalWorkflows | undefined,
-  longSettle: number,
-): { settle: number; minAgeBeforeSettle: number } {
-  if (wf?.matchedRepo && !wf.hasChained) return SHORT_SETTLE;
-  return { settle: longSettle, minAgeBeforeSettle: 0 };
-}
 
 const firstLine = (text: string) => text.trim().split("\n")[0] ?? "";
 
@@ -377,7 +288,9 @@ export async function settleChecks(
   }, poll);
   if (!finished) {
     // `gh pr checks` leaves out a replaced run that is still going; only the last look names it.
-    const listed = await listChecks(deps.gh, repo, pr, fields).catch(() => last);
+    const listed = await listChecks(deps.gh, repo, pr, fields).catch(() =>
+      last
+    );
     return { kind: "timeout", checks: waiting(listed) ? listed : last };
   }
   if (finished instanceof Stopped) {
