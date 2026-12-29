@@ -1101,10 +1101,28 @@ require("lazy").setup({
           end,
         })
 
+        vim.lsp.config("golyze", {
+          -- mise は cwd の設定で PATH を変えるため、開いたリポジトリが golyze を選べないようフルパスで書く
+          cmd = { "/etc/profiles/per-user/" .. vim.uv.os_get_passwd().username .. "/bin/golyze", "lsp" },
+          filetypes = { "go" },
+          -- root_markers は近い方を取り、go.work の下の module ごとに golyze が起動するため使わない
+          root_dir = function(bufnr, on_dir)
+            on_dir(vim.fs.root(bufnr, "go.work") or vim.fs.root(bufnr, "go.mod"))
+          end,
+          init_options = {
+            -- 検査はリポジトリのコード（Go のルールや cgo）を実行しうるため、clone 先全体は書かない
+            trusted = {
+              vim.fn.expand("~/develop/github.com/golyze/golyze"),
+              vim.fn.expand("~/develop/github.com/golyze/golyze-worktrees"),
+            },
+          },
+        })
+
         -- rust_analyzer: rustaceanvim が管理
         vim.lsp.enable({
           "astro",
           "denols",
+          "golyze",
           "gopls",
           "lua_ls",
           "terraformls",

@@ -35,6 +35,10 @@
       url = "github:wadackel/ctx-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    golyze = {
+      url = "github:golyze/golyze/nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -49,6 +53,7 @@
       mise-nix,
       codex-nix,
       ctx-nix,
+      golyze,
       ...
     }:
     let
@@ -70,6 +75,7 @@
           mise-nix
           codex-nix
           ctx-nix
+          golyze
           ;
       };
 
@@ -83,6 +89,7 @@
         codex-nix.overlays.default
         ctx-nix.overlays.default
         (_final: prev: {
+          golyze = golyze.packages.${system}.default;
           mvfst = prev.mvfst.overrideAttrs (old: {
             disabledTests = (old.disabledTests or [ ]) ++ [
               "QuicClientTransportAfterStartTest.RecvOneRttAck"

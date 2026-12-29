@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: ${{ (github.event.schedule == '0 18 * * 5' || inputs.mode == 'weekly') && 360 || 20 }}
     env:
       WEEKLY: ${{ github.event.schedule == '0 18 * * 5' || inputs.mode == 'weekly' }}
-      DAILY_INPUTS: nix-claude-code mo-nix mise-nix codex-nix ctx-nix
+      DAILY_INPUTS: nix-claude-code mo-nix mise-nix codex-nix ctx-nix golyze
       WEEKLY_INPUTS: nixpkgs home-manager nix-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

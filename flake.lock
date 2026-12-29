@@ -40,6 +40,27 @@
         "type": "github"
       }
     },
+    "golyze": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798511375,
+        "narHash": "sha256-tpBKfAMCpJ53JQaWJtO+OIddb/zRjoKxiFxVx7Dn00E=",
+        "owner": "golyze",
+        "repo": "golyze",
+        "rev": "dcc18d84f080fd2383b4b1606ac4380d56bdc880",
+        "type": "github"
+      },
+      "original": {
+        "owner": "golyze",
+        "ref": "nix",
+        "repo": "golyze",
+        "type": "github"
+      }
+    },
     "home-manager": {
       "inputs": {
         "nixpkgs": [
@@ -160,6 +181,7 @@
       "inputs": {
         "codex-nix": "codex-nix",
         "ctx-nix": "ctx-nix",
+        "golyze": "golyze",
         "home-manager": "home-manager",
         "mise-nix": "mise-nix",
         "mo-nix": "mo-nix",
