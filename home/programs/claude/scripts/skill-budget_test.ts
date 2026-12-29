@@ -7,9 +7,9 @@ import { assert } from "@std/assert";
 // prose fix per observed failure. A budget makes each growth a decision: raise it
 // here, in the same commit, with the failure (session id) the addition answers.
 const BUDGETS: Record<string, number> = {
-  // 2900 → 3150 when /do became shared: agents without the named reviewers get
-  // only the prompt, so rules that lived in Claude's agent definitions moved in.
-  "home/programs/agents/skills/do": 3150,
+  // Rules that only some agents' reviewer definitions carry count here too: agents
+  // without the named reviewers get only the prompt.
+  "home/programs/agents/skills/do": 2700,
   // The version this replaced had a budget of 7,500 words with its two agents, plus a
   // ledger script. A line is added only for a failure seen in a run.
   "home/programs/agents/skills/autopilot": 950,

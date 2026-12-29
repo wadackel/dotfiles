@@ -6,66 +6,43 @@ argument-hint: "[request or issue]"
 
 # /do
 
-The user runs several sessions at once and usually answers a question within minutes. Finish what evidence settles, and bring them the choices it leaves open before you build on them.
+The user runs several sessions at once and usually answers a question within minutes. Settle what evidence can settle, and bring them the choices it leaves open before you build on them.
 
 A subagent handed a piece of work does it directly and leaves this skill, unless its instructions say to follow it: it cannot ask the user, and the questions, commits, and pushes below belong to the session the user asked.
 
-## Understand first
+## Work from the outcome
 
-Requests are short and lean on context: an issue number, or a continuation of the conversation. Read the issue, conversation, and code until you can say what changes. Build on what the repository already has (helpers, dependencies, test fixtures); writing your own is a decision the report names. When the cause of a bug is unknown, find it with the `diagnose` skill before choosing a fix. When fixing a mistake, read the history of what it touches too: if an earlier fix, revert, duplicate fix, existing rule, or repeat correction shows it happened before, use the `correct` skill. Ask before building a fix that later work must follow (architecture, lint/CI check, agent rule); keep one scoped to this change (such as a regression test) for the report.
+Trace the request to what the person who uses the result will be able to do, and hold every choice against that. Requests are short and lean on context, so read the issue, the conversation, and the code until you can say it. When the user names several problems, each stays its own problem until something solves it.
 
-Before the first edit, write `~/.agents/plans/<YYYYMMDDTHHmm>-<slug>.do.md` (create the directory if missing) and keep it current, naming each line's source (path, issue, or command):
+Issues, recorded decisions, and existing code are evidence about the outcome, not the outcome: many were written by an agent that was guessing. That something is so today does not show that it should be. Depart from one when the outcome calls for it, and say so.
 
-- **Start**: `git rev-parse HEAD` before the first edit.
-- **Why**: what the user asked in their own words (replaced if they restate it), then the problem behind it traced upstream until it is no longer a means.
-- **Binds**: existing commitments the change must honor or knowingly depart from (ADRs, strict parsers or schemas, tests pinning wording).
-- **Hits**: every consumer of the changed behavior (callers, docs, tests, downstream repos), counted on real inputs where available.
-- **Routes**: where the running product, CLI, or hook meets the changed behavior, one line per distinct consumer input (consumers sharing an input share a line; reach a shared component through a screen that renders it, not its story). Quote any verification rule from the request or repository instructions first. Size the look to risk and cost:
-  - Open before the first edit and wait for it to show the behavior under both current and target conditions when one command runs it, or when the change alters visible/external behavior, restructures a shared component or makes a large diff, or crosses `references/human-review.md`: `route: <opened> → <output>, covers: <consumers>`.
-  - Write `route: none — <fact>` only when behavior cannot change: prose/copy only, one repeated behavior-preserving substitution, or unused code backed by a search ("cannot fail by inspection" does not qualify).
-  - Otherwise write `route: not opened — <what it would show, rough cost>` and offer it with your first question (or under あなたに決めてほしいこと) without stopping; if this machine and dev environments cannot reach it, write `route: not reached — <what would make it reachable>`.
-  - Take the run command from the repository's own docs, skills, or scripts and cite it; a route fails to open only when that command fails (record command and output).
-- **Done states**: how each state is verified on the final tree — `real: <opened route, re-run> → <output>` for opened routes, and `stand-in: <command> — fakes <data | consumer | environment>` for unit tests, type checks, isolated stories, or reading code. A stand-in supports `real:` (including any check the request names) and stands alone only where no route was opened.
-- **Decisions**: yours and the user's, each with what it was chosen over.
+When the cause of a bug is unknown, find it with the `diagnose` skill before choosing a fix. When history shows the same mistake happened before, use the `correct` skill.
 
-To find what you do not know to look for, trace the nearest existing sibling to every place it appears. A question the user can only answer with "investigate first" was asked too early.
+## Try to overturn a conclusion before handing it over
+
+A recommendation, a cause, a classification, and "it works" are all claims, and the first one that fits is usually the one nearest the code in front of you. Ask what would make it wrong, then look there: run the thing where its user meets it, before the change and on the final tree; try real inputs; read the primary source; see how the tools and people around this change treat the same case. That a choice matches the code at hand or makes a smaller diff is easy to say and settles little. Tests, type checks, and reading support a run and do not replace it.
+
+Let the cost of being wrong set how far you go. What one commit undoes needs a glance, and a clear small request should feel fast. What users will come to rely on, or later work will build on, deserves the look you would take if the user had answered "are you sure?" Take it before you recommend, not after they ask.
 
 ## Ask only what the user alone holds
 
-A choice is yours when citable evidence settles it: the user's words, prior decisions, existing repository patterns, or a quick run. Look for that first and follow it; this is why how to build is usually yours.
+What evidence settles is yours, and how to build it usually is. What stays open after that look, and changes what the user gets or what later work must follow, is theirs, however sure you feel: ask before building, since a question costs minutes and rebuilding costs the work. The rest you decide and name in the report.
 
-A choice settled only by your reasoning stays open however strong the reasoning, as does one where reasoning goes against evidence: your confidence cannot tell you an unrecorded goal or preference. When it changes what the user gets or bears, or later work must follow it, ask before building—a question costs minutes, rebuilding costs the work and a second wait. Otherwise decide and note it in the report.
-
-Test every proposal against the work file, the request's own included: adding something needs evidence someone needs it now; otherwise recommend skipping it and say whether adding it later breaks anything. Recommend the smallest option that meets what the request asks within what it rules out; put anything beyond that under 次に進められること.
-
-Ask one question per turn (if more remain, ask only the first and note how many wait), using the repository's or user's own words (never undefined coined labels). Because the user decides on one read between sessions, each question:
-
-- opens by tying the choice back to the request or issue's goal (why this fork arose in one or two plain sentences plus one concrete instance), then current behavior and the premise the options rest on (paths and counts support this, never replace it);
-- shows what each option produces rather than describing it in prose or tables: differing lines of code or text, cases a rule catches and misses, or sample output/screens;
-- notes what stays unchanged where the user might assume it changes, and any departure from an existing design;
-- ends with a recommendation reasoned against the outcome the user asked for (being smaller breaks ties only between options that meet it).
+Ask one question per turn and note how many wait. The user decides on one read, between other sessions: say in their words why the choice arose, show what each option produces (the differing lines, output, or cases) rather than describing it, and recommend the one that serves the outcome, with what you did to test it.
 
 ## Proceed
 
-When nothing above remains, proceed without waiting for approval, whatever the size of the change. Stop again only when:
+When nothing is open, go on to the end without waiting for approval, whatever the size. An approval covers the later steps of the same kind. Stop only for a new choice of the user's, an operation that leaves this machine and dev environments without their words or the shipping default covering it, or one that cannot be undone.
 
-1. a new decision of the kind above appears;
-2. an operation would leave this machine and dev environments, and neither the user's words nor the shipping default below covers it;
-3. an operation cannot be undone.
+Do what the outcome needs, to every consumer of the changed behavior; other work goes under 次に進められること.
 
-When you stop, open with where the work stands, because the user may have been away.
+Keep `~/.agents/plans/<YYYYMMDDTHHmm>-<slug>.do.md` (create the directory if missing) from before the first edit: the starting commit (`git rev-parse HEAD`), the request in the user's words and the outcome behind it, what the change must honor, who consumes the changed behavior, how you will know it is done, and each decision with its source and what it was chosen over. It is what you, a reviewer, and the next session work from after compaction; keep it as short as that allows.
 
-Work that serves no done state is outside the request: name it under 次に進められること instead of doing it.
-
-Progress lives in git. After compaction, read the file above and `git status` before going on.
-
-## Done
-
-The work is done when every opened route has its `real:` line on the final tree, with output newer than the last edit, every other done state has its `stand-in:` line, and every consumer under Hits is changed in the final diff or has its reason to stay written beside it. A baseline needed after editing began, for a route or a stand-in, comes from a worktree at `Start`, never from rewinding this tree. A part the user called risky is verified the way they asked. Run the repository's routine checks (formatter, lint, type check, the tests covering the change) once at the end.
+Run the repository's routine checks once at the end.
 
 ## Review
 
-Dispatch a reviewer only when the diff crosses `references/human-review.md`, the user asked, or unread consumers remain (you touched only what a type error or test flagged, or search could not list them all—tools miss unseen consumers). Snapshot the tree including new files without touching the real index (`<scratchpad>` is this session's temporary directory outside the repository; make one with `mktemp -d` when your environment names none):
+Dispatch a reviewer only when the diff crosses `references/human-review.md`, the user asked, or consumers remain that you could not find or read. Snapshot the tree including new files without touching the real index (`<scratchpad>` is this session's temporary directory outside the repository; make one with `mktemp -d` when your environment names none):
 
 ```
 git rev-parse --path-format=absolute --git-path index
@@ -84,15 +61,15 @@ Ship as far as the repository's shipping default goes, and leave the change unco
 
 ## Report
 
-The reader decides on one read whether to accept the change without reading the diff. Open in one or two sentences with whether the request is met, how far it shipped, and any pending decision. Use only these bold-only headings (no counts on the heading line), in order, omitting empty ones:
+The reader decides on one read whether to accept the change without reading the diff. Open in one or two sentences with whether the request is met, how far it shipped, and any pending decision. Use only these bold-only headings, in order, omitting empty ones:
 
 - **使う人から見て変わること**: before and after, for whoever uses the changed surface.
-- **あなたに決めてほしいこと**: one question per turn (note the remaining count on its own line if more wait).
+- **あなたに決めてほしいこと**: the one question.
 - **レビューしてほしい箇所**: each hunk `references/human-review.md` lists, in its form.
-- **変更したファイル**: one line per file for a few files (skip test IDs and trivia), or 1–3 lines by directory/role when many changed. Mark reviewed files with `← レビューしてほしい` only (no repeated prose). An unmarked list signals the code need not be read.
-- **確認したこと**: each done state with what was observed on the real surface or what checks covered and left faked—plain Japanese without `real:` / `stand-in:` tags or scratchpad temp paths.
-- **確認していないこと**: failed, unreached, or unopened routes (command/output, reachability, or cost) and anything unestablished, each with impact if wrong and how to verify.
-- **仮に決めたこと**: reasoning-only choices the reader might reverse, with alternatives (never build user-visible or external-spec forks first and hide them here; evidence-settled choices stay in the work file).
+- **変更したファイル**: one line per file, or 1–3 by directory when many changed; `← レビューしてほしい` marks the ones to read.
+- **確認したこと**: what you observed and where, and what a check stood in for.
+- **確認していないこと**: each with the impact if wrong and how to check.
+- **仮に決めたこと**: choices the reader might reverse, with the alternative. One that users will see or rely on belongs in a question before building, not here.
 - **次に進められること**: state outside the diff and next candidates.
 
 Under each heading, every bullet's first line states subject and point in a few words; put supporting facts on indented lines, one each. Write items as terse label-value lines without です／ます (ordinary sentences for opening and questions), never repeating the heading.
