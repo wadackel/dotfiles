@@ -6,6 +6,9 @@ import {
 } from "@std/assert";
 import { test } from "bun:test";
 import {
+  chmod,
+  link,
+  mkdir,
   mkdtemp,
   readFile,
   rm,
@@ -421,11 +424,21 @@ test("a shell started inside keeps the ssh shim first on PATH", async () => {
   await withSandbox(async (root) => {
     const shim = join((await loadSandbox(root)).shortDir, "bin", "ssh");
     for (
-      const cmd of [["sh", "-c", 'exec "$SHELL" -c "command -v ssh"'], [
-        "zsh",
-        "-c",
-        "command -v ssh",
-      ]]
+      const cmd of [
+        ["sh", "-c", 'exec "$SHELL" -c "command -v ssh"'],
+        [
+          "zsh",
+          "-c",
+          "command -v ssh",
+        ],
+        ["sh", "-lc", "command -v ssh"],
+        ["bash", "-lc", "command -v ssh"],
+        [
+          "zsh",
+          "-lc",
+          "command -v ssh",
+        ],
+      ]
     ) {
       const result = await cli(["exec", root, "--", ...cmd]);
       assertEquals(result.stdout.trim(), shim, cmd.join(" "));
@@ -499,3 +512,111 @@ test("destroy stops a daemon that left the sandbox's directory", async () => {
     await rm(base, { recursive: true, force: true });
   }
 }, 20000);
+
+test("mktemp inside puts its files in the sandbox, and keeps a place the caller names", async () => {
+  await withSandbox(async (root) => {
+    const sb = await loadSandbox(root);
+    const tmp = join(sb.shortDir, "tmp");
+    const made = async (args: string, env = "") => {
+      const result = await cli([
+        "exec",
+        root,
+        "--cwd",
+        "home",
+        "--",
+        "sh",
+        "-c",
+        `${env} mktemp ${args}`,
+      ]);
+      assertEquals(result.code, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    for (const args of ["", "-d", "-t foo", "-dt foo.XXXXXX", "--directory"]) {
+      assertStringIncludes(await made(args), `${tmp}/`, args);
+    }
+    assertStringIncludes(await made("-d", "env -u TMPDIR"), `${tmp}/`);
+    assertStringIncludes(
+      await made("-d", `PATH=${join(sb.shortDir, "bin")}:/usr/bin/`),
+      `${tmp}/`,
+    );
+    const nested = await cli([
+      "exec",
+      root,
+      "--",
+      "sh",
+      "-c",
+      `"$0" ${BUN_FLAGS.join(" ")} "$1" init inner >/dev/null && "$0" ${
+        BUN_FLAGS.join(" ")
+      } "$1" exec inner --timeout 10 -- mktemp -d; "$0" ${
+        BUN_FLAGS.join(" ")
+      } "$1" destroy inner >/dev/null`,
+      process.execPath,
+      SCRIPT,
+    ]);
+    assert(
+      /^\/private\/tmp\/xs-[^/]+\/tmp\//.test(nested.stdout),
+      nested.stderr,
+    );
+    const [prefixed, template] = (await made("-t foo rel.XXXXXX")).split("\n");
+    assertStringIncludes(prefixed!, `${tmp}/foo.`);
+    assert(template!.startsWith("rel."));
+    const named = join(sb.state, "home");
+    for (const args of [`-p ${named}`, `-d --tmpdir=${named} -t foo`]) {
+      assertStringIncludes(await made(args), `${named}/`, args);
+    }
+    assert((await made("-d rel.XXXXXX")).startsWith("rel."));
+    assert((await made(`"${named}/a b.XXXXXX"`)).startsWith(`${named}/a b.`));
+
+    const other = join(sb.state, "other");
+    await mkdir(other);
+    await writeFile(join(other, "mktemp"), '#!/bin/sh\necho "other $*"\n');
+    await chmod(join(other, "mktemp"), 0o755);
+    assertEquals(
+      await made(
+        "--suffix=.txt",
+        `PATH=${join(sb.shortDir, "bin")}:${other}:/usr/bin`,
+      ),
+      "other --suffix=.txt",
+    );
+  });
+});
+
+test("snapshot, reset and destroy get past directories and files without permissions", async () => {
+  await withSandbox(async (root) => {
+    const sb = await loadSandbox(root);
+    const home = join(sb.state, "home");
+    const mode = async (path: string) => (await stat(path)).mode & 0o777;
+    await mkdir(join(home, "kept", "in"), { recursive: true });
+    await writeFile(join(home, "kept", "in", "secret"), "x\n");
+    await chmod(join(home, "kept", "in", "secret"), 0o000);
+    await link(
+      join(home, "kept", "in", "secret"),
+      join(home, "kept", "in", "twin"),
+    );
+    await chmod(join(home, "kept", "in"), 0o555);
+    await chmod(join(home, "kept"), 0o000);
+    assertEquals((await cli(["snapshot", root])).code, 0);
+    assertEquals(await mode(join(home, "kept")), 0o000);
+
+    await mkdir(join(home, "later", "in"), { recursive: true });
+    await writeFile(join(home, "later", "in", "f"), "x\n");
+    await chmod(join(home, "later"), 0o000);
+    for (let i = 0; i < 2; i++) {
+      const result = await cli(["reset", root]);
+      assertEquals(result.code, 0, result.stderr);
+    }
+    assert(!(await exists(join(home, "later"))));
+    assert(!(await exists(`${sb.state}.old`)));
+    assertEquals(await mode(join(home, "kept")), 0o000);
+    await chmod(join(home, "kept"), 0o755);
+    assertEquals(await mode(join(home, "kept", "in")), 0o555);
+    for (const name of ["secret", "twin"]) {
+      assertEquals(await mode(join(home, "kept", "in", name)), 0o000, name);
+    }
+
+    await chmod(join(home, "kept"), 0o000);
+    const destroyed = await cli(["destroy", root]);
+    assertEquals(destroyed.code, 0, destroyed.stderr);
+    assert(!(await exists(root)));
+  });
+});

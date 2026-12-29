@@ -6,6 +6,7 @@ import { lstatSync } from "node:fs";
 import {
   chmod,
   cp,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -17,7 +18,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { constants } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { run } from "../../../../agents/lib/proc.ts";
 
 export type Sandbox = {
@@ -62,6 +63,31 @@ const sshOptions = (state: string) =>
   `-F /dev/null -o IdentitiesOnly=yes -o IdentityFile=/dev/null -o BatchMode=yes -o UserKnownHostsFile=${
     join(state, "home", ".ssh", "known_hosts")
   }`;
+
+/**
+ * macOS's mktemp takes a bare or -t name to the per-user directory under /var/folders and
+ * ignores TMPDIR; only -p moves it. A template without -t names its own place, which -p would
+ * move too, so it is left out there. Another mktemp on the product's PATH (GNU) reads TMPDIR
+ * and runs as it is. Every sandbox's shim is passed over: two of them would call each other forever.
+ */
+const mktempShim = (tmp: string) =>
+  `set -f
+IFS=:
+real=/usr/bin/mktemp
+for dir in $PATH; do
+  case $dir in /private/tmp/xs-*/bin*) continue ;; esac
+  if [ -x "$dir/mktemp" ]; then real=$dir/mktemp; break; fi
+done
+if [ "$real" -ef /usr/bin/mktemp ]; then
+  placed= prefix=
+  while getopts dp:qt:u-: opt 2>/dev/null; do
+    case $opt$OPTARG in p*|-tmpdir*) placed=1 ;; t*) prefix=1 ;; esac
+  done
+  if [ -z "$placed" ] && { [ -n "$prefix" ] || [ "$OPTIND" -gt $# ]; }; then
+    exec "$real" -p "\${TMPDIR:-${tmp}}" "$@"
+  fi
+fi
+exec "$real" "$@"`;
 
 const metaPath = (root: string) => join(root, "sandbox.json");
 
@@ -147,11 +173,14 @@ export async function initSandbox(rootArg: string): Promise<Sandbox> {
     ssh: `exec /usr/bin/ssh ${sshOptions(state)} "$@"`,
     scp: `exec /usr/bin/scp -S ${join(bin, "ssh")} "$@"`,
     sftp: `exec /usr/bin/sftp -S ${join(bin, "ssh")} "$@"`,
+    mktemp: mktempShim(join(shortDir, "tmp")),
   };
   for (const [name, body] of Object.entries(shims)) {
     await writeFile(join(bin, name), `#!/bin/sh\n${body}\n`);
     await chmod(join(bin, name), 0o755);
   }
+  // A login sh or bash runs macOS's path_helper, which puts /usr/bin back in front of the shims.
+  await writeFile(join(state, "home", ".profile"), `PATH="${bin}:$PATH"\n`);
   await saveSandbox(sb);
   return sb;
 }
@@ -323,20 +352,74 @@ const regularTree = (src: string) => {
     !st.isBlockDevice();
 };
 
+type Locked = { path: string; mode: number };
+
+/** A daemon that outlived exec can delete an entry between two calls on it. */
+const ignoreGone = (error: NodeJS.ErrnoException) => {
+  if (error.code !== "ENOENT") throw error;
+  return null;
+};
+
+/** Opens what the owner cannot read or enter, which stops both cp and rm, and says what it opened. */
+async function unlockTree(root: string): Promise<Locked[]> {
+  const locked: Locked[] = [];
+  // Opening one name of a hard-linked file opens them all, so the mode is kept by inode.
+  const modes = new Map<number, number>();
+  const walk = async (path: string): Promise<void> => {
+    const st = await lstat(path).catch(ignoreGone);
+    if (!st?.isDirectory() && !st?.isFile()) return;
+    const need = st.isDirectory() ? 0o700 : 0o400;
+    const mode = modes.get(st.ino) ?? (st.mode & 0o7777);
+    if ((mode & need) !== need) {
+      if ((await chmod(path, mode | need).catch(ignoreGone)) === null) return;
+      modes.set(st.ino, mode);
+      locked.push({ path: relative(root, path), mode });
+    }
+    if (!st.isDirectory()) return;
+    const names = await readdir(path).catch(ignoreGone);
+    for (const name of names ?? []) await walk(join(path, name));
+  };
+  try {
+    await walk(root);
+  } catch (error) {
+    await relockTree(root, locked);
+    throw error;
+  }
+  return locked;
+}
+
+/** Children first: a locked parent would hide them. */
+async function relockTree(root: string, locked: Locked[]): Promise<void> {
+  for (const { path, mode } of locked.toReversed()) {
+    await chmod(join(root, path), mode).catch(ignoreGone);
+  }
+}
+
+async function removeTree(root: string): Promise<void> {
+  await unlockTree(root);
+  await rm(root, { recursive: true, force: true });
+}
+
 /** Copies beside the destination and swaps it in, so a failed copy leaves the old one whole. */
 async function replaceTree(from: string, to: string): Promise<void> {
   const next = `${to}.next`;
   const old = `${to}.old`;
-  await rm(next, { recursive: true, force: true });
-  await cp(from, next, {
-    recursive: true,
-    verbatimSymlinks: true,
-    filter: regularTree,
-  });
-  await rm(old, { recursive: true, force: true });
+  await removeTree(next);
+  const locked = await unlockTree(from);
+  try {
+    await cp(from, next, {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: regularTree,
+    });
+    await relockTree(next, locked);
+  } finally {
+    await relockTree(from, locked);
+  }
+  await removeTree(old);
   if (await exists(to)) await rename(to, old);
   await rename(next, to);
-  await rm(old, { recursive: true, force: true });
+  await removeTree(old);
 }
 
 export async function snapshotState(sb: Sandbox): Promise<void> {
@@ -474,8 +557,8 @@ export async function destroySandbox(sb: Sandbox): Promise<string[]> {
       } ${proc.command} (${proc.pid}) in ${proc.cwd}`,
     );
   }
-  await rm(sb.shortDir, { recursive: true, force: true });
-  await rm(sb.root, { recursive: true, force: true });
+  await removeTree(sb.shortDir);
+  await removeTree(sb.root);
   done.push(`removed ${sb.root} and ${sb.shortDir}`);
   return done;
 }
@@ -495,10 +578,12 @@ const HELP = `explore-sandbox.ts <command> <root> ...
   destroy <root>                           stop its tmux servers and processes, remove it
 
 exec strips the user's ssh agent, tmux, tokens and git credential helper, swaps HOME, XDG and
-TMPDIR for the sandbox's, points tmux at a private socket, makes ssh use no keys, stops git from
-searching above the sandbox, and kills the command's process group at the timeout. It cannot
-close what belongs to the uid: the keychain and macOS user defaults. A daemon the product starts
-outlives exec and is stopped by destroy.`;
+TMPDIR for the sandbox's, points tmux at a private socket, makes ssh use no keys, puts mktemp's
+files in the sandbox's TMPDIR, stops git from searching above the sandbox, and kills the command's
+process group at the timeout. It cannot close what belongs to the uid: the keychain, macOS user
+defaults, and the temporary directory under /var/folders for a program that asks macOS for it or
+runs /usr/bin/mktemp by its full path. A daemon the product starts outlives exec and is stopped by
+destroy.`;
 
 export async function main(argv: string[]): Promise<number> {
   const [command, rootArg, ...rest] = argv;
