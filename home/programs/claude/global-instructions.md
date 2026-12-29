@@ -38,7 +38,7 @@
 - `/do <request>` is the user's entrypoint for implementation work, small requests included: it takes the request to a verified change, shipped as far as the repository's shipping default goes, and asks only what the user alone decides. A plain request to implement, fix, or change something starts it too; a subagent handed a piece of work does not start it.
 - `/autopilot <what to get done>` is the user's entrypoint for a batch of work they want to leave running and still steer: this conversation hands the pieces to background agents that follow `/do`, stays free to answer, takes additions, changes and cancellations at any time, asks a more capable model where `/do` would ask the user, and parks what cannot be undone or was not allowed. It does not use `/goal`, and it merges only when asked to. Load it only when the user names it, because it decides for them.
 - `/diagnose` for bugs: observe the symptom directly, treat the fix as a hypothesis to falsify, and present both the minimal workaround and the root-cause fix when both exist.
-- `/qa` for QA-style verification, `/agent-browser` for browser or UI checks (screenshots, console, responsive), `/gdocs-to-md` for Google Docs URLs, `/repo-dive` for GitHub repository code, `/obsidian-cli` for vault notes.
+- `/qa` for QA-style verification, `/agent-browser` for browser or UI checks (screenshots, console, responsive), `/gdocs-to-md` for Google Docs URLs, `/obsidian-cli` for vault notes.
 - `/spec` is the user's entrypoint for working out what a feature is and how it behaves before implementation: it researches, offers directions, walks through the behavior with the user, and writes what to build, not how, as an Issue or spec for the implementing agent.
 - `/ui-design` is the user's entrypoint for exploring how a UI should work and look: from the problem to a detailed direction, with mockups on private artifact pages the user tries and gives feedback on.
 - Questions with more than one defensible answer (design, technology choice, whether to adopt a practice, recalling a prior conclusion): search the vault with `/llm-wiki query` first and treat its record as one source to check against current evidence, since a recorded conclusion can be stale; skip only for what the current repository settles or single-answer facts. Offer `/llm-wiki save` when a reusable insight surfaces.
@@ -46,7 +46,7 @@
 ## Tooling
 
 - `fd` for files, `rg` for content. Bun/TypeScript for scripts that parse, hold state, or branch; short one-off chains may stay in Bash.
-- GitHub issue and PR URLs may be private: use `gh`. Inspect repository code locally via `/repo-dive`, not WebFetch.
+- GitHub issue and PR URLs may be private: use `gh`.
 
 ## Gotchas
 
