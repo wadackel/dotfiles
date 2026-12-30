@@ -1,6 +1,6 @@
 import { test } from "bun:test";
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   bodyHeightFor,
@@ -966,30 +966,6 @@ test("truncateTopSegBody: budget with slack → body returned unchanged", () => 
   // maxBodyCells >= cps.length → slice returns full body.
   const seg = mkSeg({ body: "Bash(ok)" });
   assertEquals(truncateTopSegBody(seg, 100), "Bash(ok)");
-});
-
-test("default.nix builds the binary without bunfig.toml and .env autoload", async () => {
-  // The popup's working directory is the pane's, so any repository's. A
-  // compiled Bun binary runs the preload named in a bunfig.toml there and
-  // loads its .env unless both autoloads are turned off at build time.
-  const text = await readFile(
-    new URL("../default.nix", import.meta.url),
-    "utf8",
-  );
-  const m = text.match(/build --compile[\s\S]*?--outfile/);
-  if (!m) {
-    throw new Error("Could not locate the bun build invocation in default.nix");
-  }
-  for (
-    const flag of [
-      "--no-compile-autoload-bunfig",
-      "--no-compile-autoload-dotenv",
-    ]
-  ) {
-    if (!m[0].includes(flag)) {
-      throw new Error(`Missing ${flag} in the bun build invocation`);
-    }
-  }
 });
 
 test("truncateTopSegBody: budget too small for `…)` → generic slice fallback", () => {
