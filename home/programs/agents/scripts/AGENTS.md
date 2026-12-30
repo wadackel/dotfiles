@@ -16,7 +16,7 @@ Notes for `home/programs/agents/scripts/`, published at `~/.agents/scripts/`.
 `home/programs/agents/scripts/config-lint.ts` is the second flake check next to `formatting` (`checks.config-lint` in `flake.nix` runs it with `bun --no-env-file --no-install --config=/dev/null` inside the Nix sandbox, where there is no `node_modules`; the script imports only `node:*` modules for that reason, and a test pins it). Published at `~/.agents/scripts/config-lint.ts`; run it by hand as `config-lint.ts .` from the repository root.
 
 - Rules: `home-literal` (error: a `/Users/<name>` literal in `settings.json`, `hooks.json`, `*.nix`, `*.yaml`, `*.yml`, `*.json`; `$`, `*`, `{` after the slash are templates; `config-lint: allow` on the line or an entry in the script's `HOME_LITERAL_ALLOW` set exempts a line, the latter for strict JSON)
-- Skipped: vendored skill directories (a `.<vendor>-source` marker), paths under `fixtures/`, and symlinks
+- Skipped: vendored skill directories (a `.<vendor>-source` marker), paths under `fixtures/`, symlinks, and in a checkout whatever `.gitignore` leaves out
 - Tests: `bun test home/programs/agents/scripts/config-lint_test.ts` (temp-dir fixtures)
 
 ## vocab (the owner's vocabulary, injected at session start)

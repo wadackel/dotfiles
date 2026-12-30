@@ -3,7 +3,8 @@
 // Only node: imports on purpose: the flake check (checks.config-lint) runs in a
 // sandboxed builder that has no node_modules.
 
-import type { Stats } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, type Stats } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 
 // Present at the root of this repository; a root without it is a wrong argument.
@@ -26,25 +27,55 @@ const HOME_LITERAL = /\/Users\/[A-Za-z0-9._-]+/;
 
 type Finding = { path: string; line: number; rule: string; message: string };
 
-async function* walk(dir: string): AsyncGenerator<string> {
-  const entries = await readdir(dir, { withFileTypes: true });
-  // A vendored skill directory carries a `.<vendor>-source` marker; its upstream
-  // files are not ours to annotate, so the whole directory is skipped.
-  if (entries.some((e) => e.isFile() && /^\..*-source$/.test(e.name))) return;
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const path = `${dir}/${entry.name}`;
+async function* walk(dir: string, prefix = ""): AsyncGenerator<string> {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const rel = prefix + entry.name;
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
-      yield* walk(path);
+      yield* walk(`${dir}/${entry.name}`, `${rel}/`);
     } else if (entry.isFile()) {
-      yield path;
+      yield rel;
     }
   }
 }
 
-function relative(root: string, path: string): string {
-  return path.startsWith(root + "/") ? path.slice(root.length + 1) : path;
+// The flake check sees a source without ignored files and without `.git`. A walk
+// of a checkout would also lint what `.gitignore` leaves out, such as recorded
+// runs under `.wadackel/`, so there Git names the files, new ones included.
+async function listFiles(root: string): Promise<string[]> {
+  if (!existsSync(`${root}/.git`)) return await Array.fromAsync(walk(root));
+  const git = spawnSync(
+    "git",
+    [
+      "-C",
+      root,
+      "ls-files",
+      "-z",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+    ],
+    { encoding: "utf8", maxBuffer: Infinity },
+  );
+  if (git.status !== 0) {
+    throw new Error(`git ls-files failed: ${git.stderr || git.error?.message}`);
+  }
+  return git.stdout.split("\0").filter((rel) =>
+    rel !== "" &&
+    !rel.split("/").some((part) => SKIP_DIRS.has(part)) &&
+    // The index can still name a file whose directory is gone or is a file now,
+    // and lstat throws on the latter.
+    existsSync(`${root}/${rel}`) && lstatSync(`${root}/${rel}`).isFile()
+  );
+}
+
+// A vendored skill directory carries a `.<vendor>-source` marker; its upstream
+// files are not ours to annotate, so the whole directory is skipped.
+function withoutVendored(files: string[]): string[] {
+  const vendored = files
+    .filter((rel) => /(^|\/)\.[^/]*-source$/.test(rel))
+    .map((rel) => rel.slice(0, rel.lastIndexOf("/") + 1));
+  return files.filter((rel) => !vendored.some((dir) => rel.startsWith(dir)));
 }
 
 function lintHomeLiteral(
@@ -68,12 +99,11 @@ function lintHomeLiteral(
 
 export async function lintRepo(root: string): Promise<Finding[]> {
   const findings: Finding[] = [];
-  for await (const path of walk(root)) {
-    const rel = relative(root, path);
+  for (const rel of withoutVendored(await listFiles(root))) {
     const base = rel.slice(rel.lastIndexOf("/") + 1);
     const ext = base.slice(base.lastIndexOf("."));
     if (LITERAL_EXTENSIONS.has(ext) && !/(^|\/)fixtures?\//.test(rel)) {
-      lintHomeLiteral(rel, await readFile(path, "utf8"), findings);
+      lintHomeLiteral(rel, await readFile(`${root}/${rel}`, "utf8"), findings);
     }
   }
   return findings.sort((a, b) =>

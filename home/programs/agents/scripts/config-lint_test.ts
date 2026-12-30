@@ -96,6 +96,36 @@ test("symlinks are not followed", async () => {
   });
 });
 
+test("a checkout is linted without what .gitignore leaves out, new files included", async () => {
+  await withRepo({
+    ".gitignore": ".runs/\n",
+    ".runs/recorded.json": '{"p": "/Users/alice"}',
+    "new.json": '{"p": "/Users/alice"}',
+  }, async (root) => {
+    assertEquals((await runCommand("git", ["init", "-q", root])).code, 0);
+    const r = await run(root);
+    assertEquals(r.code, 1, r.stdout + r.stderr);
+    assertStringIncludes(r.stdout, "new.json:1:[error] home-literal:");
+    assertStringIncludes(r.stdout, "1 errors");
+  });
+});
+
+test("a tracked directory that became a file does not stop the lint", async () => {
+  await withRepo({
+    "d/x.json": "{}",
+    "new.json": '{"p": "/Users/alice"}',
+  }, async (root) => {
+    const git = (...args: string[]) => runCommand("git", ["-C", root, ...args]);
+    assertEquals((await git("init", "-q")).code, 0);
+    assertEquals((await git("add", "d/x.json")).code, 0);
+    await rm(join(root, "d"), { recursive: true });
+    await writeFile(join(root, "d"), "");
+    const r = await run(root);
+    assertStringIncludes(r.stdout, "new.json:1:[error] home-literal:");
+    assertStringIncludes(r.stdout, "1 errors");
+  });
+});
+
 test("a root without flake.nix is a usage error, not an empty lint", async () => {
   const root = await mkdtemp(join(tmpdir(), "config-lint-test-"));
   try {
