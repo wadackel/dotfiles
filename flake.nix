@@ -134,7 +134,11 @@
 
       # Helper function to create home-manager configuration
       mkHome =
-        { username, homeDir }:
+        {
+          username,
+          homeDir,
+          profile,
+        }:
         home-manager.lib.homeManagerConfiguration {
           pkgs = nixpkgs.legacyPackages.${system};
           extraSpecialArgs = {
@@ -143,6 +147,7 @@
               username
               homeDir
               storeRoot
+              profile
               ;
           };
           modules = [
@@ -241,11 +246,12 @@
       # Generated from profiles map (keys = username)
       homeConfigurations =
         let
-          toHomeConfig = _name: profile: {
+          toHomeConfig = name: profile: {
             name = profile.username;
             value = mkHome {
               username = profile.username;
               homeDir = mkHomeDir profile.username;
+              profile = name;
             };
           };
         in

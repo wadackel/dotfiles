@@ -254,8 +254,7 @@ async function main(): Promise<void> {
   const user = userInfo().username;
   const errors: string[] = [];
   const [pins, ls, outdated, notices] = await Promise.all([
-    // The standalone homeConfigurations do not evaluate (no `profile` argument), so read the
-    // darwin profile whose primary user is the current one.
+    // The configuration a switch applies: the darwin profile whose primary user is the current one.
     json("nix", [
       "eval",
       "--json",
