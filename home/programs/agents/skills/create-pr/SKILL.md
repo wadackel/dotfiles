@@ -87,9 +87,7 @@ Before creating the PR:
    git rebase origin/<base>
    ```
 
-2. **Refuse to push a parked WIP commit**: if any subject in `git log --format=%s origin/<base>..HEAD` (the validated base from Gather Context step 2) is `wip: auto-commit before rebase`, or if that command exits non-zero (the guard fails closed), stop — the rebase skill left uncommitted work parked in a commit that must be unwound (its step 6) before anything is pushed. Check the whole range, not only HEAD: the Prerequisites Check above may have added a commit on top of the parked one.
-
-3. **Push changes** with the literal branch name from Gather Context step 1, validated against `^[A-Za-z0-9._][A-Za-z0-9._/-]*$` and unquoted, so the permission matcher can compare it with the deny rules (`HEAD` never matches them):
+2. **Push changes** with the literal branch name from Gather Context step 1, validated against `^[A-Za-z0-9._][A-Za-z0-9._/-]*$` and unquoted, so the permission matcher can compare it with the deny rules (`HEAD` never matches them):
    ```bash
    git push origin <branch_name>
    ```
@@ -212,6 +210,6 @@ After creating the PR:
 ## Error Handling
 
 1. **No commits ahead of the base branch**: Ask if the user meant to work on a different branch
-2. **Branch not pushed**: Push first with `git push -u origin <branch_name>` (literal, validated, unquoted) — after the same WIP-commit range check as Branch Management step 2
+2. **Branch not pushed**: Push first with `git push -u origin <branch_name>` (literal, validated, unquoted)
 3. **PR already exists**: Show existing PR with `gh pr view`, ask if they want to update it
 4. **Merge conflicts**: Guide user through resolving conflicts or rebasing
