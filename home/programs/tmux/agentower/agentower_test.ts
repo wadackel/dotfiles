@@ -198,14 +198,14 @@ function freeSnapshot(
 }
 
 const LIVE_CLAUDE = { agent: "claude", currentCommand: "claude" };
-const label = (w: FreeWindow) => `${w.sessionName}:${w.windowIndex}`;
+const label = (w: FreeWindow) => w.row.target.replace(/\.\d+$/, "");
 
 test("selectFreeWindows: a window without a live agent pane is free, even beside one that has it", () => {
   const snapshots = [
+    freeSnapshot({ paneId: "%4", window: "0", session: "other" }),
     freeSnapshot({ paneId: "%1", window: "1", row: LIVE_CLAUDE }),
     freeSnapshot({ paneId: "%2", window: "1", active: false }),
     freeSnapshot({ paneId: "%3", window: "2" }),
-    freeSnapshot({ paneId: "%4", window: "0", session: "other" }),
   ];
   const free = selectFreeWindows(
     snapshots,
@@ -336,19 +336,19 @@ test("isStartupCodex: a dead pane with a Codex command and title is not one", ()
   assertEquals(isStartupCodex({ ...startupSnapshot(), panePid: null }), false);
 });
 
-test("selectFreeWindows: longest untouched first, then by session and window number", () => {
+test("selectFreeWindows: tmux's order is kept, whatever the activity", () => {
   const snapshots = [
+    freeSnapshot({ paneId: "%5", window: "3", session: "a", activity: 200 }),
     freeSnapshot({ paneId: "%1", window: "1", activity: 300 }),
-    freeSnapshot({ paneId: "%2", window: "10", activity: 100 }),
     freeSnapshot({ paneId: "%3", window: "2", activity: 100 }),
-    freeSnapshot({ paneId: "%5", window: "3", session: "a", activity: 100 }),
     freeSnapshot({ paneId: "%4", window: "4", activity: null }),
+    freeSnapshot({ paneId: "%2", window: "10", activity: 100 }),
   ];
   assertEquals(
     selectFreeWindows(snapshots, [], null).map((
       w,
     ) => [label(w), w.activitySec]),
-    [["s:4", null], ["a:3", 100], ["s:2", 100], ["s:10", 100], ["s:1", 300]],
+    [["a:3", 200], ["s:1", 300], ["s:2", 100], ["s:4", null], ["s:10", 100]],
   );
 });
 

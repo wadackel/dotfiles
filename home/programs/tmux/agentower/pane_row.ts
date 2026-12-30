@@ -420,16 +420,14 @@ export function selectPaneRows(
 // on. inRepo is filled by agentower.tsx's fetchPanes from the same git lookup
 // that fills repoName.
 export interface FreeWindow {
-  // Order the list only; a jump goes by row.paneId.
-  sessionName: string;
-  windowIndex: string;
   otherCommands: string[];
   activitySec: number | null;
   inRepo: boolean;
   row: PaneRow;
 }
 
-// Longest untouched first: the window least likely to hold work in progress.
+// In the order of `snapshots`, which is tmux's own: by session name, then by
+// window number, as the agent list and the status bar have it.
 // selfPaneId is the pane Agentower itself runs in, when it runs in one: its
 // window would otherwise list as free and preview its own screen.
 export function selectFreeWindows(
@@ -450,8 +448,6 @@ export function selectFreeWindows(
     if (panes.some((pane) => taken.has(pane.row.paneId))) continue;
     const shown = panes.find((pane) => pane.active) ?? panes[0];
     free.push({
-      sessionName: shown.sessionName,
-      windowIndex: shown.windowIndex,
       otherCommands: panes
         .filter((pane) => pane !== shown)
         .map((pane) => pane.row.currentCommand)
@@ -461,13 +457,5 @@ export function selectFreeWindows(
       row: blankRow(shown.row),
     });
   }
-  return free.sort((a, b) =>
-    (a.activitySec ?? -1) - (b.activitySec ?? -1) ||
-    (a.sessionName < b.sessionName
-      ? -1
-      : a.sessionName > b.sessionName
-      ? 1
-      : 0) ||
-    Number(a.windowIndex) - Number(b.windowIndex)
-  );
+  return free;
 }
