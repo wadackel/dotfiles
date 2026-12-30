@@ -41,117 +41,103 @@ let
     useG1Credits = true;
   };
 
-  # Mirrors the Bash/Edit/Read deny list in ../claude/settings.json. A plain
-  # command rule matches word by word: `rm -rf /opt` misses `rm -rf /opt/x`, and
-  # Claude's `Bash(tmux *tmux attach*)` has no counterpart. Regex rules matched
-  # some lines and missed others in probes (`rg .*X.*` missed `rg -n s X`); only
-  # the `rm -rf /<dir>/.*` form was seen to match. File rules cover a directory
-  # and everything under it, no globs.
-  denyCommands = [
-    "cargo publish"
-    "deno publish"
-    "npm publish"
-    "pnpm publish"
-    "yarn publish"
-    "dd"
-    "fdisk"
-    "mkfs"
-    "docker system prune -af"
-    "git push -f origin main"
-    "git push --force-with-lease origin main"
-    "rm -rf /"
-    "rm -rf ~"
-    "rm -rf .git"
-    "sudo -i"
-    "sudo chmod 777"
-    "sudo chown"
-    "sudo dd"
-    "sudo fdisk"
-    "sudo mkfs"
-    "sudo mount"
-    "sudo rm"
-    "sudo su"
-    "sudo umount"
-    "tmux -L default"
-    "tmux attach"
-    "tmux attach-session"
-    "tmux kill-pane"
-    "tmux kill-server"
-    "tmux kill-session"
-    "tmux kill-window"
-    "tmux respawn-pane"
-    "tmux respawn-window"
-    "tmux select-layout"
-    "tmux select-pane"
-    "tmux select-window"
-    "tmux send-keys"
-    "tmux switch-client"
-  ];
-  denyRegex = [
-    "chmod 777 /.*"
-    "sudo .*passwd.*"
-    "sudo .*shadow.*"
-  ]
+  # agy's deny rules are derived from Claude's, so a rule added there cannot be
+  # forgotten here. A command rule, regex or not, is matched word by word against
+  # the start of the command: `rm -rf ~` misses `rm -rf ~/x`, and `.*` never
+  # crosses a space. Both miss a command wrapped in `bash -c`. File rules cover a
+  # directory and everything under it, no globs. Probed on agy 1.5.29.
+  noCounterpart =
+    rule: throw "antigravity: no agy rule is as strict as Claude's ${rule}; teach fromClaude its form";
+  toRegex = pattern: builtins.replaceStrings [ "\\*" ] [ ".*" ] (lib.escapeRegex pattern);
+  commandRules =
+    rule: pattern:
+    let
+      plain = lib.removeSuffix " *" pattern;
+      anyWord = builtins.match "([^* ]+) \\*([^*]*[^* :])\\*" pattern;
+      # Claude's `*` crosses spaces and agy's does not, so one is taken only at the
+      # end of the last word, or as a whole directory of a path.
+      withinWords =
+        builtins.match "[^*]*[^* :]\\*" (builtins.replaceStrings [ "/*/" ] [ "/x/" ] pattern) != null;
+    in
+    if !lib.hasInfix "*" plain then
+      [ "command(${plain})" ]
+    # Reaches the ninth word after the command; no form covers every position, or
+    # two words inside one quoted argument.
+    else if anyWord != null then
+      map (
+        n:
+        "command(regex:${lib.escapeRegex (lib.head anyWord)} ${lib.concatStrings (lib.replicate n ".* ")}.*${lib.escapeRegex (lib.last anyWord)}.*)"
+      ) (lib.range 0 8)
+    else if withinWords then
+      [ "command(regex:${toRegex pattern})" ]
+    else
+      noCounterpart rule;
+  # The directory that holds everything the pattern names.
+  directoryOf =
+    rule: pattern:
+    let
+      path =
+        if lib.hasPrefix "//" pattern then
+          lib.removePrefix "/" pattern
+        else if lib.hasPrefix "~/" pattern then
+          home + lib.removePrefix "~" pattern
+        else
+          noCounterpart rule;
+      literal = lib.head (lib.splitString "*" path);
+      directory = if lib.hasSuffix "/" literal then lib.removeSuffix "/" literal else dirOf literal;
+    in
+    # Claude reads these patterns as gitignore does, agy reads them literally.
+    if builtins.match ".*[?[].*" path != null then
+      noCounterpart rule
+    else if !lib.hasInfix "*" path then
+      path
+    else if
+      lib.elem directory [
+        ""
+        "/"
+        home
+      ]
+    then
+      noCounterpart rule
+    else
+      directory;
+  fromClaude =
+    rule:
+    let
+      parts = builtins.match "([A-Za-z]+)\\((.*)\\)" rule;
+      tool = lib.head parts;
+      pattern = lib.last parts;
+    in
+    if parts != null && tool == "Bash" then
+      commandRules rule pattern
+    else if parts != null && tool == "Edit" then
+      [ "write_file(${directoryOf rule pattern})" ]
+    else if parts != null && tool == "Read" then
+      [ "read_file(${directoryOf rule pattern})" ]
+    else
+      noCounterpart rule;
+  claudeDeny = (lib.importJSON ../claude/settings.json).permissions.deny;
+
   # Claude names only parts of /Users and /var, because its auto mode classifier
-  # judges the rest; agy has none, so both stay whole here and in denyWrite.
-  ++ map (dir: "rm -rf /${dir}/.*") [
-    ".nofollow"
-    ".resolve"
-    ".vol"
-    "Applications"
-    "Library"
-    "System"
-    "Users"
-    "Volumes"
-    "bin"
-    "cores"
-    "dev"
-    "etc"
-    "home"
-    "nix"
-    "opt"
-    "private/etc"
-    "private/var"
-    "run"
-    "sbin"
-    "usr"
-    "var"
-  ];
-  denyWrite = [
-    "/bin"
-    "/boot"
-    # Claude denies only /dev/disk* and /dev/rdisk*: its Edit(//dev/**) also
-    # refused `>/dev/null` in a command with another redirect outside the
-    # working directory. agy's file rules take no globs, and its file tools
-    # never need /dev, so the whole directory stays.
-    "/dev"
-    "/etc"
-    "/lib64"
-    "/opt"
-    "/proc"
-    "/sbin"
-    "/sys"
-    "/usr"
-    "/var"
-    # The whole directory: file rules take no globs, and ../ssh manages config.
-    "${home}/.ssh"
-    # Where the deny rules and hooks live; agy saves its own settings without
-    # a tool call.
-    "${home}/.gemini/antigravity-cli/settings.json"
-    "${home}/.gemini/config"
-  ];
-  denyRead = [ "${home}/Documents/Main/05_Private" ];
-  # Command rules miss a command wrapped in `bash -c`, and shell commands
-  # that read 05_Private or write these paths.
+  # judges the rest. agy has none, so for it both are denied whole.
+  agyOnlyDeny =
+    map (dir: "command(regex:rm -rf /${dir}/.*)") [
+      "Users"
+      "private/var"
+      "var"
+    ]
+    ++ [
+      "write_file(/var)"
+      # Where the deny rules and hooks live; agy saves its own settings without
+      # a tool call.
+      "write_file(${home}/.gemini/antigravity-cli/settings.json)"
+      "write_file(${home}/.gemini/config)"
+    ];
 
   managedJson = pkgs.writeText "agy-managed-settings.json" (
     builtins.toJSON {
       inherit settings;
-      deny =
-        map (c: "command(${c})") denyCommands
-        ++ map (r: "command(regex:${r})") denyRegex
-        ++ map (p: "write_file(${p})") (denyWrite ++ denyRead)
-        ++ map (p: "read_file(${p})") denyRead;
+      deny = lib.unique (lib.concatMap fromClaude claudeDeny ++ agyOnlyDeny);
     }
   );
 in
