@@ -12,6 +12,9 @@
   # would break the other agent's publication.
   home.file.".agents/scripts".source = dotfiles.linkHere ./. "scripts";
 
+  # In the main checkout's .git, so every worktree uses it too.
+  home.file."dotfiles/.git/hooks/pre-push".source = dotfiles.linkHere ./. "scripts/pre-push.ts";
+
   # Codex inlines this file at build time (home/programs/codex/default.nix), so
   # it needs no published copy. opencode reads instruction files from disk by
   # path, so it gets one here — out-of-store, which keeps wording edits from

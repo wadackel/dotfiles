@@ -6,7 +6,7 @@ A declarative macOS environment: Nix, nix-darwin and home-manager, one flake, tw
 
 - Work and commit directly on `main`. Do not create or switch to another branch unless the user asks for one, even when asked to commit while on `main`; here that overrides both the harness default of branching first and the global rule to branch for an unrelated fix. A worktree under `.claude/worktrees/` is the one exception; run `bun install --frozen-lockfile` in it first.
 - Shipping default: a finished change is committed and pushed to `main` without asking.
-- Run `home/programs/agents/scripts/check.ts` before committing: types, every unit test and `nix flake check`, about 20 seconds, printing only what failed.
+- `home/programs/agents/scripts/check.ts` runs the types, every unit test and `nix flake check`, about 20 seconds, printing only what failed. A push to `main` runs it on the pushed commit and stops when it fails; run it before committing to find out sooner.
 - Apply a change to a `*.nix` file yourself, with the profile of this machine (`whoami`), and check that it took effect. The other profile sets another username and hostname.
   - `wadackel`: `sudo -n darwin-rebuild switch --flake .#private`. No other `sudo` command runs without a password.
   - `tsuyoshi.wada`: `sudo` needs the user's Touch ID or password, so ask them to run `sudo darwin-rebuild switch --flake .#work`.
