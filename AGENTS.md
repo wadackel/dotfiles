@@ -25,7 +25,7 @@ When working on tasks in this repository, Claude Code should:
    - When editing symlinked config files (tmux.conf, zshrc, etc.) managed by home-manager, darwin-rebuild is not needed. Changes are immediately reflected since the file is symlinked, not copied. Only run darwin-rebuild when modifying Nix files themselves (*.nix).
 
 2. **Verify changes programmatically**
-   - Use `nix flake check` before applying
+   - Run `home/programs/agents/scripts/check.ts` before committing and applying: the type check, every unit test and `nix flake check`, about 15 seconds, printing only what failed. Nothing else runs them, and a test left to memory once stayed red on `main` for weeks
    - After applying, verify the configuration took effect when possible
    - Report any errors or warnings encountered during application
 
@@ -40,7 +40,7 @@ Shipping default: a finished change is committed and pushed to `main` without as
 When asked to add a new program or modify configuration:
 
 1. Make the necessary changes to Nix files
-2. Run `nix flake check` to verify syntax
+2. Run `home/programs/agents/scripts/check.ts`
 3. Determine the correct profile (check hostname/username if needed)
 4. Apply with `sudo darwin-rebuild switch --flake .#<profile>`
 5. Report the results to the user
@@ -50,7 +50,7 @@ When asked to add a new program or modify configuration:
 | Command | Description |
 |---------|-------------|
 | `nix fmt` | Format all Nix files (treefmt/nixfmt) |
-| `nix flake check` | Verify syntax and formatting |
+| `home/programs/agents/scripts/check.ts` | Types, unit tests, and `nix flake check` (formatting, `config-lint`) |
 | `sudo darwin-rebuild switch --flake .#private` | Apply configuration changes |
 
 ## Architecture
