@@ -10,6 +10,10 @@
 // Every run appends one JSONL record (event, early exit, keys written, lock)
 // to ~/.gemini/antigravity-cli/logs/agy-pane-status.log, without prompt text
 // or tool arguments.
+//
+// agy has no hook for a permission prompt, so such a pane stays `running`; its
+// SessionStart fires with the first prompt, not at launch; and it has no exit
+// hook, so an exited pane leaves the list through isLivePaneCommand alone.
 
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
