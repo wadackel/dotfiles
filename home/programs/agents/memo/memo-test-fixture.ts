@@ -220,8 +220,9 @@ console.log(process.env.FAKE_NO_TASK==='1'?${
     async completed() {
       await waitUntil(async () => {
         const text = await readFile(daily, "utf8").catch(() => "");
+        // Empty while the memo is between truncating and writing it.
         const saved = JSON.parse(
-          await readFile(debounce, "utf8").catch(() => "{}"),
+          await readFile(debounce, "utf8").catch(() => "") || "{}",
         );
         return text.includes(FIXTURE_SUMMARY) && saved.userMessageCount === 2;
       }, `${agent} daily and debounce`);

@@ -107,9 +107,11 @@ async function withBackgroundSession(
     client: (pid: number) => Promise<void>;
   }) => Promise<void>,
 ): Promise<void> {
-  const server = `bg-session-test-${process.pid}`;
-  const tmux = (...argv: string[]) => run("tmux", ["-L", server, ...argv]);
   const home = await mkdtemp(join(tmpdir(), "bg-session-test-"));
+  // A socket per server: one named after the process was still held by the server
+  // the previous test had just killed, and a busy machine failed the start.
+  const tmux = (...argv: string[]) =>
+    run("tmux", ["-S", join(home, "tmux"), ...argv]);
   assertEquals(
     (await tmux("-f", "/dev/null", "new-session", "-d", "-s", "t")).code,
     0,

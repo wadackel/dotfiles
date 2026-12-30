@@ -3073,8 +3073,9 @@ test("parseShowOptions undoes tmux's quoting of pane option values", () => {
 });
 
 test("chainSetArgs output stores a value ending in ; intact in a real tmux", async () => {
-  const server = `chain-set-test-${process.pid}`;
-  const tmux = (...argv: string[]) => run("tmux", ["-L", server, ...argv]);
+  const home = await mkdtemp(join(tmpdir(), "chain-set-test-"));
+  const tmux = (...argv: string[]) =>
+    run("tmux", ["-S", join(home, "tmux"), ...argv]);
   assertEquals(
     (await tmux("-f", "/dev/null", "new-session", "-d", "-s", "t")).code,
     0,
@@ -3096,6 +3097,7 @@ test("chainSetArgs output stores a value ending in ; intact in a real tmux", asy
     assertEquals(options.get("@pane_c"), "plain");
   } finally {
     await tmux("kill-server");
+    await rm(home, { recursive: true, force: true });
   }
 });
 
@@ -4195,10 +4197,12 @@ async function withHookServer(
     pane: string,
   ) => Promise<void>,
 ): Promise<void> {
-  const server = `pane-lock-test-${process.pid}`;
-  const tmux = (...argv: string[]) => run("tmux", ["-L", server, ...argv]);
   // HOME keeps the hook's log out of the real one.
   const home = await mkdtemp(join(tmpdir(), "pane-lock-test-"));
+  // A socket per server: one named after the process was still held by the server
+  // the previous test had just killed, and a busy machine failed the start.
+  const tmux = (...argv: string[]) =>
+    run("tmux", ["-S", join(home, "tmux"), ...argv]);
   assertEquals(
     (await tmux("-f", "/dev/null", "new-session", "-d", "-s", "t")).code,
     0,
