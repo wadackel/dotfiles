@@ -13,6 +13,10 @@ export interface PaneFacts {
   dialog: string;
   // A turn ended in a question the user has not answered.
   openQuestion: boolean;
+  // The user sent a message during the turn and no tool has finished since.
+  // Claude Code hands such a message over once a tool finishes, or opens the
+  // next turn with it, for which no UserPromptSubmit fires.
+  unreadReply: boolean;
   // Claude Code raised idle_prompt since the turn ended.
   idlePrompt: boolean;
   // Pipe-sep agent ids with a permission dialog open.
@@ -70,13 +74,14 @@ export const DIALOG_TOOLS: Record<string, string> = {
 
 export type TurnFacts = Pick<
   PaneFacts,
-  "turn" | "dialog" | "openQuestion" | "idlePrompt"
+  "turn" | "dialog" | "openQuestion" | "unreadReply" | "idlePrompt"
 >;
 
 const ENDED: TurnFacts = {
   turn: "ended",
   dialog: "",
   openQuestion: false,
+  unreadReply: false,
   idlePrompt: false,
 };
 
@@ -89,6 +94,7 @@ export function nextTurnFacts(f: TurnFacts, e: FactEvent): TurnFacts {
         ...ENDED,
         turn: "running",
         openQuestion: f.openQuestion && e.selfResume,
+        unreadReply: f.turn === "running" && (f.unreadReply || !e.selfResume),
       };
     case "PreToolUse":
       if (e.subagent || !e.toolName) return f;
@@ -104,10 +110,14 @@ export function nextTurnFacts(f: TurnFacts, e: FactEvent): TurnFacts {
       return {
         turn: "running",
         dialog: "",
+        unreadReply: false,
         idlePrompt: false,
         openQuestion: f.openQuestion && !(e.toolName in DIALOG_TOOLS),
       };
     case "Stop":
+      // The closing message was written before the reply was read, so whatever
+      // it asks is not what the user is waited for: the next turn starts now.
+      if (f.unreadReply) return { ...ENDED, turn: "running" };
       return {
         ...ENDED,
         openQuestion: f.openQuestion || asksUser(e.lastMessage),
@@ -116,7 +126,12 @@ export function nextTurnFacts(f: TurnFacts, e: FactEvent): TurnFacts {
     case "Interrupt":
       return ENDED;
     case "StopFailure":
-      return { ...f, turn: `failed:${e.errorType || "error"}`, dialog: "" };
+      return {
+        ...f,
+        turn: `failed:${e.errorType || "error"}`,
+        dialog: "",
+        unreadReply: false,
+      };
     case "Notification":
       switch (e.notificationType) {
         case "elicitation_dialog":

@@ -1,3 +1,4 @@
+import "../../tmux/shared/without-asks-model.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { test } from "bun:test";
 import {

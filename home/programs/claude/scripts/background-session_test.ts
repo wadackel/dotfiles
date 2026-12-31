@@ -1,3 +1,4 @@
+import "../../tmux/shared/without-asks-model.ts";
 import { test } from "bun:test";
 import { assertEquals } from "@std/assert";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";

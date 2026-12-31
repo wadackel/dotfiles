@@ -1,3 +1,4 @@
+import "../../tmux/shared/without-asks-model.ts";
 import { assert, assertEquals } from "@std/assert";
 import { test } from "bun:test";
 import { join } from "node:path";
@@ -1556,6 +1557,7 @@ test("Phase B.1 fixture: SessionStart resume", async () => {
     { kind: "unset", key: "@pane_turn" },
     { kind: "unset", key: "@pane_dialog" },
     { kind: "unset", key: "@pane_open_question" },
+    { kind: "unset", key: "@pane_unread_reply" },
     { kind: "unset", key: "@pane_idle_prompt" },
     { kind: "unset", key: "@pane_worktree_branch" },
     { kind: "unset", key: "@pane_worktree_path" },

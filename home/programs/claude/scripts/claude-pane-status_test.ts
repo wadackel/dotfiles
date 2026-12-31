@@ -1,3 +1,4 @@
+import "../../tmux/shared/without-asks-model.ts";
 import { test } from "bun:test";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { run } from "../../agents/lib/proc.ts";
@@ -193,6 +194,7 @@ const emptyState: PaneState = {
   turn: "",
   dialog: "",
   openQuestion: false,
+  unreadReply: false,
   idlePrompt: false,
 };
 
@@ -735,6 +737,7 @@ test("eventToOps: PostToolUse → unset @pane_current_tool (last-wins)", () => {
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -763,6 +766,7 @@ test("eventToOps: PostToolUse (concurrent tools) keeps current_tool when payload
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -797,6 +801,7 @@ test("eventToOps: PostToolUse (Bash) clears stale @pane_last_edit_file", () => {
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -825,6 +830,7 @@ test("eventToOps: PostToolUse (Edit, missing file_path) clears stale @pane_last_
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -859,6 +865,7 @@ test("eventToOps: PreToolUse → PostToolUse round trip on current_tool", () => 
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -889,6 +896,7 @@ test("eventToOps: PostToolUse (Edit) moves current_tool → last_tool + stores r
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -929,6 +937,7 @@ test("eventToOps: PostToolUse (Write) stores file_path", () => {
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -959,6 +968,7 @@ test("eventToOps: PostToolUse (MultiEdit) stores file_path", () => {
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -985,6 +995,7 @@ test("eventToOps: PostToolUse (Bash) sets last_tool and clears last_edit_file", 
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -1016,6 +1027,7 @@ test("eventToOps: PostToolUse with empty tool_name is attribution-safe (no last_
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -1059,6 +1071,7 @@ test("eventToOps: PostToolUse (Edit) strips TAB/CR/LF from file_path", () => {
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -1092,6 +1105,7 @@ test("eventToOps: PostToolUse (Edit) with non-string file_path clears last_edit_
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -1235,6 +1249,7 @@ test("eventToOps: SubagentStop drains pending teardown when list becomes empty",
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -1421,6 +1436,7 @@ test("eventToOps: SubagentStop drain does NOT include self-heal", () => {
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -2124,6 +2140,7 @@ test("turn: SubagentStop drain path (pendingTeardown=true + last subagent) still
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -2152,6 +2169,7 @@ test("resume: SubagentStop drain with status=waiting still returns ALL_PANE_OPTI
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -2454,6 +2472,7 @@ test("eventToOps: PostToolUse (Bash) sets last_tool_subject, unsets last_tool_er
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -2487,6 +2506,7 @@ test("eventToOps: PostToolUse (Bash failure) sets last_tool_error from string re
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -2518,6 +2538,7 @@ test("eventToOps: PostToolUse (Edit-family) unsets last_tool_subject (delegates 
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -2552,6 +2573,7 @@ test("eventToOps: PostToolUse matching current tool also unsets @pane_current_to
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -2588,6 +2610,7 @@ test("eventToOps: PostToolUse NOT matching current tool leaves @pane_current_too
       turn: "",
       dialog: "",
       openQuestion: false,
+      unreadReply: false,
       idlePrompt: false,
     },
   );
@@ -2627,6 +2650,7 @@ test("eventToOps: SessionEnd drain includes new 3 options", () => {
     turn: "",
     dialog: "",
     openQuestion: false,
+    unreadReply: false,
     idlePrompt: false,
   });
   const keys = ops.map((o) => o.key);
@@ -2755,6 +2779,7 @@ test("buildLogRecord: pre_state and stdin_event_mismatch preserved", () => {
     turn: "",
     dialog: "",
     openQuestion: false,
+    unreadReply: false,
     idlePrompt: false,
   };
   ctx.pre_state = state;
@@ -2811,6 +2836,7 @@ const b1State: PaneState = {
   turn: "",
   dialog: "",
   openQuestion: false,
+  unreadReply: false,
   idlePrompt: false,
 };
 
@@ -2993,6 +3019,7 @@ test("Phase B.1 fixture: SessionEnd drain", () => {
     { kind: "unset", key: "@pane_turn" },
     { kind: "unset", key: "@pane_dialog" },
     { kind: "unset", key: "@pane_open_question" },
+    { kind: "unset", key: "@pane_unread_reply" },
     { kind: "unset", key: "@pane_idle_prompt" },
   ]);
 });

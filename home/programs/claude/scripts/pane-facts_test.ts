@@ -1,3 +1,4 @@
+import "../../tmux/shared/without-asks-model.ts";
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import {
@@ -150,4 +151,49 @@ test("a pane from before the facts were recorded keeps its question", () => {
     play([SELF_RESUME, ["Stop", { last_assistant_message: "Done." }]], pane),
     ["running", "waiting/question"],
   );
+});
+
+const ASKS: [string, HookData] = ["Stop", {
+  last_assistant_message: "Fixed.\n\nShall I go ahead?",
+}];
+const REPLY: [string, HookData] = ["UserPromptSubmit", {
+  prompt: "Leave it for later.",
+}];
+
+test("a reply sent before the turn ends answers what the turn closes with", () => {
+  assert.deepEqual(
+    play([
+      ...START,
+      ["PreToolUse", { tool_name: "Bash" }],
+      ["PostToolUse", { tool_name: "Bash" }],
+      REPLY,
+      ASKS,
+      // No UserPromptSubmit: the reply opens this turn.
+      ["PreToolUse", { tool_name: "Edit" }],
+      ["PostToolUse", { tool_name: "Edit" }],
+      ["Stop", { last_assistant_message: "Noted." }],
+      SELF_RESUME,
+      ["Stop", { last_assistant_message: "Two PRs are in CI." }],
+    ]).slice(5),
+    ["running", "running", "running", "idle", "running", "idle"],
+  );
+});
+
+test("a reply read during the turn leaves the closing question open", () => {
+  assert.deepEqual(
+    play([
+      ...START,
+      ["PreToolUse", { tool_name: "Bash" }],
+      REPLY,
+      ["PostToolUse", { tool_name: "Bash" }],
+      ASKS,
+      SELF_RESUME,
+      ["Stop", { last_assistant_message: "Two PRs are in CI." }],
+    ]).slice(-3),
+    ["waiting/question", "running", "waiting/question"],
+  );
+});
+
+test("a background report during the turn is no reply", () => {
+  assert.equal(last(play([...START, SELF_RESUME, ASKS])), "waiting/question");
 });

@@ -49,6 +49,7 @@ export type PaneOptionKey =
   | "@pane_turn"
   | "@pane_dialog"
   | "@pane_open_question"
+  | "@pane_unread_reply"
   | "@pane_idle_prompt";
 
 // Per-agent flat key arrays. Used by writers for full-teardown unset on
@@ -83,6 +84,7 @@ export const ALL_PANE_OPTIONS_FOR_CLAUDE = [
   "@pane_turn",
   "@pane_dialog",
   "@pane_open_question",
+  "@pane_unread_reply",
   "@pane_idle_prompt",
 ] as const satisfies readonly PaneOptionKey[];
 
@@ -152,6 +154,7 @@ export const CLAUDE_ONLY_KEYS = [
   "@pane_turn",
   "@pane_dialog",
   "@pane_open_question",
+  "@pane_unread_reply",
   "@pane_idle_prompt",
   "@pane_worktree_branch",
   "@pane_worktree_path",

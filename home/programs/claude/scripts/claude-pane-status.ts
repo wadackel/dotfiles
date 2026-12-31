@@ -94,11 +94,12 @@ export interface PaneState {
   // @pane_user_turn mirror: the turn now running or last ended was started by
   // the user's own prompt and armed no schedule.
   userTurn: boolean;
-  // Mirrors of @pane_turn, @pane_dialog, @pane_open_question and
-  // @pane_idle_prompt. The status is derived from these; see pane-facts.ts.
+  // Mirrors of @pane_turn, @pane_dialog, @pane_open_question,
+  // @pane_unread_reply and @pane_idle_prompt. The status is derived from these; see pane-facts.ts.
   turn: PaneFacts["turn"];
   dialog: string;
   openQuestion: boolean;
+  unreadReply: boolean;
   idlePrompt: boolean;
 }
 
@@ -132,6 +133,7 @@ const STALE_AT_SESSION_START = [
   "@pane_turn",
   "@pane_dialog",
   "@pane_open_question",
+  "@pane_unread_reply",
   "@pane_idle_prompt",
 ] as const satisfies readonly PaneOptionKey[];
 
@@ -650,6 +652,7 @@ export function eventToOps(
       flag(pane.openQuestion),
       flag(turn.openQuestion),
     ],
+    ["@pane_unread_reply", flag(pane.unreadReply), flag(turn.unreadReply)],
     ["@pane_idle_prompt", flag(pane.idlePrompt), flag(turn.idlePrompt)],
     ["@pane_permission_agents", state.permissionAgents, permissionAgents],
     ["@pane_status", state.status, shown.status],
@@ -1071,6 +1074,7 @@ export function backgroundSessionOps(
         "@pane_permission_agents",
         "@pane_dialog",
         "@pane_open_question",
+        "@pane_unread_reply",
         "@pane_idle_prompt",
       ]),
     ];
@@ -1453,6 +1457,7 @@ export function factsFromStatus(
       : "ended",
     dialog,
     openQuestion: waitReason === "question" && !dialog,
+    unreadReply: false,
     idlePrompt: waitReason === "idle prompt",
   };
 }
@@ -1475,6 +1480,7 @@ export function paneStateFrom(showOptionsOutput: string): PaneState {
     turn: get("@pane_turn") as PaneFacts["turn"],
     dialog: get("@pane_dialog"),
     openQuestion: get("@pane_open_question") === "1",
+    unreadReply: get("@pane_unread_reply") === "1",
     idlePrompt: get("@pane_idle_prompt") === "1",
   };
 }
