@@ -45,7 +45,11 @@ export type PaneOptionKey =
   | "@pane_background_until"
   | "@pane_permission_agents"
   | "@pane_schedule_prompts"
-  | "@pane_user_turn";
+  | "@pane_user_turn"
+  | "@pane_turn"
+  | "@pane_dialog"
+  | "@pane_open_question"
+  | "@pane_idle_prompt";
 
 // Per-agent flat key arrays. Used by writers for full-teardown unset on
 // SessionEnd. Order matches each writer's pre-refactor ALL_PANE_OPTIONS so
@@ -70,13 +74,16 @@ export const ALL_PANE_OPTIONS_FOR_CLAUDE = [
   "@pane_current_tool_subject",
   "@pane_last_tool_subject",
   "@pane_last_tool_error",
-  "@pane_main_stopped",
   "@pane_context_used_pct",
   "@pane_background",
   "@pane_background_until",
   "@pane_permission_agents",
   "@pane_schedule_prompts",
   "@pane_user_turn",
+  "@pane_turn",
+  "@pane_dialog",
+  "@pane_open_question",
+  "@pane_idle_prompt",
 ] as const satisfies readonly PaneOptionKey[];
 
 export const ALL_PANE_OPTIONS_FOR_CODEX = [
@@ -142,7 +149,10 @@ export const ALL_PANE_OPTIONS_FOR_AGY = [
 export const CLAUDE_ONLY_KEYS = [
   "@pane_subagents",
   "@pane_pending_teardown",
-  "@pane_main_stopped",
+  "@pane_turn",
+  "@pane_dialog",
+  "@pane_open_question",
+  "@pane_idle_prompt",
   "@pane_worktree_branch",
   "@pane_worktree_path",
   "@pane_background",
@@ -241,11 +251,6 @@ export function removeSubagent(list: string, id: string): string {
 // Count entries in a pipe-sep list. Empty list = 0.
 export function count(list: string): number {
   return list ? list.split("|").filter(Boolean).length : 0;
-}
-
-// A question at the end of the turn wants the user even while work runs on.
-export function asksUser(message: string): boolean {
-  return /[?？][\s*_`」』)）"'。]*$/.test(message);
 }
 
 // --- Pure formatters ---

@@ -22,6 +22,7 @@ import {
   type UsageWindow,
   writeAgentUsage,
 } from "../../tmux/shared/agent-usage.ts";
+import { asksUser } from "../../tmux/shared/asks-user.ts";
 import {
   ALL_PANE_OPTIONS_FOR_CODEX,
   CLAUDE_ONLY_KEYS,
@@ -35,6 +36,7 @@ import {
   TOOL_SUBJECT_MAX_CHARS,
   toolStartOps,
   truncate,
+  unsetOps,
 } from "../../tmux/shared/pane-shared.ts";
 
 export type SubagentMutation =
@@ -56,7 +58,7 @@ type ParentStopOp = {
   kind: "set";
   key: "@pane_status";
   value: "idle";
-  parentStop: { contextPct: string | null };
+  parentStop: { contextPct: string | null; asksUser: boolean };
 };
 export type PaneOp =
   | Op
@@ -99,6 +101,7 @@ export const RESUME_TRANSIENT_KEYS = [
   "@pane_current_tool",
   "@pane_current_tool_use_id",
   "@pane_wait_reason",
+  "@pane_main_stopped",
   "@pane_pending_subagent_notifications",
 ] as const satisfies readonly PaneOptionKey[];
 
@@ -226,22 +229,32 @@ export function parentStopOps(
   currentSubagents: string,
   contextPct: string | null,
   now: string = nowSec(),
+  asks = false,
 ): Op[] {
-  if (countSubagents(currentSubagents) > 0) {
-    return [
-      { kind: "set", key: "@pane_main_stopped", value: "1" },
-      { kind: "set", key: "@pane_last_activity_at", value: now },
-      contextPct === null
-        ? { kind: "unset", key: "@pane_context_used_pct" }
-        : { kind: "set", key: "@pane_context_used_pct", value: contextPct },
-    ];
-  }
-  return [
-    { kind: "set", key: "@pane_status", value: "idle" },
+  const recorded: Op[] = [
     { kind: "set", key: "@pane_last_activity_at", value: now },
     contextPct === null
       ? { kind: "unset", key: "@pane_context_used_pct" }
       : { kind: "set", key: "@pane_context_used_pct", value: contextPct },
+  ];
+  // Without @pane_main_stopped a child that ends later leaves the question.
+  if (asks) {
+    return [
+      { kind: "set", key: "@pane_status", value: "waiting" },
+      { kind: "set", key: "@pane_wait_reason", value: "question" },
+      ...recorded,
+      { kind: "unset", key: "@pane_main_stopped" },
+    ];
+  }
+  if (countSubagents(currentSubagents) > 0) {
+    return [
+      { kind: "set", key: "@pane_main_stopped", value: "1" },
+      ...recorded,
+    ];
+  }
+  return [
+    { kind: "set", key: "@pane_status", value: "idle" },
+    ...recorded,
     { kind: "unset", key: "@pane_main_stopped" },
   ];
 }
@@ -634,7 +647,8 @@ export async function eventToOps(
         }];
       }
 
-      case "Stop": {
+      case "Stop":
+      case "Interrupt": {
         return [{
           kind: "set",
           key: "@pane_subagents",
@@ -797,7 +811,9 @@ export async function eventToOps(
       break;
     }
 
-    case "Stop": {
+    // Stop does not fire when Escape ends the turn.
+    case "Stop":
+    case "Interrupt": {
       const pct = await extractTokenPct(
         typeof data.transcript_path === "string" ? data.transcript_path : null,
       );
@@ -805,8 +821,14 @@ export async function eventToOps(
         kind: "set",
         key: "@pane_status",
         value: "idle",
-        parentStop: { contextPct: pct === null ? null : String(pct) },
+        parentStop: {
+          contextPct: pct === null ? null : String(pct),
+          asksUser: asksUser(str(data.last_assistant_message)),
+        },
       });
+      if (event === "Interrupt") {
+        body.push(...unsetOps(["@pane_wait_reason", "@pane_current_tool"]));
+      }
       break;
     }
 
@@ -852,6 +874,7 @@ export async function resolvedEventToOps(
       "PreToolUse",
       "PostToolUse",
       "Stop",
+      "Interrupt",
       "PermissionRequest",
     ].includes(event)
   ) return [];
@@ -1161,7 +1184,12 @@ async function applyParentStop(pane: string, op: ParentStopOp): Promise<void> {
       console.error(`codex-pane-status: tmux show failed: ${current.stderr}`);
       return;
     }
-    const ops = parentStopOps(current.value, op.parentStop.contextPct);
+    const ops = parentStopOps(
+      current.value,
+      op.parentStop.contextPct,
+      nowSec(),
+      op.parentStop.asksUser,
+    );
     for (const nextOp of ops) await applyRegularOp(pane, nextOp);
   } finally {
     const unlock = await tmuxRun(["wait-for", "-U", lockName]);

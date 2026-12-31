@@ -1553,7 +1553,10 @@ test("Phase B.1 fixture: SessionStart resume", async () => {
     { kind: "set", key: "@pane_cwd", value: "/repo" },
     { kind: "unset", key: "@pane_subagents" },
     { kind: "unset", key: "@pane_pending_teardown" },
-    { kind: "unset", key: "@pane_main_stopped" },
+    { kind: "unset", key: "@pane_turn" },
+    { kind: "unset", key: "@pane_dialog" },
+    { kind: "unset", key: "@pane_open_question" },
+    { kind: "unset", key: "@pane_idle_prompt" },
     { kind: "unset", key: "@pane_worktree_branch" },
     { kind: "unset", key: "@pane_worktree_path" },
     { kind: "unset", key: "@pane_background" },
@@ -1564,6 +1567,7 @@ test("Phase B.1 fixture: SessionStart resume", async () => {
     { kind: "unset", key: "@pane_current_tool" },
     { kind: "unset", key: "@pane_current_tool_use_id" },
     { kind: "unset", key: "@pane_wait_reason" },
+    { kind: "unset", key: "@pane_main_stopped" },
     { kind: "unset", key: "@pane_pending_subagent_notifications" },
     { kind: "set", key: "@pane_status", value: "idle" },
     { kind: "set", key: "@pane_last_activity_at", value: "<NORMALIZED>" },
@@ -1674,7 +1678,7 @@ test("Phase B.1 fixture: Stop", async () => {
       kind: "set",
       key: "@pane_status",
       value: "idle",
-      parentStop: { contextPct: null },
+      parentStop: { contextPct: null, asksUser: false },
     },
   ]);
 });
@@ -1693,4 +1697,32 @@ test("Phase B.1 fixture: PermissionRequest", async () => {
     { kind: "set", key: "@pane_status", value: "waiting" },
     { kind: "set", key: "@pane_wait_reason", value: "permission" },
   ]);
+});
+
+test("eventToOps: Interrupt ends the turn like Stop and drops the wait", async () => {
+  const ops = await resolvedEventToOps(
+    "Interrupt",
+    { session_id: "s1", turn_id: "t1" },
+    state({
+      status: "waiting",
+      agent: "codex",
+      sessionId: "s1",
+      currentTool: "Bash",
+    }),
+    "s1",
+  );
+  assert(hasParentStop(ops, null));
+  assert(hasOp(ops, { kind: "unset", key: "@pane_wait_reason" }));
+  assert(hasOp(ops, { kind: "unset", key: "@pane_current_tool" }));
+});
+
+test("parentStopOps: a question waits for the user, also while a child runs", () => {
+  for (const subagents of ["", "Codex:c1"]) {
+    const ops = parentStopOps(subagents, null, "100", true);
+    assert(hasOp(ops, { kind: "set", key: "@pane_status", value: "waiting" }));
+    assert(
+      hasOp(ops, { kind: "set", key: "@pane_wait_reason", value: "question" }),
+    );
+    assert(hasOp(ops, { kind: "unset", key: "@pane_main_stopped" }));
+  }
 });

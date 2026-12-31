@@ -25,6 +25,16 @@ let
     buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.jemalloc ];
     configureFlags = (old.configureFlags or [ ]) ++ [ "--enable-jemalloc" ];
   });
+
+  # Tells whether an agent's closing message asks the user for something
+  # (shared/asks-user.ts). Trained on generated text only, so it can be public. A
+  # release holds it because a commit would add over 100 MB to the history with
+  # every version.
+  asksModel = pkgs.fetchzip {
+    name = "agentower-asks-v1";
+    url = "https://github.com/wadackel/dotfiles/releases/download/agentower-asks-v1/asks.tar.gz";
+    hash = "sha256-zQKltq4sghBUrlOuoYrw56YR1wFZ61gGKGoBrmO5NoY=";
+  };
 in
 {
   home.packages = [ tmuxNext ];
@@ -64,6 +74,8 @@ in
     run ${pkgs.bun}/bin/bun --no-env-file --no-install --config=/dev/null \
       "${dotfiles.pathHere ./agentower "build.ts"}" || [ $? = 3 ]
   '';
+
+  home.file.".local/share/agentower/asks".source = asksModel;
 
   # What `agentower --restore` brings back after a reboot. Saved on a timer
   # because a crash or a forced restart never reaches a shutdown hook. The job

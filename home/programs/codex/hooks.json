@@ -72,6 +72,17 @@
         ]
       }
     ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "sh -c '\"$HOME/.codex/scripts/codex-pane-status.ts\" Interrupt'"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

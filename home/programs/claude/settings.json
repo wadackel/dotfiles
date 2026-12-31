@@ -637,6 +637,17 @@
         ]
       }
     ],
+    "Interrupt": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/scripts/claude-pane-status.ts Interrupt"
+          }
+        ]
+      }
+    ],
     "StopFailure": [
       {
         "matcher": "",

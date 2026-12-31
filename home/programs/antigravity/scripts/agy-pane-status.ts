@@ -21,6 +21,7 @@ import { text } from "node:stream/consumers";
 import { basename, isAbsolute, join } from "node:path";
 import { run } from "../../agents/lib/proc.ts";
 import { isEmbedded } from "../../tmux/shared/agent-presence.ts";
+import { asksUser } from "../../tmux/shared/asks-user.ts";
 import {
   appendJsonlLog,
   lockAndShowOptions,
@@ -34,7 +35,6 @@ import {
   ALL_PANE_OPTIONS_FOR_CLAUDE,
   ALL_PANE_OPTIONS_FOR_CODEX,
   appendSubagent,
-  asksUser,
   chainSetArgs,
   count,
   formatToolError,

@@ -15,6 +15,7 @@ import {
   eventToOps,
   extractToolError,
   extractToolSubject,
+  factsFromStatus,
   formatElapsed,
   hasSubagent,
   LOCK_KEY,
@@ -33,6 +34,7 @@ import {
   type ShellProbe,
   unlockArgs,
 } from "./claude-pane-status.ts";
+import type { TurnFacts } from "./pane-facts.ts";
 import {
   ALL_PANE_OPTIONS_FOR_CLAUDE as ALL_PANE_OPTIONS,
   chainSetArgs,
@@ -181,7 +183,6 @@ const emptyState: PaneState = {
   pendingTeardown: false,
   currentTool: "",
   status: "",
-  mainStopped: false,
   waitReason: "",
   lastActivityAt: "",
   background: "",
@@ -189,27 +190,21 @@ const emptyState: PaneState = {
   permissionAgents: "",
   schedulePrompts: "",
   userTurn: false,
+  turn: "",
+  dialog: "",
+  openQuestion: false,
+  idlePrompt: false,
 };
 
-function stateWithSubagents(list: string): PaneState {
-  return {
-    subagents: list,
-    pendingTeardown: false,
-    currentTool: "",
-    status: "",
-    mainStopped: false,
-    waitReason: "",
-    lastActivityAt: "",
-    background: "",
-    backgroundUntil: "",
-    permissionAgents: "",
-    schedulePrompts: "",
-    userTurn: false,
-  };
+// A test names a pane by its status; the facts follow from it as they do for a
+// session that was open before the facts were recorded.
+function stateWith(overrides: Partial<PaneState>): PaneState {
+  const state = { ...emptyState, ...overrides };
+  return { ...state, ...factsFromStatus(state), ...overrides };
 }
 
-function stateWith(overrides: Partial<PaneState>): PaneState {
-  return { ...emptyState, ...overrides };
+function stateWithSubagents(list: string): PaneState {
+  return stateWith({ subagents: list, status: "running" });
 }
 
 test("eventToOps: SessionStart sets agent / status / session_id / cwd + unsets stale", () => {
@@ -291,36 +286,26 @@ test("eventToOps: UserPromptSubmit with empty prompt → unset @pane_prompt", ()
   assertEquals(promptOp?.kind, "unset");
 });
 
-test("eventToOps: Stop with no subagents → idle + defensive unset @pane_main_stopped", () => {
+test("eventToOps: Stop with no subagents → idle, turn ended", () => {
   const ops = eventToOps("Stop", {}, emptyState);
   assertEquals(ops, [
     { kind: "unset", key: "@pane_background" },
     { kind: "unset", key: "@pane_background_until" },
     { kind: "unset", key: "@pane_schedule_prompts" },
+    { kind: "set", key: "@pane_turn", value: "ended" },
     { kind: "set", key: "@pane_status", value: "idle" },
-    { kind: "unset", key: "@pane_main_stopped" },
   ]);
 });
 
-test("eventToOps: Stop with live subagents → sets @pane_main_stopped (no status change)", () => {
-  // main stopped but subagents still running. Status must stay `running`;
-  // @pane_main_stopped=1 is set so that when the last subagent stops we can
-  // transition to idle. No session_id → selfHeal adds nothing.
+test("eventToOps: Stop with live subagents → turn ended, status stays running", () => {
+  // The turn is over but the pane is not: the last SubagentStop turns it idle.
   const ops = eventToOps("Stop", {}, stateWithSubagents("Explore:x1"));
   assertEquals(ops, [
-    { kind: "set", key: "@pane_main_stopped", value: "1" },
     { kind: "unset", key: "@pane_background" },
     { kind: "unset", key: "@pane_background_until" },
     { kind: "unset", key: "@pane_schedule_prompts" },
+    { kind: "set", key: "@pane_turn", value: "ended" },
   ]);
-});
-
-test("eventToOps: Stop with no subagents also unsets @pane_main_stopped defensively", () => {
-  const ops = eventToOps("Stop", {}, emptyState);
-  const statusOp = ops.find((o) => o.key === "@pane_status");
-  assertEquals(statusOp?.kind === "set" ? statusOp.value : "", "idle");
-  const flagOp = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(flagOp?.kind, "unset");
 });
 
 test("eventToOps: StopFailure with error_type → error + wait_reason=<error_type>", () => {
@@ -387,7 +372,6 @@ test("eventToOps: Notification(idle_prompt) + live subagents + fresh activity �
     stateWith({
       subagents: "Explore:a1",
       status: "running",
-      mainStopped: true,
       lastActivityAt: String(nowSec - 10),
     }),
   );
@@ -402,13 +386,13 @@ test("eventToOps: Notification(idle_prompt) + subagents but stale activity → g
     stateWith({
       subagents: "Ghost:zz",
       status: "running",
-      mainStopped: true,
       lastActivityAt: String(nowSec - 600),
     }),
   );
   assertEquals(ops, [
     { kind: "unset", key: "@pane_subagents" },
-    { kind: "unset", key: "@pane_main_stopped" },
+    { kind: "set", key: "@pane_turn", value: "ended" },
+    { kind: "set", key: "@pane_idle_prompt", value: "1" },
     { kind: "set", key: "@pane_status", value: "waiting" },
     { kind: "set", key: "@pane_wait_reason", value: "idle prompt" },
   ]);
@@ -424,7 +408,6 @@ test("eventToOps: Notification(idle_prompt) 60 s after last activity → ghost c
     stateWith({
       subagents: "web-fetch:zz",
       status: "running",
-      mainStopped: true,
       lastActivityAt: String(nowSec - 60),
     }),
   );
@@ -439,7 +422,8 @@ test("eventToOps: Notification(idle_prompt) + subagents + empty lastActivityAt �
   );
   assertEquals(ops, [
     { kind: "unset", key: "@pane_subagents" },
-    { kind: "unset", key: "@pane_main_stopped" },
+    { kind: "set", key: "@pane_turn", value: "ended" },
+    { kind: "set", key: "@pane_idle_prompt", value: "1" },
     { kind: "set", key: "@pane_status", value: "waiting" },
     { kind: "set", key: "@pane_wait_reason", value: "idle prompt" },
   ]);
@@ -472,27 +456,24 @@ test("eventToOps: Notification(elicitation_dialog) → waiting + 'elicitation'",
   assertEquals(reason?.kind === "set" ? reason.value : "", "elicitation");
 });
 
-test("eventToOps: Notification(elicitation_complete) → unset wait_reason only (status preserved)", () => {
+test("eventToOps: Notification(elicitation_complete) → back to running", () => {
   const ops = eventToOps(
     "Notification",
     { notification_type: "elicitation_complete" },
-    emptyState,
+    stateWith({ status: "waiting", waitReason: "elicitation" }),
   );
-  // No status op — the running/idle decision belongs to the next event.
-  assertEquals(ops.some((o) => o.key === "@pane_status"), false);
+  assertEquals(hasResumeOps(ops), true);
   const reason = ops.find((o) => o.key === "@pane_wait_reason");
   assertEquals(reason?.kind, "unset");
 });
 
-test("eventToOps: Notification(elicitation_response) → unset wait_reason only", () => {
+test("eventToOps: Notification(elicitation_response) → back to running", () => {
   const ops = eventToOps(
     "Notification",
     { notification_type: "elicitation_response" },
-    emptyState,
+    stateWith({ status: "waiting", waitReason: "elicitation" }),
   );
-  assertEquals(ops.some((o) => o.key === "@pane_status"), false);
-  const reason = ops.find((o) => o.key === "@pane_wait_reason");
-  assertEquals(reason?.kind, "unset");
+  assertEquals(hasResumeOps(ops), true);
 });
 
 test("eventToOps: Notification(auth_success) → no-op (status not flipped to waiting)", () => {
@@ -553,10 +534,15 @@ test("eventToOps: Notification @pane_attention never appears in any branch", () 
   }
 });
 
-test("eventToOps: PermissionDenied → waiting + permission-denied", () => {
-  const ops = eventToOps("PermissionDenied", {}, emptyState);
-  const reason = ops.find((o) => o.key === "@pane_wait_reason");
-  assertEquals(reason?.kind === "set" ? reason.value : "", "permission-denied");
+// Only the auto mode classifier sends it, and Claude carries on after it.
+test("eventToOps: PermissionDenied → the turn is still running", () => {
+  const ops = eventToOps(
+    "PermissionDenied",
+    { session_id: "s1", tool_name: "Bash" },
+    stateWith({ status: "running" }),
+  );
+  assertEquals(ops.some((o) => o.key === "@pane_status"), false);
+  assertEquals(ops.some((o) => o.key === "@pane_wait_reason"), false);
 });
 
 // --- PostToolUseFailure ---
@@ -641,6 +627,8 @@ test("eventToOps: PostToolUseFailure (subagent-origin, agent_id set) → no resu
     },
     stateWith({
       status: "waiting",
+      waitReason: "permission",
+      permissionAgents: "main",
       subagents: "Explore:a1",
       currentTool: "Bash",
     }),
@@ -737,7 +725,6 @@ test("eventToOps: PostToolUse → unset @pane_current_tool (last-wins)", () => {
       pendingTeardown: false,
       currentTool: "Bash",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -745,6 +732,10 @@ test("eventToOps: PostToolUse → unset @pane_current_tool (last-wins)", () => {
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const toolOp = ops.find((o) => o.key === "@pane_current_tool");
@@ -762,7 +753,6 @@ test("eventToOps: PostToolUse (concurrent tools) keeps current_tool when payload
       pendingTeardown: false,
       currentTool: "ToolB",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -770,6 +760,10 @@ test("eventToOps: PostToolUse (concurrent tools) keeps current_tool when payload
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const currentOp = ops.find((o) => o.key === "@pane_current_tool");
@@ -793,7 +787,6 @@ test("eventToOps: PostToolUse (Bash) clears stale @pane_last_edit_file", () => {
       pendingTeardown: false,
       currentTool: "Bash",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -801,6 +794,10 @@ test("eventToOps: PostToolUse (Bash) clears stale @pane_last_edit_file", () => {
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const lastFile = ops.find((o) => o.key === "@pane_last_edit_file");
@@ -818,7 +815,6 @@ test("eventToOps: PostToolUse (Edit, missing file_path) clears stale @pane_last_
       pendingTeardown: false,
       currentTool: "Edit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -826,6 +822,10 @@ test("eventToOps: PostToolUse (Edit, missing file_path) clears stale @pane_last_
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const lastFile = ops.find((o) => o.key === "@pane_last_edit_file");
@@ -849,7 +849,6 @@ test("eventToOps: PreToolUse → PostToolUse round trip on current_tool", () => 
       pendingTeardown: false,
       currentTool: "Edit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -857,6 +856,10 @@ test("eventToOps: PreToolUse → PostToolUse round trip on current_tool", () => 
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const postToolOp = postOps.find((o) => o.key === "@pane_current_tool");
@@ -876,7 +879,6 @@ test("eventToOps: PostToolUse (Edit) moves current_tool → last_tool + stores r
       pendingTeardown: false,
       currentTool: "Edit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -884,6 +886,10 @@ test("eventToOps: PostToolUse (Edit) moves current_tool → last_tool + stores r
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const currentUnset = ops.find((o) => o.key === "@pane_current_tool");
@@ -913,7 +919,6 @@ test("eventToOps: PostToolUse (Write) stores file_path", () => {
       pendingTeardown: false,
       currentTool: "Write",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -921,6 +926,10 @@ test("eventToOps: PostToolUse (Write) stores file_path", () => {
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const lastFile = ops.find((o) => o.key === "@pane_last_edit_file");
@@ -940,7 +949,6 @@ test("eventToOps: PostToolUse (MultiEdit) stores file_path", () => {
       pendingTeardown: false,
       currentTool: "MultiEdit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -948,6 +956,10 @@ test("eventToOps: PostToolUse (MultiEdit) stores file_path", () => {
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const lastFile = ops.find((o) => o.key === "@pane_last_edit_file");
@@ -963,7 +975,6 @@ test("eventToOps: PostToolUse (Bash) sets last_tool and clears last_edit_file", 
       pendingTeardown: false,
       currentTool: "Bash",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -971,6 +982,10 @@ test("eventToOps: PostToolUse (Bash) sets last_tool and clears last_edit_file", 
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const lastTool = ops.find((o) => o.key === "@pane_last_tool");
@@ -991,7 +1006,6 @@ test("eventToOps: PostToolUse with empty tool_name is attribution-safe (no last_
       pendingTeardown: false,
       currentTool: "Edit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -999,6 +1013,10 @@ test("eventToOps: PostToolUse with empty tool_name is attribution-safe (no last_
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   assertEquals(
@@ -1031,7 +1049,6 @@ test("eventToOps: PostToolUse (Edit) strips TAB/CR/LF from file_path", () => {
       pendingTeardown: false,
       currentTool: "Edit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -1039,6 +1056,10 @@ test("eventToOps: PostToolUse (Edit) strips TAB/CR/LF from file_path", () => {
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const lastFile = ops.find((o) => o.key === "@pane_last_edit_file");
@@ -1061,7 +1082,6 @@ test("eventToOps: PostToolUse (Edit) with non-string file_path clears last_edit_
       pendingTeardown: false,
       currentTool: "Edit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -1069,6 +1089,10 @@ test("eventToOps: PostToolUse (Edit) with non-string file_path clears last_edit_
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const lastFile = ops.find((o) => o.key === "@pane_last_edit_file");
@@ -1201,7 +1225,6 @@ test("eventToOps: SubagentStop drains pending teardown when list becomes empty",
       pendingTeardown: true,
       currentTool: "",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -1209,6 +1232,10 @@ test("eventToOps: SubagentStop drains pending teardown when list becomes empty",
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   assertEquals(ops.length, ALL_PANE_OPTIONS.length);
@@ -1228,8 +1255,8 @@ test("eventToOps: subagent SubagentHandback after main Stop → list drained + i
     },
     stateWith({
       status: "running",
+      turn: "ended",
       subagents: "web-fetch:a1",
-      mainStopped: true,
     }),
   );
   assertEquals(ops.find((o) => o.key === "@pane_subagents")?.kind, "unset");
@@ -1384,7 +1411,6 @@ test("eventToOps: SubagentStop drain does NOT include self-heal", () => {
       pendingTeardown: true,
       currentTool: "",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -1392,21 +1418,25 @@ test("eventToOps: SubagentStop drain does NOT include self-heal", () => {
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   assertEquals(ops.length, ALL_PANE_OPTIONS.length);
   assertEquals(ops.every((o) => o.kind === "unset"), true);
 });
 
-test("eventToOps: Stop with live subagents + session_id → self-heal + main_stopped=1", () => {
-  // Body is non-empty (main_stopped set), so selfHealOps is prepended.
+test("eventToOps: Stop with live subagents + session_id → self-heal + turn ended", () => {
+  // Body is non-empty (turn recorded), so selfHealOps is prepended.
   const ops = eventToOps(
     "Stop",
     { session_id: "sess-6" },
     stateWithSubagents("A:1|B:2"),
   );
-  const flagOp = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(flagOp?.kind === "set" ? flagOp.value : "", "1");
+  const flagOp = ops.find((o) => o.key === "@pane_turn");
+  assertEquals(flagOp?.kind === "set" ? flagOp.value : "", "ended");
   const agentOp = ops.find((o) => o.key === "@pane_agent");
   assertEquals(agentOp?.kind === "set" ? agentOp.value : "", "claude");
   const sessionOp = ops.find((o) => o.key === "@pane_session_id");
@@ -1426,10 +1456,10 @@ function hasResumeOps(
       o.kind === "set" && o.key === "@pane_status" &&
       (o as { value: string }).value === "running",
   );
-  const unsetReason = ops.some(
-    (o) => o.kind === "unset" && o.key === "@pane_wait_reason",
+  const setReason = ops.some(
+    (o) => o.kind === "set" && o.key === "@pane_wait_reason",
   );
-  return setRunning && unsetReason;
+  return setRunning && !setReason;
 }
 
 test("resume: PreToolUse with status=waiting → flips to running + clears wait_reason", () => {
@@ -1551,7 +1581,12 @@ test("resume: PreToolUse subagent-origin (agent_id set) + status=waiting → NO 
       agent_type: "Explore",
       tool_name: "Bash",
     },
-    stateWith({ status: "waiting", subagents: "Explore:a1" }),
+    stateWith({
+      status: "waiting",
+      waitReason: "permission",
+      permissionAgents: "main",
+      subagents: "Explore:a1",
+    }),
   );
   assertEquals(hasResumeOps(ops), false);
   // current_tool is still recorded (tool display is intentionally last-wins
@@ -1606,6 +1641,8 @@ test("resume: PostToolUse subagent-origin + status=waiting → NO resume", () =>
     },
     stateWith({
       status: "waiting",
+      waitReason: "permission",
+      permissionAgents: "main",
       currentTool: "Bash",
       subagents: "Explore:a1",
     }),
@@ -1626,11 +1663,15 @@ test("resume: PostToolUse subagent-origin + status=error → NO resume", () => {
   assertEquals(hasResumeOps(ops), false);
 });
 
-test("resume: SubagentStart with status=waiting (user-blocking, waitReason empty) → NO resume", () => {
+test("resume: SubagentStart with status=waiting (user-blocking) → NO resume", () => {
   const ops = eventToOps(
     "SubagentStart",
     { session_id: "s1", agent_type: "Explore", agent_id: "a1" },
-    stateWith({ status: "waiting" }),
+    stateWith({
+      status: "waiting",
+      waitReason: "permission",
+      permissionAgents: "main",
+    }),
   );
   assertEquals(hasResumeOps(ops), false);
   const listOp = ops.find((o) => o.key === "@pane_subagents");
@@ -1655,15 +1696,14 @@ test("resume: SubagentStart with status=running → no resume ops", () => {
   assertEquals(hasResumeOps(ops), false);
 });
 
-test("resume: SubagentStart with status=idle → pane-level recovery (running + main_stopped rebuilt)", () => {
+test("resume: SubagentStart with status=idle → pane-level recovery (running, turn still ended)", () => {
   const ops = eventToOps(
     "SubagentStart",
     { session_id: "s1", agent_type: "Explore", agent_id: "a1" },
     stateWith({ status: "idle" }),
   );
   assertEquals(hasResumeOps(ops), true);
-  const stopped = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(stopped?.kind === "set" ? stopped.value : "", "1");
+  assertEquals(ops.some((o) => o.key === "@pane_turn"), false);
   const listOp = ops.find((o) => o.key === "@pane_subagents");
   assertEquals(listOp?.kind === "set" ? listOp.value : "", "Explore:a1");
 });
@@ -1675,15 +1715,18 @@ test("resume: SubagentStart with status=waiting & waitReason='idle prompt' → p
     stateWith({ status: "waiting", waitReason: "idle prompt" }),
   );
   assertEquals(hasResumeOps(ops), true);
-  const stopped = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(stopped?.kind === "set" ? stopped.value : "", "1");
+  assertEquals(ops.some((o) => o.key === "@pane_turn"), false);
 });
 
 test("resume: SubagentStart with status=waiting & waitReason='permission' → NO recovery (user-blocking wait wins)", () => {
   const ops = eventToOps(
     "SubagentStart",
     { session_id: "s1", agent_type: "Explore", agent_id: "a1" },
-    stateWith({ status: "waiting", waitReason: "permission" }),
+    stateWith({
+      status: "waiting",
+      waitReason: "permission",
+      permissionAgents: "main",
+    }),
   );
   assertEquals(hasResumeOps(ops), false);
   const listOp = ops.find((o) => o.key === "@pane_subagents");
@@ -1695,7 +1738,12 @@ test("resume: SubagentStop (non-drain) with status=waiting → NO resume (subage
   const ops = eventToOps(
     "SubagentStop",
     { session_id: "s1", agent_id: "a1" },
-    stateWith({ subagents: "Explore:a1|Plan:b2", status: "waiting" }),
+    stateWith({
+      subagents: "Explore:a1|Plan:b2",
+      status: "waiting",
+      waitReason: "permission",
+      permissionAgents: "main",
+    }),
   );
   assertEquals(hasResumeOps(ops), false);
   const listOp = ops.find((o) => o.key === "@pane_subagents");
@@ -1720,13 +1768,13 @@ test("resume: SubagentStop (non-drain) with status=running → no resume ops", (
   assertEquals(hasResumeOps(ops), false);
 });
 
-test("resume: SubagentStop (non-drain) with status=idle → no resume ops", () => {
+test("resume: SubagentStop (non-drain) with status=idle → running while another subagent works", () => {
   const ops = eventToOps(
     "SubagentStop",
     { session_id: "s1", agent_id: "a1" },
     stateWith({ subagents: "Explore:a1|Plan:b2", status: "idle" }),
   );
-  assertEquals(hasResumeOps(ops), false);
+  assertEquals(hasResumeOps(ops), true);
 });
 
 // --- subagent-origin self-heal (list repair + idle-like recovery) ---
@@ -1761,7 +1809,7 @@ test("self-heal: PreToolUse subagent-origin, id already in list → no append", 
   assertEquals(ops.some((o) => o.key === "@pane_subagents"), false);
 });
 
-test("self-heal: PreToolUse subagent-origin + status=idle → append + running + main_stopped rebuilt", () => {
+test("self-heal: PreToolUse subagent-origin + status=idle → append + running, turn still ended", () => {
   // The Cause-D core: SubagentStart never fired, Stop already wrote idle.
   // The first subagent tool event must repair list AND display.
   const ops = eventToOps(
@@ -1778,8 +1826,7 @@ test("self-heal: PreToolUse subagent-origin + status=idle → append + running +
   assertEquals(listOp?.kind === "set" ? listOp.value : "", "Explore:a1");
   const status = ops.find((o) => o.key === "@pane_status");
   assertEquals(status?.kind === "set" ? status.value : "", "running");
-  const stopped = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(stopped?.kind === "set" ? stopped.value : "", "1");
+  assertEquals(ops.some((o) => o.key === "@pane_turn"), false);
 });
 
 test("self-heal: PreToolUse subagent-origin + waiting('idle prompt') → recovery", () => {
@@ -1802,7 +1849,11 @@ test("self-heal: PreToolUse subagent-origin + waiting('permission') → list rep
   const ops = eventToOps(
     "PreToolUse",
     { session_id: "s1", agent_id: "a1", tool_name: "Bash" },
-    stateWith({ status: "waiting", waitReason: "permission" }),
+    stateWith({
+      status: "waiting",
+      waitReason: "permission",
+      permissionAgents: "main",
+    }),
   );
   const listOp = ops.find((o) => o.key === "@pane_subagents");
   assertEquals(listOp?.kind === "set" ? listOp.value : "", "subagent:a1");
@@ -1818,7 +1869,7 @@ test("self-heal: PreToolUse subagent-origin + status=error → status ops never 
   assertEquals(ops.some((o) => o.key === "@pane_status"), false);
 });
 
-test("self-heal: PostToolUse subagent-origin + status=idle → append + running + main_stopped", () => {
+test("self-heal: PostToolUse subagent-origin + status=idle → append + running, turn still ended", () => {
   const ops = eventToOps(
     "PostToolUse",
     {
@@ -1833,11 +1884,10 @@ test("self-heal: PostToolUse subagent-origin + status=idle → append + running 
   assertEquals(listOp?.kind === "set" ? listOp.value : "", "Plan:a1");
   const status = ops.find((o) => o.key === "@pane_status");
   assertEquals(status?.kind === "set" ? status.value : "", "running");
-  const stopped = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(stopped?.kind === "set" ? stopped.value : "", "1");
+  assertEquals(ops.some((o) => o.key === "@pane_turn"), false);
 });
 
-test("self-heal: PostToolUseFailure subagent-origin + status=idle → append + running + main_stopped", () => {
+test("self-heal: PostToolUseFailure subagent-origin + status=idle → append + running, turn still ended", () => {
   const ops = eventToOps(
     "PostToolUseFailure",
     {
@@ -1864,7 +1914,12 @@ test("self-heal sequence: Stop(empty list)→idle, subagent PreToolUse→recover
       const v = op.kind === "set" ? op.value : "";
       if (op.key === "@pane_status") next.status = v;
       if (op.key === "@pane_subagents") next.subagents = v;
-      if (op.key === "@pane_main_stopped") next.mainStopped = v === "1";
+      if (op.key === "@pane_turn") next.turn = v as TurnFacts["turn"];
+      if (op.key === "@pane_dialog") next.dialog = v;
+      if (op.key === "@pane_open_question") {
+        next.openQuestion = v === "1";
+      }
+      if (op.key === "@pane_idle_prompt") next.idlePrompt = v === "1";
       if (op.key === "@pane_wait_reason") next.waitReason = v;
       if (op.key === "@pane_last_activity_at") next.lastActivityAt = v;
     }
@@ -1890,7 +1945,7 @@ test("self-heal sequence: Stop(empty list)→idle, subagent PreToolUse→recover
   );
   assertEquals(state.status, "running");
   assertEquals(state.subagents, "Explore:a1");
-  assertEquals(state.mainStopped, true);
+  assertEquals(state.turn, "ended");
 
   state = apply(
     state,
@@ -1898,7 +1953,7 @@ test("self-heal sequence: Stop(empty list)→idle, subagent PreToolUse→recover
   );
   assertEquals(state.status, "idle");
   assertEquals(state.subagents, "");
-  assertEquals(state.mainStopped, false);
+  assertEquals(state.turn, "ended");
 });
 
 test("teammate sequence: lead Stop→idle, teammate tool events (main-shaped)→running, teammate Stop→idle", () => {
@@ -1911,7 +1966,12 @@ test("teammate sequence: lead Stop→idle, teammate tool events (main-shaped)→
       const v = op.kind === "set" ? op.value : "";
       if (op.key === "@pane_status") next.status = v;
       if (op.key === "@pane_subagents") next.subagents = v;
-      if (op.key === "@pane_main_stopped") next.mainStopped = v === "1";
+      if (op.key === "@pane_turn") next.turn = v as TurnFacts["turn"];
+      if (op.key === "@pane_dialog") next.dialog = v;
+      if (op.key === "@pane_open_question") {
+        next.openQuestion = v === "1";
+      }
+      if (op.key === "@pane_idle_prompt") next.idlePrompt = v === "1";
       if (op.key === "@pane_wait_reason") next.waitReason = v;
     }
     return next;
@@ -1945,30 +2005,27 @@ test("teammate sequence: lead Stop→idle, teammate tool events (main-shaped)→
   assertEquals(state.status, "idle");
 });
 
-// --- @pane_main_stopped: Stop-with-subagents → drain → idle transition ---
+// --- Stop with subagents → drain → idle transition ---
 
-test("main_stopped: SubagentStop drains to empty with mainStopped=true → idle + unset flag", () => {
-  // Scenario: main hit Stop while subagents were still running (main_stopped=1 set).
-  // Now the last subagent stops. Status must transition from running to idle,
-  // and @pane_main_stopped must be cleared so the next UserPromptSubmit starts clean.
+test("turn: SubagentStop drains to empty after the turn ended → idle", () => {
+  // Scenario: main hit Stop while subagents were still running .
+  // Now the last subagent stops. Status must transition from running to idle.
   const ops = eventToOps(
     "SubagentStop",
     { session_id: "s1", agent_id: "a1" },
     stateWith({
       subagents: "Explore:a1",
       status: "running",
-      mainStopped: true,
+      turn: "ended",
     }),
   );
   const statusOp = ops.find((o) => o.key === "@pane_status");
   assertEquals(statusOp?.kind === "set" ? statusOp.value : "", "idle");
-  const flagOp = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(flagOp?.kind, "unset");
   const subagentsOp = ops.find((o) => o.key === "@pane_subagents");
   assertEquals(subagentsOp?.kind, "unset");
 });
 
-test("main_stopped: SubagentStop drains to empty with mainStopped=false → no idle transition", () => {
+test("turn: SubagentStop drains to empty while the turn runs → no idle transition", () => {
   // No prior main Stop → status must stay as-is; only subagents is unset.
   const ops = eventToOps(
     "SubagentStop",
@@ -1976,20 +2033,19 @@ test("main_stopped: SubagentStop drains to empty with mainStopped=false → no i
     stateWith({
       subagents: "Explore:a1",
       status: "running",
-      mainStopped: false,
     }),
   );
   const statusOp = ops.find((o) => o.key === "@pane_status");
   assertEquals(
     statusOp,
     undefined,
-    "status must not change without mainStopped",
+    "status must not change while the turn runs",
   );
-  const flagOp = ops.find((o) => o.key === "@pane_main_stopped");
+  const flagOp = ops.find((o) => o.key === "@pane_turn");
   assertEquals(flagOp, undefined);
 });
 
-test("main_stopped: SubagentStop non-drain (next still non-empty) with mainStopped=true → no idle transition yet", () => {
+test("turn: SubagentStop non-drain (next still non-empty) after the turn ended → no idle transition yet", () => {
   // One subagent stopped but another is still running. Don't transition.
   const ops = eventToOps(
     "SubagentStop",
@@ -1997,37 +2053,46 @@ test("main_stopped: SubagentStop non-drain (next still non-empty) with mainStopp
     stateWith({
       subagents: "Explore:a1|Plan:b2",
       status: "running",
-      mainStopped: true,
+      turn: "ended",
     }),
   );
   const statusOp = ops.find((o) => o.key === "@pane_status");
   assertEquals(statusOp, undefined);
-  const flagOp = ops.find((o) => o.key === "@pane_main_stopped");
+  const flagOp = ops.find((o) => o.key === "@pane_turn");
   assertEquals(flagOp, undefined);
 });
 
-test("main_stopped: UserPromptSubmit unsets @pane_main_stopped (fresh main invocation)", () => {
+test("turn: UserPromptSubmit starts a turn", () => {
   const ops = eventToOps(
     "UserPromptSubmit",
     { session_id: "s1", prompt: "hi" },
-    stateWith({ status: "idle", mainStopped: true }),
+    stateWith({ status: "idle" }),
   );
-  const flagOp = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(flagOp?.kind, "unset");
+  const flagOp = ops.find((o) => o.key === "@pane_turn");
+  assertEquals(flagOp?.kind === "set" ? flagOp.value : "", "running");
 });
 
-test("main_stopped: SessionStart clears @pane_main_stopped (STALE_AT_SESSION_START)", () => {
+test("turn: SessionStart ends a turn the last session left running", () => {
   const ops = eventToOps(
     "SessionStart",
     { session_id: "sess-1" },
-    stateWith({ mainStopped: true }),
+    stateWith({ status: "running" }),
   );
-  const flagOp = ops.find((o) => o.key === "@pane_main_stopped");
-  assertEquals(flagOp?.kind, "unset");
+  const flagOp = ops.find((o) => o.key === "@pane_turn");
+  assertEquals(flagOp?.kind === "set" ? flagOp.value : "", "ended");
 });
 
-test("main_stopped: ALL_PANE_OPTIONS includes @pane_main_stopped (drain completeness)", () => {
-  assertEquals(ALL_PANE_OPTIONS.includes("@pane_main_stopped" as never), true);
+test("facts: every recorded fact is dropped with the session", () => {
+  for (
+    const key of [
+      "@pane_turn",
+      "@pane_dialog",
+      "@pane_open_question",
+      "@pane_idle_prompt",
+    ]
+  ) {
+    assertEquals(ALL_PANE_OPTIONS.includes(key as never), true, key);
+  }
 });
 
 test("context_used_pct: ALL_PANE_OPTIONS includes @pane_context_used_pct (drain completeness)", () => {
@@ -2037,8 +2102,8 @@ test("context_used_pct: ALL_PANE_OPTIONS includes @pane_context_used_pct (drain 
   );
 });
 
-test("main_stopped: SubagentStop drain path (pendingTeardown=true + last subagent) still ALL_PANE_OPTIONS unset only", () => {
-  // Even with mainStopped=true, drain path must short-circuit before the
+test("turn: SubagentStop drain path (pendingTeardown=true + last subagent) still ALL_PANE_OPTIONS unset only", () => {
+  // Drain path must short-circuit before the
   // SubagentStop body and emit only the ALL_PANE_OPTIONS unset bulk — not
   // the idle-transition ops — so teardown wins.
   const ops = eventToOps(
@@ -2049,7 +2114,6 @@ test("main_stopped: SubagentStop drain path (pendingTeardown=true + last subagen
       pendingTeardown: true,
       currentTool: "",
       status: "running",
-      mainStopped: true,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -2057,6 +2121,10 @@ test("main_stopped: SubagentStop drain path (pendingTeardown=true + last subagen
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   assertEquals(ops.length, ALL_PANE_OPTIONS.length);
@@ -2074,7 +2142,6 @@ test("resume: SubagentStop drain with status=waiting still returns ALL_PANE_OPTI
       pendingTeardown: true,
       currentTool: "",
       status: "waiting",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -2082,6 +2149,10 @@ test("resume: SubagentStop drain with status=waiting still returns ALL_PANE_OPTI
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   assertEquals(ops.length, ALL_PANE_OPTIONS.length);
@@ -2373,7 +2444,6 @@ test("eventToOps: PostToolUse (Bash) sets last_tool_subject, unsets last_tool_er
       pendingTeardown: false,
       currentTool: "Bash",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -2381,6 +2451,10 @@ test("eventToOps: PostToolUse (Bash) sets last_tool_subject, unsets last_tool_er
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const subject = ops.find((o) => o.key === "@pane_last_tool_subject");
@@ -2403,7 +2477,6 @@ test("eventToOps: PostToolUse (Bash failure) sets last_tool_error from string re
       pendingTeardown: false,
       currentTool: "Bash",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -2411,6 +2484,10 @@ test("eventToOps: PostToolUse (Bash failure) sets last_tool_error from string re
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const error = ops.find((o) => o.key === "@pane_last_tool_error");
@@ -2431,7 +2508,6 @@ test("eventToOps: PostToolUse (Edit-family) unsets last_tool_subject (delegates 
       pendingTeardown: false,
       currentTool: "Edit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -2439,6 +2515,10 @@ test("eventToOps: PostToolUse (Edit-family) unsets last_tool_subject (delegates 
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const subject = ops.find((o) => o.key === "@pane_last_tool_subject");
@@ -2462,7 +2542,6 @@ test("eventToOps: PostToolUse matching current tool also unsets @pane_current_to
       pendingTeardown: false,
       currentTool: "Bash",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -2470,6 +2549,10 @@ test("eventToOps: PostToolUse matching current tool also unsets @pane_current_to
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const currentSubject = ops.find(
@@ -2495,7 +2578,6 @@ test("eventToOps: PostToolUse NOT matching current tool leaves @pane_current_too
       pendingTeardown: false,
       currentTool: "Edit",
       status: "",
-      mainStopped: false,
       waitReason: "",
       lastActivityAt: "",
       background: "",
@@ -2503,6 +2585,10 @@ test("eventToOps: PostToolUse NOT matching current tool leaves @pane_current_too
       permissionAgents: "",
       schedulePrompts: "",
       userTurn: false,
+      turn: "",
+      dialog: "",
+      openQuestion: false,
+      idlePrompt: false,
     },
   );
   const currentSubjectOps = ops.filter(
@@ -2531,7 +2617,6 @@ test("eventToOps: SessionEnd drain includes new 3 options", () => {
     pendingTeardown: false,
     currentTool: "",
     status: "",
-    mainStopped: false,
     waitReason: "",
     lastActivityAt: "",
     background: "",
@@ -2539,6 +2624,10 @@ test("eventToOps: SessionEnd drain includes new 3 options", () => {
     permissionAgents: "",
     schedulePrompts: "",
     userTurn: false,
+    turn: "",
+    dialog: "",
+    openQuestion: false,
+    idlePrompt: false,
   });
   const keys = ops.map((o) => o.key);
   assertEquals(keys.includes("@pane_current_tool_subject"), true);
@@ -2656,7 +2745,6 @@ test("buildLogRecord: pre_state and stdin_event_mismatch preserved", () => {
     pendingTeardown: false,
     currentTool: "Bash",
     status: "running",
-    mainStopped: false,
     waitReason: "",
     lastActivityAt: "",
     background: "",
@@ -2664,6 +2752,10 @@ test("buildLogRecord: pre_state and stdin_event_mismatch preserved", () => {
     permissionAgents: "",
     schedulePrompts: "",
     userTurn: false,
+    turn: "",
+    dialog: "",
+    openQuestion: false,
+    idlePrompt: false,
   };
   ctx.pre_state = state;
   const rec = buildLogRecord(ctx, FIXED_NOW, 1);
@@ -2709,7 +2801,6 @@ const b1State: PaneState = {
   pendingTeardown: false,
   currentTool: "",
   status: "",
-  mainStopped: false,
   waitReason: "",
   lastActivityAt: "",
   background: "",
@@ -2717,6 +2808,10 @@ const b1State: PaneState = {
   permissionAgents: "",
   schedulePrompts: "",
   userTurn: false,
+  turn: "",
+  dialog: "",
+  openQuestion: false,
+  idlePrompt: false,
 };
 
 test("Phase B.1 fixture: SessionStart with cwd", () => {
@@ -2737,7 +2832,6 @@ test("Phase B.1 fixture: SessionStart with cwd", () => {
     { kind: "unset", key: "@pane_worktree_branch" },
     { kind: "unset", key: "@pane_worktree_path" },
     { kind: "unset", key: "@pane_prompt" },
-    { kind: "unset", key: "@pane_wait_reason" },
     { kind: "unset", key: "@pane_current_tool" },
     { kind: "unset", key: "@pane_last_tool" },
     { kind: "unset", key: "@pane_last_edit_file" },
@@ -2745,15 +2839,14 @@ test("Phase B.1 fixture: SessionStart with cwd", () => {
     { kind: "unset", key: "@pane_current_tool_subject" },
     { kind: "unset", key: "@pane_last_tool_subject" },
     { kind: "unset", key: "@pane_last_tool_error" },
-    { kind: "unset", key: "@pane_main_stopped" },
     { kind: "unset", key: "@pane_context_used_pct" },
     { kind: "unset", key: "@pane_background" },
     { kind: "unset", key: "@pane_background_until" },
-    { kind: "unset", key: "@pane_permission_agents" },
     { kind: "unset", key: "@pane_schedule_prompts" },
     { kind: "unset", key: "@pane_user_turn" },
-    { kind: "set", key: "@pane_status", value: "idle" },
     { kind: "set", key: "@pane_last_activity_at", value: "<NORMALIZED>" },
+    { kind: "set", key: "@pane_turn", value: "ended" },
+    { kind: "set", key: "@pane_status", value: "idle" },
   ]);
 });
 
@@ -2771,13 +2864,12 @@ test("Phase B.1 fixture: UserPromptSubmit with prompt", () => {
     { kind: "set", key: "@pane_cwd", value: "/repo" },
     { kind: "unset", key: "@pane_background" },
     { kind: "unset", key: "@pane_background_until" },
-    { kind: "unset", key: "@pane_wait_reason" },
-    { kind: "set", key: "@pane_status", value: "running" },
     { kind: "set", key: "@pane_started_at", value: "<NORMALIZED>" },
     { kind: "set", key: "@pane_last_activity_at", value: "<NORMALIZED>" },
-    { kind: "unset", key: "@pane_main_stopped" },
     { kind: "set", key: "@pane_user_turn", value: "1" },
     { kind: "set", key: "@pane_prompt", value: "do the thing" },
+    { kind: "set", key: "@pane_turn", value: "running" },
+    { kind: "set", key: "@pane_status", value: "running" },
   ]);
 });
 
@@ -2796,6 +2888,8 @@ test("Phase B.1 fixture: PreToolUse Bash with subject", () => {
     { kind: "set", key: "@pane_cwd", value: "/repo" },
     { kind: "set", key: "@pane_current_tool", value: "Bash" },
     { kind: "set", key: "@pane_current_tool_subject", value: "ls -la" },
+    { kind: "set", key: "@pane_turn", value: "running" },
+    { kind: "set", key: "@pane_status", value: "running" },
   ]);
 });
 
@@ -2820,6 +2914,8 @@ test("Phase B.1 fixture: PostToolUse Bash success", () => {
     { kind: "set", key: "@pane_last_tool_subject", value: "ls -la" },
     { kind: "unset", key: "@pane_last_tool_error" },
     { kind: "unset", key: "@pane_last_edit_file" },
+    { kind: "set", key: "@pane_turn", value: "running" },
+    { kind: "set", key: "@pane_status", value: "running" },
   ]);
 });
 
@@ -2844,6 +2940,8 @@ test("Phase B.1 fixture: PostToolUse Bash error", () => {
     { kind: "set", key: "@pane_last_tool_subject", value: "false" },
     { kind: "set", key: "@pane_last_tool_error", value: "command failed" },
     { kind: "unset", key: "@pane_last_edit_file" },
+    { kind: "set", key: "@pane_turn", value: "running" },
+    { kind: "set", key: "@pane_status", value: "running" },
   ]);
 });
 
@@ -2858,8 +2956,8 @@ test("Phase B.1 fixture: Stop with no subagents", () => {
     { kind: "unset", key: "@pane_background" },
     { kind: "unset", key: "@pane_background_until" },
     { kind: "unset", key: "@pane_schedule_prompts" },
+    { kind: "set", key: "@pane_turn", value: "ended" },
     { kind: "set", key: "@pane_status", value: "idle" },
-    { kind: "unset", key: "@pane_main_stopped" },
   ]);
 });
 
@@ -2886,13 +2984,16 @@ test("Phase B.1 fixture: SessionEnd drain", () => {
     { kind: "unset", key: "@pane_current_tool_subject" },
     { kind: "unset", key: "@pane_last_tool_subject" },
     { kind: "unset", key: "@pane_last_tool_error" },
-    { kind: "unset", key: "@pane_main_stopped" },
     { kind: "unset", key: "@pane_context_used_pct" },
     { kind: "unset", key: "@pane_background" },
     { kind: "unset", key: "@pane_background_until" },
     { kind: "unset", key: "@pane_permission_agents" },
     { kind: "unset", key: "@pane_schedule_prompts" },
     { kind: "unset", key: "@pane_user_turn" },
+    { kind: "unset", key: "@pane_turn" },
+    { kind: "unset", key: "@pane_dialog" },
+    { kind: "unset", key: "@pane_open_question" },
+    { kind: "unset", key: "@pane_idle_prompt" },
   ]);
 });
 
@@ -2908,6 +3009,7 @@ test("Phase B.1 fixture: Notification permission_prompt", () => {
     { kind: "set", key: "@pane_agent", value: "claude" },
     { kind: "set", key: "@pane_session_id", value: "test-sid" },
     { kind: "set", key: "@pane_cwd", value: "/repo" },
+    { kind: "set", key: "@pane_permission_agents", value: "main" },
     { kind: "set", key: "@pane_status", value: "waiting" },
     { kind: "set", key: "@pane_wait_reason", value: "permission" },
   ]);
@@ -2927,6 +3029,7 @@ test("Phase B.1 fixture: SubagentStart with fixed agent_id", () => {
     { kind: "set", key: "@pane_session_id", value: "test-sid" },
     { kind: "set", key: "@pane_cwd", value: "/repo" },
     { kind: "set", key: "@pane_subagents", value: "subagent:test-agent-id" },
+    { kind: "set", key: "@pane_status", value: "running" },
   ]);
 });
 
@@ -2942,6 +3045,7 @@ test("Phase B.1 fixture: StopFailure rate_limit", () => {
     { kind: "set", key: "@pane_agent", value: "claude" },
     { kind: "set", key: "@pane_session_id", value: "test-sid" },
     { kind: "set", key: "@pane_cwd", value: "/repo" },
+    { kind: "set", key: "@pane_turn", value: "failed:rate_limit" },
     { kind: "set", key: "@pane_status", value: "error" },
     { kind: "set", key: "@pane_wait_reason", value: "rate_limit" },
   ]);
@@ -3026,7 +3130,11 @@ test(
     const ops = eventToOps(
       "PostToolUse",
       { session_id: "s1", tool_name: "AskUserQuestion" },
-      stateWith({ status: "waiting", currentTool: "AskUserQuestion" }),
+      stateWith({
+        status: "waiting",
+        waitReason: "question",
+        currentTool: "AskUserQuestion",
+      }),
     );
     const status = ops.find((o) =>
       o.kind === "set" && o.key === "@pane_status"
@@ -3352,11 +3460,8 @@ test("eventToOps: Stop asking the user while work runs → waiting / question", 
       ["waiting", "question"],
       last,
     );
-    assertEquals(ops.find((o) => o.key === "@pane_background")?.kind, "unset");
-    assertEquals(
-      ops.find((o) => o.key === "@pane_main_stopped")?.kind,
-      "unset",
-    );
+    assertEquals(value("@pane_background"), "agent 1");
+    assertEquals(value("@pane_open_question"), "1");
   }
 });
 
@@ -3368,20 +3473,18 @@ test("eventToOps: Stop asking the user while only a listed subagent runs → wai
   );
   const status = ops.find((o) => o.key === "@pane_status");
   assertEquals(status?.kind === "set" ? status.value : "", "waiting");
-  assertEquals(
-    ops.some((o) => o.kind === "set" && o.key === "@pane_main_stopped"),
-    false,
-  );
 });
 
-test("eventToOps: Stop asking the user with nothing running → idle as before", () => {
+test("eventToOps: Stop asking the user with nothing running → waiting / question", () => {
   const ops = eventToOps(
     "Stop",
     { background_tasks: [], last_assistant_message: "Commit?" },
     stateWith({ status: "running" }),
   );
   const status = ops.find((o) => o.key === "@pane_status");
-  assertEquals(status?.kind === "set" ? status.value : "", "idle");
+  assertEquals(status?.kind === "set" ? status.value : "", "waiting");
+  const reason = ops.find((o) => o.key === "@pane_wait_reason");
+  assertEquals(reason?.kind === "set" ? reason.value : "", "question");
 });
 
 test("eventToOps: the question survives idle_prompt and subagent activity", () => {
@@ -3391,10 +3494,13 @@ test("eventToOps: the question survives idle_prompt and subagent activity", () =
     subagents: "Explore:a1",
     lastActivityAt: "1",
   });
-  assertEquals(
-    eventToOps("Notification", { notification_type: "idle_prompt" }, asked),
-    [],
+  const idle = eventToOps(
+    "Notification",
+    { notification_type: "idle_prompt" },
+    asked,
   );
+  assertEquals(idle.some((o) => o.key === "@pane_status"), false);
+  assertEquals(idle.some((o) => o.key === "@pane_wait_reason"), false);
   const ops = eventToOps(
     "PreToolUse",
     { session_id: "s", agent_id: "a1", tool_name: "Read", tool_input: {} },
@@ -3454,19 +3560,17 @@ test("backgroundWait: a fixed port beside an ephemeral one is a server", () => {
   );
 });
 
-test("eventToOps: Stop with background work → running + summary, main_stopped unset", () => {
+test("eventToOps: Stop with background work → running + summary", () => {
   const ops = eventToOps(
     "Stop",
     { background_tasks: [{ id: "a1", type: "subagent", status: "running" }] },
     stateWith({ status: "running", subagents: "Explore:a1" }),
   );
   assertEquals(ops, [
-    { kind: "set", key: "@pane_status", value: "running" },
-    { kind: "unset", key: "@pane_wait_reason" },
-    { kind: "unset", key: "@pane_main_stopped" },
     { kind: "set", key: "@pane_background", value: "agent 1" },
     { kind: "unset", key: "@pane_background_until" },
     { kind: "unset", key: "@pane_schedule_prompts" },
+    { kind: "set", key: "@pane_turn", value: "ended" },
   ]);
 });
 
@@ -3504,15 +3608,13 @@ test("eventToOps: Stop with only a listening shell → idle", () => {
   assertEquals(ops.find((o) => o.key === "@pane_background")?.kind, "unset");
 });
 
-test("eventToOps: idle_prompt while waiting on background work → no-op", () => {
-  assertEquals(
-    eventToOps(
-      "Notification",
-      { notification_type: "idle_prompt", session_id: "s1" },
-      stateWith({ status: "running", background: "shell 1" }),
-    ),
-    [],
+test("eventToOps: idle_prompt while waiting on background work → still running", () => {
+  const ops = eventToOps(
+    "Notification",
+    { notification_type: "idle_prompt", session_id: "s1" },
+    stateWith({ status: "running", background: "shell 1" }),
   );
+  assertEquals(ops.some((o) => o.key === "@pane_status"), false);
 });
 
 test("eventToOps: permission_prompt while waiting on background work still waits", () => {
@@ -3542,8 +3644,7 @@ test("eventToOps: self-resume keeps the user's prompt and start time", () => {
     assertEquals(keys.includes("unset @pane_prompt"), false);
     assertEquals(keys.includes("set @pane_started_at"), false);
     assertEquals(keys.includes("unset @pane_background"), true);
-    const status = ops.find((o) => o.key === "@pane_status");
-    assertEquals(status?.kind === "set" ? status.value : "", "running");
+    assertEquals(ops.some((o) => o.key === "@pane_status"), false);
   }
 });
 
@@ -3831,7 +3932,12 @@ function applyPaneOps(state: PaneState, ops: Op[]): PaneState {
     const v = op.kind === "set" ? op.value : "";
     if (op.key === "@pane_status") next.status = v;
     if (op.key === "@pane_subagents") next.subagents = v;
-    if (op.key === "@pane_main_stopped") next.mainStopped = v === "1";
+    if (op.key === "@pane_turn") next.turn = v as TurnFacts["turn"];
+    if (op.key === "@pane_dialog") next.dialog = v;
+    if (op.key === "@pane_open_question") {
+      next.openQuestion = v === "1";
+    }
+    if (op.key === "@pane_idle_prompt") next.idlePrompt = v === "1";
     if (op.key === "@pane_wait_reason") next.waitReason = v;
     if (op.key === "@pane_background") next.background = v;
     if (op.key === "@pane_background_until") next.backgroundUntil = v;
@@ -4082,7 +4188,8 @@ test("permission wait: the idle prompt does not replace an open dialog", () => {
       userTurn: false,
     }),
   );
-  assertEquals(ops, []);
+  assertEquals(ops.some((o) => o.key === "@pane_status"), false);
+  assertEquals(ops.some((o) => o.key === "@pane_wait_reason"), false);
 });
 
 // --- Question marks, crons that never fire, SubagentStart without an id ---

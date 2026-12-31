@@ -20,7 +20,9 @@ async function sources(dir: string): Promise<string[]> {
   return (await readdir(dir))
     .filter((name) =>
       /\.tsx?$/.test(name) && !name.endsWith("_test.ts") &&
-      !name.includes("_e2e_") && name !== "agentower-bench.ts"
+      !name.includes("_e2e_") && name !== "agentower-bench.ts" &&
+      // Reads what agents wrote, in whatever language, and shows none of it.
+      name !== "asks-user.ts"
     )
     .map((name) => join(dir, name));
 }

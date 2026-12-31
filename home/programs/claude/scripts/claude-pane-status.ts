@@ -25,7 +25,6 @@ import {
 import {
   ALL_PANE_OPTIONS_FOR_CLAUDE,
   appendSubagent,
-  asksUser,
   chainSetArgs,
   count,
   formatToolError,
@@ -44,6 +43,14 @@ import {
   truncate,
   unsetOps,
 } from "../../tmux/shared/pane-shared.ts";
+import { asksUser } from "../../tmux/shared/asks-user.ts";
+import {
+  deriveStatus,
+  type FactEvent,
+  nextTurnFacts,
+  type PaneFacts,
+  type TurnFacts,
+} from "./pane-facts.ts";
 import {
   type BackgroundPane,
   backgroundSessionPane,
@@ -51,7 +58,7 @@ import {
 
 // --- Types ---
 
-type HookData = Record<string, unknown> & {
+export type HookData = Record<string, unknown> & {
   hook_event_name?: string;
   session_id?: string;
   cwd?: string;
@@ -70,15 +77,6 @@ export interface PaneState {
   pendingTeardown: boolean;
   currentTool: string;
   status: string;
-  // true when the main agent has already Stop'd but subagents were still
-  // running at that moment. Consumed by SubagentStop to transition status to
-  // idle once the last subagent drains; cleared by UserPromptSubmit and
-  // SessionStart. Separates main-agent lifecycle from subagent activity so
-  // status no longer conflates the two.
-  mainStopped: boolean;
-  // @pane_wait_reason mirror. status="waiting" alone cannot distinguish
-  // user-blocking waits (permission / question / plan review) from an
-  // idle_prompt wait — only the latter may be overridden by subagent activity.
   waitReason: string;
   // @pane_last_activity_at mirror (epoch seconds, "" when unset). Freshness
   // input for the subagent liveness heuristic in the idle_prompt branch.
@@ -96,6 +94,12 @@ export interface PaneState {
   // @pane_user_turn mirror: the turn now running or last ended was started by
   // the user's own prompt and armed no schedule.
   userTurn: boolean;
+  // Mirrors of @pane_turn, @pane_dialog, @pane_open_question and
+  // @pane_idle_prompt. The status is derived from these; see pane-facts.ts.
+  turn: PaneFacts["turn"];
+  dialog: string;
+  openQuestion: boolean;
+  idlePrompt: boolean;
 }
 
 // --- Constants ---
@@ -119,13 +123,16 @@ const STALE_AT_SESSION_START = [
   "@pane_current_tool_subject",
   "@pane_last_tool_subject",
   "@pane_last_tool_error",
-  "@pane_main_stopped",
   "@pane_context_used_pct",
   "@pane_background",
   "@pane_background_until",
   "@pane_permission_agents",
   "@pane_schedule_prompts",
   "@pane_user_turn",
+  "@pane_turn",
+  "@pane_dialog",
+  "@pane_open_question",
+  "@pane_idle_prompt",
 ] as const satisfies readonly PaneOptionKey[];
 
 // Prompts Claude Code submits on its own: a background task reporting back, a
@@ -136,16 +143,6 @@ const SELF_RESUME_RE =
 // Tools that arm a schedule which resumes Claude on its own. A user turn that
 // calls one is asking for that wait, so its crons count.
 const SCHEDULE_TOOLS = new Set(["CronCreate", "ScheduleWakeup"]);
-
-// Tools that pause for user input. PreToolUse for these flips status to
-// "waiting" so Agentower no longer shows "run" while the agent is paused.
-// PostToolUse's resumeOpsIfStuck handles the waiting→running transition.
-// EnterPlanMode is intentionally absent: it declares plan-mode entry; the
-// actual approval pause happens at ExitPlanMode.
-const WAITING_TOOL_REASONS: Record<string, string> = {
-  AskUserQuestion: "question",
-  ExitPlanMode: "plan review",
-};
 
 // Per-tool subject extractors. Edit/Write/MultiEdit are intentionally absent:
 // they fall through to the "unknown tool" default (empty string), which lets
@@ -234,62 +231,12 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
-// Flip @pane_status back to running when main-agent activity resumes from a
-// stuck waiting/error state. Callers must restrict invocation to events that
-// are attributable to the main agent:
-//   - PreToolUse / PostToolUse / PostToolUseFailure: only when the payload's
-//     `agent_id` is absent (subagent-origin events carry it; main-origin
-//     events do not — schema-defined discriminator). The previous
-//     `state.subagents === ""` gate was over-conservative: it blocked main
-//     resume whenever any subagent was alive, even if the current event was
-//     unambiguously main.
-//   - SubagentStart / SubagentStop and subagent-origin tool events: never —
-//     subagent activity cannot be proxied as main-agent resume. Pane-level
-//     recovery from idle-like states is subagentActivityStatusOps' job, which
-//     deliberately excludes user-blocking waits this helper would clear.
-// UserPromptSubmit already sets status directly and does not go through this
-// helper. @pane_wait_reason is cleared so row 1 summary stops showing the stale
-// reason.
-// idle is included in the resume set: teammate agents run as full sibling
-// sessions multiplexed onto the same pane, and their tool events are
-// main-shaped (no agent_id) with no preceding UserPromptSubmit — a tool event
-// arriving at status=idle proves the display is stale. The teammate's own
-// Stop (empty list) returns the pane to idle, so this cannot stick at running.
-export function resumeOpsIfStuck(state: PaneState): Op[] {
-  if (
-    state.status !== "waiting" && state.status !== "error" &&
-    state.status !== "idle"
-  ) return [];
-  return [
-    { kind: "set", key: "@pane_status", value: "running" },
-    { kind: "unset", key: "@pane_wait_reason" },
-  ];
-}
-
 // Threshold for the idle_prompt liveness check. A subagent inside one tool
 // call longer than this looks stale and drops out of the list until its next
 // PostToolUse self-heals it (toolStartOps does not bump activity_at). Kept
 // under the 60–66 s observed between Stop and idle_prompt: at 120 the main
 // agent's own last tool event always looked fresh, and the cleanup never ran.
 const SUBAGENT_STALE_SECONDS = 45;
-
-// Observed subagent activity flips the pane back to running only from
-// idle-like states. waiting for permission / elicitation / question /
-// plan review and error are user-blocking — a busy subagent must not hide
-// them, so resumeOpsIfStuck cannot be reused here (it clears any waiting).
-export function subagentActivityStatusOps(state: PaneState): Op[] {
-  const idleLike = state.status === "idle" ||
-    (state.status === "waiting" && state.waitReason === "idle prompt");
-  if (!idleLike) return [];
-  return [
-    { kind: "set", key: "@pane_status", value: "running" },
-    { kind: "unset", key: "@pane_wait_reason" },
-    // idle-like implies the main agent already stopped. Rebuild the marker so
-    // the last SubagentStop's existing drain logic can transition back to
-    // idle — without it the pane would stick at running forever.
-    { kind: "set", key: "@pane_main_stopped", value: "1" },
-  ];
-}
 
 // SubagentStart frequently never fires (observed 4 Starts vs 55 Stops in
 // production logs), leaving @pane_subagents empty while subagents run — Stop
@@ -309,7 +256,6 @@ export function subagentSelfHealOps(state: PaneState, data: HookData): Op[] {
       ),
     });
   }
-  ops.push(...subagentActivityStatusOps(state));
   return ops;
 }
 
@@ -550,7 +496,7 @@ function firesSchedule(state: PaneState, prompt: string): boolean {
 }
 
 export function inBackgroundWait(state: PaneState): boolean {
-  return state.status === "running" && state.background !== "";
+  return state.turn === "ended" && state.background !== "";
 }
 
 // SubagentStop carries the session's background_tasks too, so the summary
@@ -643,13 +589,19 @@ export function nextPermissionAgents(
     case "SubagentStop":
       return withoutPermissionKey(list, sanitizeListToken(str(data.agent_id)));
     case "UserPromptSubmit":
+    case "Interrupt":
       return withoutPermissionKey(list, MAIN_PERMISSION_KEY);
     case "Stop":
-      return ops.some((o) =>
-          o.kind === "set" && o.key === "@pane_status" && o.value === "idle"
-        )
+      return state.subagents === "" &&
+          !ops.some((o) => o.kind === "set" && o.key === "@pane_background")
         ? ""
         : withoutPermissionKey(list, MAIN_PERMISSION_KEY);
+    // PermissionRequest names the agent, so the notification adds nothing
+    // unless that event was missed.
+    case "Notification":
+      return str(data.notification_type) === "permission_prompt" && !list
+        ? MAIN_PERMISSION_KEY
+        : list;
     case "SessionStart":
       return str(data.source) === "compact" ? list : "";
     default:
@@ -657,113 +609,15 @@ export function nextPermissionAgents(
   }
 }
 
-// While a dialog is open nothing else an event writes proves it closed, so
-// the writes that would show the pane running are held back; a wait the event
-// starts itself (a question, an error) still shows. Once the last dialog
-// closes and the event writes no status, the pane runs again.
-export function permissionWaitOps(
-  event: string,
-  data: HookData,
-  state: PaneState,
-  ops: Op[],
-): Op[] {
-  if (ops.some((o) => o.kind === "unset" && o.key === "@pane_agent")) {
-    return ops;
-  }
-  // The notification repeats a dialog PermissionRequest already recorded;
-  // overwriting another open wait with it would let the dialog's close end
-  // that wait too. With none showing it still restores the wait, which a
-  // concurrent Stop may have overwritten. An idle prompt says nothing while
-  // a dialog waits for the user.
-  if (
-    event === "Notification" &&
-    str(data.notification_type) === "idle_prompt" &&
-    state.permissionAgents !== ""
-  ) return [];
-  if (
-    event === "Notification" &&
-    str(data.notification_type) === "permission_prompt" &&
-    state.permissionAgents !== "" &&
-    (state.status === "error" ||
-      (state.status === "waiting" && state.waitReason !== "permission"))
-  ) {
-    return ops.filter((o) =>
-      o.key !== "@pane_status" && o.key !== "@pane_wait_reason"
-    );
-  }
-  const before = state.permissionAgents;
-  const after = nextPermissionAgents(event, data, state, ops);
-  const touchesList = ops.some((o) => o.key === "@pane_permission_agents");
-  const listOps: Op[] = after === before || touchesList
-    ? []
-    : after
-    ? [{ kind: "set", key: "@pane_permission_agents", value: after }]
-    : [{ kind: "unset", key: "@pane_permission_agents" }];
-  if (after) {
-    const kept = ops.filter((o) =>
-      !(o.key === "@pane_status" &&
-        (o.kind === "unset" || o.value === "running" || o.value === "idle")) &&
-      !(o.key === "@pane_wait_reason" && o.kind === "unset")
-    );
-    const ownWait = kept.some((o) => o.key === "@pane_status");
-    const released = kept.length !== ops.length;
-    const showsWait = state.status === "waiting" || state.status === "error";
-    const showsPermission = state.status === "waiting" &&
-      state.waitReason === "permission";
-    const show = !ownWait && !showsPermission && (released || !showsWait);
-    return [
-      ...kept,
-      ...listOps,
-      ...(show
-        ? [
-          { kind: "set", key: "@pane_status", value: "waiting" } as const,
-          {
-            kind: "set",
-            key: "@pane_wait_reason",
-            value: "permission",
-          } as const,
-        ]
-        : []),
-    ];
-  }
-  const resume = before !== "" && state.status === "waiting" &&
-    state.waitReason === "permission" &&
-    !ops.some((o) => o.key === "@pane_status");
-  return [
-    ...ops,
-    ...listOps,
-    ...(resume
-      ? [
-        { kind: "set", key: "@pane_status", value: "running" } as const,
-        { kind: "unset", key: "@pane_wait_reason" } as const,
-      ]
-      : []),
-  ];
-}
-
 // --- Event → Op mapping (pure, exported for tests) ---
 
 export function eventToOps(
   rawEvent: string,
   data: HookData,
-  state: PaneState,
+  pane: PaneState,
   probe: BackgroundProbe = NO_PROBE,
 ): Op[] {
-  const ops = statusEventOps(rawEvent, data, state, probe);
-  // The handback ends the subagent like SubagentStop does.
-  const event = rawEvent === "PostToolUse" && str(data.agent_id) &&
-      str(data.tool_name) === "SubagentHandback"
-    ? "SubagentStop"
-    : rawEvent;
-  return permissionWaitOps(event, data, state, ops);
-}
-
-function statusEventOps(
-  rawEvent: string,
-  data: HookData,
-  state: PaneState,
-  probe: BackgroundProbe = NO_PROBE,
-): Op[] {
+  const state = pane.turn ? pane : { ...pane, ...factsFromStatus(pane) };
   // Every subagent ends with a SubagentHandback call, but web-fetch fires no
   // SubagentStop: waiting for SubagentStop alone left its self-healed entry
   // in the list for good, and every later Stop deferred on it.
@@ -771,6 +625,81 @@ function statusEventOps(
       str(data.tool_name) === "SubagentHandback"
     ? "SubagentStop"
     : rawEvent;
+  const ops = recordOps(event, data, state, probe);
+  if (ops.some((o) => o.kind === "unset" && o.key === "@pane_agent")) {
+    return ops;
+  }
+  const after = (key: PaneOptionKey, before: string): string => {
+    const op = ops.findLast((o) => o.key === key);
+    return op ? (op.kind === "set" ? op.value : "") : before;
+  };
+  const turn = nextTurnFacts(state, factEvent(event, data, state));
+  const permissionAgents = nextPermissionAgents(event, data, state, ops);
+  const shown = deriveStatus({
+    ...turn,
+    permissionAgents,
+    subagents: after("@pane_subagents", state.subagents),
+    background: after("@pane_background", state.background),
+  });
+  const flag = (v: boolean) => v ? "1" : "";
+  const changed: Array<[PaneOptionKey, string, string]> = [
+    ["@pane_turn", pane.turn, turn.turn],
+    ["@pane_dialog", pane.dialog, turn.dialog],
+    [
+      "@pane_open_question",
+      flag(pane.openQuestion),
+      flag(turn.openQuestion),
+    ],
+    ["@pane_idle_prompt", flag(pane.idlePrompt), flag(turn.idlePrompt)],
+    ["@pane_permission_agents", state.permissionAgents, permissionAgents],
+    ["@pane_status", state.status, shown.status],
+    ["@pane_wait_reason", state.waitReason, shown.waitReason],
+  ];
+  const owned = new Set<string>(changed.map(([key]) => key));
+  const factOps = changed.filter(([, before, now]) => before !== now).map((
+    [key, , now],
+  ): Op => now ? { kind: "set", key, value: now } : { kind: "unset", key });
+  return [
+    // recordOps writes the session only along with something else.
+    ...(ops.length === 0 && factOps.length > 0 ? selfHealOps(data) : ops)
+      .filter((o) => !owned.has(o.key)),
+    ...factOps,
+  ];
+}
+
+function isFresh(state: PaneState): boolean {
+  const last = Number(state.lastActivityAt);
+  return Number.isFinite(last) && last > 0 &&
+    Math.floor(Date.now() / 1000) - last < SUBAGENT_STALE_SECONDS;
+}
+
+function factEvent(
+  event: string,
+  data: HookData,
+  state: PaneState,
+): FactEvent {
+  const prompt = str(data.prompt);
+  return {
+    event,
+    subagent: str(data.agent_id) !== "",
+    toolName: str(data.tool_name),
+    source: str(data.source),
+    notificationType: str(data.notification_type),
+    errorType: str(data.error_type),
+    lastMessage: str(data.last_assistant_message),
+    selfResume: SELF_RESUME_RE.test(prompt) || firesSchedule(state, prompt),
+    fresh: isFresh(state),
+  };
+}
+
+// Everything an event records apart from the status and the facts it is
+// derived from.
+function recordOps(
+  event: string,
+  data: HookData,
+  state: PaneState,
+  probe: BackgroundProbe = NO_PROBE,
+): Op[] {
   // SubagentStop also follows the handback for most agent types. The entry is
   // gone by then, and running the body would self-heal @pane_agent back onto
   // a pane the handback already tore down.
@@ -819,7 +748,6 @@ function statusEventOps(
         const endWait: Op[] = [
           { kind: "unset", key: "@pane_background" },
           { kind: "unset", key: "@pane_background_until" },
-          { kind: "unset", key: "@pane_wait_reason" },
         ];
         // A finished background task, another agent's message, or a cron or
         // /loop wakeup firing resumes the turn through this event too; the
@@ -831,9 +759,7 @@ function statusEventOps(
           firesSchedule(state, str(data.prompt))
         ) {
           return [
-            { kind: "set", key: "@pane_status", value: "running" },
             { kind: "set", key: "@pane_last_activity_at", value: now },
-            { kind: "unset", key: "@pane_main_stopped" },
             { kind: "unset", key: "@pane_user_turn" },
             ...endWait,
           ];
@@ -842,9 +768,6 @@ function statusEventOps(
         const ops: Op[] = [
           ...endWait,
           ...promptStartTrio({ nowSec: now }),
-          // New main invocation — clear any pending main-stopped marker so
-          // the next SubagentStop does not spuriously flip us to idle.
-          { kind: "unset", key: "@pane_main_stopped" },
           { kind: "set", key: "@pane_user_turn", value: "1" },
         ];
         if (prompt) {
@@ -860,28 +783,9 @@ function statusEventOps(
           { kind: "unset", key: "@pane_background_until" },
           schedulePromptsOp(data),
         ];
-        // Work left running does not answer the question. The reason is one
-        // subagent activity cannot turn back to running, and no main_stopped
-        // marker lets the last SubagentStop drop it to idle.
-        if (
-          asksUser(str(data.last_assistant_message)) &&
-          (wait || count(state.subagents) > 0)
-        ) {
-          return [
-            { kind: "set", key: "@pane_status", value: "waiting" },
-            { kind: "set", key: "@pane_wait_reason", value: "question" },
-            { kind: "unset", key: "@pane_main_stopped" },
-            ...endWait,
-          ];
-        }
-        if (wait) {
-          // Claude resumes on its own when this work reports, so the pane is
-          // still running. main_stopped stays unset: a SubagentStop draining
-          // the list must not flip the pane to idle while shells still run.
-          return [
-            { kind: "set", key: "@pane_status", value: "running" },
-            { kind: "unset", key: "@pane_wait_reason" },
-            { kind: "unset", key: "@pane_main_stopped" },
+        // Claude resumes on its own when this work reports.
+        return wait
+          ? [
             { kind: "set", key: "@pane_background", value: wait.summary },
             wait.untilSec === null
               ? { kind: "unset", key: "@pane_background_until" }
@@ -891,124 +795,27 @@ function statusEventOps(
                 value: String(wait.untilSec),
               },
             schedulePromptsOp(data),
-          ];
-        }
-        if (count(state.subagents) > 0) {
-          // Main stopped but subagents are still running. Status must stay
-          // `running` so the pane does not falsely report idle. Mark
-          // main_stopped=1 so the last SubagentStop can transition to idle.
-          return [
-            { kind: "set", key: "@pane_main_stopped", value: "1" },
-            ...endWait,
-          ];
-        }
-        return [
-          ...endWait,
-          { kind: "set", key: "@pane_status", value: "idle" },
-          // Defensive: in the normal running→Stop path main_stopped is already
-          // unset, but explicitly unset so a stale `1` from an earlier race
-          // never survives into the next session.
-          { kind: "unset", key: "@pane_main_stopped" },
-        ];
+          ]
+          : endWait;
       }
 
-      case "StopFailure": {
-        // Schema: error_type enum (rate_limit | authentication_failed |
-        // billing_error | invalid_request | server_error | max_output_tokens |
-        // unknown). Older code read `data.message` which the schema does not
-        // provide — wait_reason silently degraded to the default "error".
-        const errorType = str(data.error_type);
-        const reason = errorType || "error";
-        return [
-          { kind: "set", key: "@pane_status", value: "error" },
-          { kind: "set", key: "@pane_wait_reason", value: reason },
-        ];
-      }
+      // Shells started before the interrupt no longer hold the pane: the user
+      // is at it. Subagents still do, through @pane_subagents.
+      case "Interrupt":
+        return unsetOps([
+          "@pane_current_tool",
+          "@pane_current_tool_subject",
+          "@pane_background",
+          "@pane_background_until",
+        ]);
 
-      case "Notification": {
-        // Schema: notification_type discriminator. No `message` / `title`
-        // fields. Branches:
-        //   permission_prompt   → waiting / "permission"
-        //   idle_prompt         → waiting / "idle prompt", but deferred while
-        //                          subagents are alive (see branch body)
-        //   elicitation_dialog  → waiting / "elicitation"
-        //   elicitation_complete | elicitation_response → unset wait_reason
-        //                          (status preserved; resume is the next
-        //                          PreToolUse / Stop's job)
-        //   auth_success        → no-op (must not flip status to waiting)
-        //   unknown / absent    → no-op
-        // permission_prompt / elicitation_dialog stay unconditional: they
-        // block on user input, so a busy subagent must not suppress them.
-        const nt = str(data.notification_type);
-        switch (nt) {
-          case "permission_prompt":
-            return [
-              { kind: "set", key: "@pane_status", value: "waiting" },
-              { kind: "set", key: "@pane_wait_reason", value: "permission" },
-            ];
-          case "idle_prompt": {
-            // The notification comes once, about 60 s after Stop. While the
-            // pane waits for background work it must not read as waiting.
-            if (state.background && state.status === "running") return [];
-            // A question asked while work runs is still unanswered.
-            if (state.status === "waiting" && state.waitReason === "question") {
-              return [];
-            }
-            const last = Number(state.lastActivityAt);
-            const fresh = Number.isFinite(last) && last > 0 &&
-              nowSec - last < SUBAGENT_STALE_SECONDS;
-            // It is raised after a minute without activity, so one that finds
-            // fresh activity on a running pane was raised before it: for the
-            // idle time a prompt just ended. A turn ended by Escape fires no
-            // Stop, and its last activity is a minute old by then.
-            if (state.status === "running" && fresh) return [];
-            if (count(state.subagents) === 0) {
-              return [
-                { kind: "set", key: "@pane_status", value: "waiting" },
-                { kind: "set", key: "@pane_wait_reason", value: "idle prompt" },
-              ];
-            }
-            // Subagents alive: the main agent being idle does not make the
-            // pane idle — defer, like Stop does. But an entry whose
-            // SubagentStop never fired would defer forever, and the old
-            // unconditional overwrite was the accidental recovery path for
-            // exactly that leak. Keep the recovery: no recent activity means
-            // the list is a ghost — discard it and fall through to waiting.
-            if (fresh) return [];
-            return [
-              { kind: "unset", key: "@pane_subagents" },
-              { kind: "unset", key: "@pane_main_stopped" },
-              { kind: "set", key: "@pane_status", value: "waiting" },
-              { kind: "set", key: "@pane_wait_reason", value: "idle prompt" },
-            ];
-          }
-          case "elicitation_dialog":
-            return [
-              { kind: "set", key: "@pane_status", value: "waiting" },
-              { kind: "set", key: "@pane_wait_reason", value: "elicitation" },
-            ];
-          case "elicitation_complete":
-          case "elicitation_response":
-            return [{ kind: "unset", key: "@pane_wait_reason" }];
-          default:
-            return [];
-        }
-      }
-
-      case "PermissionDenied": {
-        // An auto-mode denial goes back to the agent, which carries on. The
-        // main agent's next tool call clears the wait; a subagent's never
-        // does while the main agent waits on it.
-        if (str(data.agent_id)) return [];
-        return [
-          { kind: "set", key: "@pane_status", value: "waiting" },
-          {
-            kind: "set",
-            key: "@pane_wait_reason",
-            value: "permission-denied",
-          },
-        ];
-      }
+      case "Notification":
+        // idle_prompt is not sent while a background agent runs, so entries
+        // still listed a minute after the turn are ones whose end was missed.
+        return str(data.notification_type) === "idle_prompt" &&
+            state.subagents && !state.background && !isFresh(state)
+          ? [{ kind: "unset", key: "@pane_subagents" }]
+          : [];
 
       case "CwdChanged": {
         const cwd = str(data.cwd);
@@ -1019,28 +826,11 @@ function statusEventOps(
         const toolName = str(data.tool_name);
         if (!toolName) return [];
         const subject = extractToolSubject(toolName, data.tool_input);
-        // Resume only when this event is main-attributable. Schema: payload
-        // carries `agent_id` only for subagent-origin tool events; main-origin
-        // events have no `agent_id`. Replaces the older `state.subagents===""`
-        // gate which over-blocked main resume whenever any subagent was alive.
         const isMain = !str(data.agent_id);
-        // Tools in WAITING_TOOL_REASONS pause the agent for user input
-        // (AskUserQuestion, ExitPlanMode). Flip status to waiting immediately
-        // instead of waiting for a delayed Notification(elicitation_dialog).
-        // Subagents cannot invoke these tools in normal flow; guard with
-        // isMain so a stray subagent-origin event cannot mis-flip waiting.
-        const waitReason = isMain ? WAITING_TOOL_REASONS[toolName] : undefined;
-        if (waitReason) {
-          return [
-            { kind: "set", key: "@pane_status", value: "waiting" },
-            { kind: "set", key: "@pane_wait_reason", value: waitReason },
-            ...toolStartOps({ tool: toolName, subject: subject || undefined }),
-          ];
-        }
         // Subagent-origin Pre also bumps activity_at (toolStartOps does not):
         // without it a single long-running subagent tool call looks stale to
         // the idle_prompt liveness check for its entire duration.
-        const statusOps: Op[] = isMain ? resumeOpsIfStuck(state) : [
+        const agentOps: Op[] = isMain ? [] : [
           ...subagentSelfHealOps(state, data),
           {
             kind: "set",
@@ -1052,7 +842,7 @@ function statusEventOps(
           ? [{ kind: "unset", key: "@pane_user_turn" }]
           : [];
         return [
-          ...statusOps,
+          ...agentOps,
           ...scheduleOps,
           ...toolStartOps({ tool: toolName, subject: subject || undefined }),
         ];
@@ -1078,13 +868,10 @@ function statusEventOps(
         // into a non-edit tool's display.
         const toolName = str(data.tool_name);
         const now = String(Math.floor(Date.now() / 1000));
-        // Resume only when main-attributable — matches PreToolUse policy.
         const isMain = !str(data.agent_id);
-        const statusOps = isMain
-          ? resumeOpsIfStuck(state)
-          : subagentSelfHealOps(state, data);
+        const agentOps = isMain ? [] : subagentSelfHealOps(state, data);
         const ops: Op[] = [
-          ...statusOps,
+          ...agentOps,
           { kind: "set", key: "@pane_last_activity_at", value: now },
         ];
         if (!toolName) return ops;
@@ -1165,11 +952,9 @@ function statusEventOps(
         const toolName = str(data.tool_name);
         const now = String(Math.floor(Date.now() / 1000));
         const isMain = !str(data.agent_id);
-        const statusOps = isMain
-          ? resumeOpsIfStuck(state)
-          : subagentSelfHealOps(state, data);
+        const agentOps = isMain ? [] : subagentSelfHealOps(state, data);
         const ops: Op[] = [
-          ...statusOps,
+          ...agentOps,
           { kind: "set", key: "@pane_last_activity_at", value: now },
         ];
         if (!toolName) return ops;
@@ -1210,39 +995,22 @@ function statusEventOps(
       case "SubagentStart": {
         // Hook stdin field names (verified via /tmp/claude-pane-hook.log dump):
         // `agent_id` (snake_case) and `agent_type` — NOT `subagent_*`.
-        // No main-agent resume here — but a subagent starting while the pane
-        // sits at idle (or idle-prompt waiting) is pane-level activity, so
-        // recover via subagentActivityStatusOps. A permission wait survives.
         // Without an agent_id no SubagentStop or tool event could ever match
         // the entry, and it would hold every later Stop at running.
         const id = str(data.agent_id);
         if (!id) return [];
         const type = str(data.agent_type) || "subagent";
         const next = appendSubagent(state.subagents, type, id);
-        return [
-          ...subagentActivityStatusOps(state),
-          { kind: "set", key: "@pane_subagents", value: next },
-        ];
+        return [{ kind: "set", key: "@pane_subagents", value: next }];
       }
 
       case "SubagentStop": {
         // drain case (count(next) === 0 && pendingTeardown) handled above.
-        // Subagent activity is never main-attributable — no resume op.
         const id = str(data.agent_id);
         const next = removeSubagent(state.subagents, id);
         const subagentOp: Op = next === ""
           ? { kind: "unset", key: "@pane_subagents" }
           : { kind: "set", key: "@pane_subagents", value: next };
-        // If main had Stop'd earlier and this is the last subagent, transition
-        // to idle and clear the main_stopped marker. Drain (pendingTeardown)
-        // already short-circuited above, so it cannot be reached here.
-        if (next === "" && state.mainStopped) {
-          return [
-            subagentOp,
-            { kind: "set", key: "@pane_status", value: "idle" },
-            { kind: "unset", key: "@pane_main_stopped" },
-          ];
-        }
         return [
           subagentOp,
           ...refreshBackgroundOps(data, state, probe, nowSec),
@@ -1292,15 +1060,18 @@ export function backgroundSessionOps(
     if (state.status !== "running" && !state.permissionAgents) return [];
     return [
       { kind: "set", key: "@pane_status", value: "idle" },
+      { kind: "set", key: "@pane_turn", value: "ended" },
       ...unsetOps([
         "@pane_wait_reason",
         "@pane_subagents",
-        "@pane_main_stopped",
         "@pane_current_tool",
         "@pane_current_tool_subject",
         "@pane_background",
         "@pane_background_until",
         "@pane_permission_agents",
+        "@pane_dialog",
+        "@pane_open_question",
+        "@pane_idle_prompt",
       ]),
     ];
   }
@@ -1332,7 +1103,7 @@ export interface RunContext {
   // `agent_id` from the hook payload (subagent-origin events only). Recorded
   // so post-deploy log inspection can verify the schema-stated invariant
   // ("payload carries agent_id only for subagent events") that the
-  // resumeOpsIfStuck attribution logic relies on. null = main-origin or
+  // main / subagent attribution relies on. null = main-origin or
   // pre-payload-parse early exit.
   agent_id: string | null;
   tmux_pane: string | null;
@@ -1373,7 +1144,7 @@ export interface LogRecord {
 // Pure, for test. Values in `ops` are intentionally dropped — @pane_prompt and
 // subject fields can carry user prompt content we don't want persisted in logs.
 // `agent_id` is included verbatim because it is a non-PII opaque identifier
-// (subagent UUID prefix); needed to validate the resumeOpsIfStuck attribution
+// (subagent UUID prefix); needed to validate the attribution
 // invariant from production logs.
 export function buildLogRecord(
   ctx: RunContext,
@@ -1658,15 +1429,42 @@ async function tmuxRun(
 
 export { appendSubagent, count, hasSubagent, parseShowOptions, removeSubagent };
 
+// A session that was already open when the writer began to record facts has
+// only its status; without this it would show as idle until its next prompt.
+export function factsFromStatus(
+  s: Omit<PaneState, keyof TurnFacts>,
+): TurnFacts {
+  const { status, waitReason } = s;
+  const dialog = status === "waiting" &&
+      (waitReason === "plan review" || waitReason === "elicitation" ||
+        (waitReason === "question" && s.currentTool !== ""))
+    ? waitReason
+    : "";
+  const running = dialog !== "" || (status === "running" && !s.background) ||
+    (waitReason === "permission" &&
+      s.permissionAgents.split("|").includes(MAIN_PERMISSION_KEY));
+  return {
+    turn: !status
+      ? ""
+      : status === "error"
+      ? `failed:${waitReason || "error"}`
+      : running
+      ? "running"
+      : "ended",
+    dialog,
+    openQuestion: waitReason === "question" && !dialog,
+    idlePrompt: waitReason === "idle prompt",
+  };
+}
+
 export function paneStateFrom(showOptionsOutput: string): PaneState {
   const options = parseShowOptions(showOptionsOutput);
-  const get = (key: string) => (options.get(key) ?? "").trim();
+  const get = (key: PaneOptionKey) => (options.get(key) ?? "").trim();
   return {
     subagents: get("@pane_subagents"),
     pendingTeardown: get("@pane_pending_teardown") === "1",
     currentTool: get("@pane_current_tool"),
     status: get("@pane_status"),
-    mainStopped: get("@pane_main_stopped") === "1",
     waitReason: get("@pane_wait_reason"),
     lastActivityAt: get("@pane_last_activity_at"),
     background: get("@pane_background"),
@@ -1674,6 +1472,10 @@ export function paneStateFrom(showOptionsOutput: string): PaneState {
     permissionAgents: get("@pane_permission_agents"),
     schedulePrompts: get("@pane_schedule_prompts"),
     userTurn: get("@pane_user_turn") === "1",
+    turn: get("@pane_turn") as PaneFacts["turn"],
+    dialog: get("@pane_dialog"),
+    openQuestion: get("@pane_open_question") === "1",
+    idlePrompt: get("@pane_idle_prompt") === "1",
   };
 }
 
@@ -1832,6 +1634,9 @@ async function main(): Promise<void> {
     const stopProbe = ctx.argv_event === "Stop"
       ? await probeBackground(hookData)
       : null;
+    if (ctx.argv_event === "Stop") {
+      asksUser(str(hookData.last_assistant_message));
+    }
     const { state, options, lock, waitedMs } = await lockAndReadState(
       tmuxPane,
     );
