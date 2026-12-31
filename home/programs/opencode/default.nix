@@ -5,6 +5,7 @@
   };
 
   home.file.".config/opencode/opencode.json".source = dotfiles.linkHere ./. "opencode.json";
+  home.file.".config/opencode/cli.json".source = dotfiles.linkHere ./. "cli.json";
   # plugin.ts (Bun) imports `./plugin_logic.ts` and `./agent-presence.ts` via
   # URL-based relative resolution — symlink realpath is not followed — so both
   # helpers must land in the same ~/.config/opencode/ directory as siblings.
