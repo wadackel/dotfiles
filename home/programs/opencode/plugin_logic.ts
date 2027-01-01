@@ -189,6 +189,17 @@ export function runClients(
   });
 }
 
+// --- Skills ---
+
+/** The skill a prompt opens with: `do` in "@do fix it". */
+export function leadingSkill(
+  text: string,
+  skillIds: readonly string[],
+): string | undefined {
+  const id = text.match(/^\s*@([\w-]+(?::[\w-]+)*)(?![\w./-])/)?.[1];
+  return id !== undefined && skillIds.includes(id) ? id : undefined;
+}
+
 // --- Vocabulary ---
 
 // The context hook runs on every model call; the vocabulary digest only

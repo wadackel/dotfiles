@@ -2,6 +2,7 @@ import { assertEquals } from "@std/assert";
 import { test } from "bun:test";
 import {
   diffOps,
+  leadingSkill,
   type Message,
   paneOptions,
   type PaneView,
@@ -259,6 +260,35 @@ test("runClients: tells a client without a terminal", () => {
     { pid: 101, hasTerminal: false },
     { pid: 102, hasTerminal: true },
   ]);
+});
+
+// --- leadingSkill ---
+
+test("leadingSkill: names the skill a prompt opens with", () => {
+  const ids = ["do", "do-more", "plugin:do"];
+  const found = (text: string) => leadingSkill(text, ids);
+  assertEquals(found("@do agentowerへopencodeの対応を追加してほしい"), "do");
+  assertEquals(found("\n @do\nfix it"), "do");
+  assertEquals(found("@doで直して"), "do");
+  assertEquals(found("@do: fix it"), "do");
+  assertEquals(found("@do-more fix it"), "do-more");
+  assertEquals(found("@plugin:do fix it"), "plugin:do");
+});
+
+test("leadingSkill: leaves other mentions alone", () => {
+  for (
+    const text of [
+      "please @do this",
+      "/do fix it",
+      "do fix it",
+      "@nobody hello",
+      "@do/notes.md is wrong",
+      "@do.md is wrong",
+      "@document it",
+      "@ do",
+      "",
+    ]
+  ) assertEquals(leadingSkill(text, ["do"]), undefined, text);
 });
 
 // --- vocabDigestFor ---

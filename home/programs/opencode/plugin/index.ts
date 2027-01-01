@@ -1,6 +1,6 @@
-// opencode v2 server plugin: adds the vocabulary digest to each model request
-// and starts the memo worker when a root session's turn ends. The pane state
-// belongs to tui.ts.
+// opencode v2 server plugin: attaches the skill a prompt opens with, adds the
+// vocabulary digest to each model request, and starts the memo worker when a
+// root session's turn ends. The pane state belongs to tui.ts.
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { run } from "../../agents/lib/proc.ts";
 import { isEmbedded } from "../../tmux/shared/agent-presence.ts";
 import { processTableParents } from "../../tmux/shared/pane-writer-io.ts";
-import { runClients, vocabDigestFor } from "../plugin_logic.ts";
+import { leadingSkill, runClients, vocabDigestFor } from "../plugin_logic.ts";
 
 interface Registration {
   dispose(): Promise<void>;
@@ -25,8 +25,16 @@ interface Session {
 /** The parts used here of `Context` in `@opencode/plugin`. */
 interface Context {
   location: { directory: string };
+  skill: { list(): Promise<{ data: readonly { id: string }[] }> };
   session: {
     get(input: { sessionID: string }): Promise<Session>;
+    hook(
+      name: "prompt",
+      callback: (event: {
+        sessionID: string;
+        prompt: { text: string; skills?: { id: string }[] };
+      }) => Promise<void>,
+    ): Promise<Registration>;
     hook(
       name: "context",
       callback: (event: {
@@ -136,6 +144,22 @@ export default {
       }
     };
     const registrations = [
+      // opencode attaches a skill only when it is picked from the popup. Typed
+      // through or pasted, `@do` stays plain text and nothing says so.
+      await ctx.session.hook("prompt", async ({ sessionID, prompt }) => {
+        if (!/^\s*@/.test(prompt.text)) return;
+        try {
+          const { data } = await ctx.skill.list();
+          const id = leadingSkill(prompt.text, data.map((skill) => skill.id));
+          const picked = prompt.skills ?? [];
+          if (!id || picked.some((skill) => skill.id === id)) return;
+          // A parent's prompt can quote the user's, and the skill is theirs.
+          if ((await ctx.session.get({ sessionID })).parentID) return;
+          prompt.skills = [{ id }, ...picked];
+        } catch (e) {
+          console.warn(`opencode-skill: not attached: ${e}`);
+        }
+      }),
       await ctx.session.hook("context", async (event) => {
         const { sessionID } = event;
         byUser.set(sessionID, lookUp(sessionID, byUser.get(sessionID)));
