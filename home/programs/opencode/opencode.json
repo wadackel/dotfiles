@@ -7,10 +7,9 @@
   "model": "opencode/deepseek-v4-pro",
   "small_model": "opencode/qwen3.5-plus",
 
-  // opencode が自動で拾うのは AGENTS.md だけで、~/.claude/CLAUDE.md は読まない。
-  // Claude 側の規則はここへ届かないので、必要なものは instructions で明示する。
-  // vault-policy.md の実体は home/programs/agents/shared/ にあり、Codex は同じファイルを
-  // AGENTS.md へ inline する。{env:HOME} は profile 非依存の置換。
+  // ~/.config/opencode/AGENTS.md が無いあいだ、opencode は ~/.claude/CLAUDE.md を
+  // 代わりに読む。agents/shared/ の規則はその写しなので、ここに足すと二重に届く。
+  // AGENTS.md を置くと CLAUDE.md は読まれなくなる。{env:HOME} は profile 非依存の置換。
   "instructions": [
     "{env:HOME}/.agents/vault-policy.md"
   ],
