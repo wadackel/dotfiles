@@ -5,13 +5,14 @@ import {
   composeLLMInput,
   dailyNotePath,
   debounceStatePath,
-  escapeObsidianSyntax,
   formatEntryLines,
+  hasEntry,
   insertPlaceholderEntry,
   isThrowawaySession,
   nowTimestamp,
   repoNameFor,
   saveDebounceState,
+  shortSessionId,
   shouldRunLLM,
   upsertDailyNote,
 } from "../../agents/memo/memo-shared.ts";
@@ -310,7 +311,7 @@ interface PreparedContext {
   dailyPath: string;
   repoName: string;
   timestamp: string;
-  sessionShort: string;
+  sessionId: string;
   userCount: number;
 }
 
@@ -319,7 +320,6 @@ async function prepareContext(
   logPrefix: "" | "WORKER ",
 ): Promise<PreparedContext | null> {
   const sessionId = input.session_id;
-  const sessionShort = sessionId.slice(0, 8);
   const cwd = input.cwd ?? process.cwd();
 
   const entries = readHookLogEntriesForSession(HOOK_LOG_PATH, sessionId, {
@@ -352,7 +352,7 @@ async function prepareContext(
     dailyPath,
     repoName,
     timestamp,
-    sessionShort,
+    sessionId,
     userCount,
   };
 }
@@ -373,7 +373,7 @@ async function mainHook(): Promise<void> {
   }
 
   await log(
-    `START: session=${hookData.session_id.slice(0, 8)} cwd=${
+    `START: session=${shortSessionId(hookData.session_id)} cwd=${
       hookData.cwd ?? ""
     }`,
   );
@@ -387,9 +387,8 @@ async function mainHook(): Promise<void> {
     return;
   }
 
-  const dailyContent = readFileSync(ctx.dailyPath, "utf8");
-  const hasExistingEntry = dailyContent.includes(`/${ctx.sessionShort})`);
-  const statePath = debounceStatePath("codex", ctx.sessionShort);
+  const hasExistingEntry = hasEntry(ctx.dailyPath, ctx.sessionId);
+  const statePath = debounceStatePath("codex", ctx.sessionId);
   const runLLM = shouldRunLLM(statePath, ctx.userCount);
 
   if (!runLLM && hasExistingEntry) {
@@ -397,11 +396,11 @@ async function mainHook(): Promise<void> {
     return;
   }
 
-  const heuristicLine =
-    `- ${ctx.timestamp} - \`(${ctx.repoName}/${ctx.sessionShort})\` ${
-      escapeObsidianSyntax(heuristic)
-    }`;
-  if (insertPlaceholderEntry(ctx.dailyPath, ctx.sessionShort, heuristicLine)) {
+  const [heuristicLine] = formatEntryLines(
+    { summary: heuristic, details: [] },
+    ctx,
+  );
+  if (insertPlaceholderEntry(ctx.dailyPath, ctx.sessionId, heuristicLine)) {
     await log(`HEURISTIC: ${heuristicLine}`);
   }
 
@@ -414,13 +413,15 @@ async function mainHook(): Promise<void> {
 
   spawnWorker(hookData);
   await log(
-    `WORKER SPAWNED: session=${ctx.sessionShort} userCount=${ctx.userCount}`,
+    `WORKER SPAWNED: session=${
+      shortSessionId(ctx.sessionId)
+    } userCount=${ctx.userCount}`,
   );
 }
 
 async function mainWorker(workerInput: HookData): Promise<void> {
   await log(
-    `WORKER START: session=${workerInput.session_id.slice(0, 8)}`,
+    `WORKER START: session=${shortSessionId(workerInput.session_id)}`,
   );
 
   const ctx = await prepareContext(workerInput, "WORKER ");
@@ -454,10 +455,10 @@ async function mainWorker(workerInput: HookData): Promise<void> {
     }
 
     const llmLines = formatEntryLines(llmResult, ctx);
-    upsertDailyNote(ctx.dailyPath, ctx.sessionShort, llmLines);
+    upsertDailyNote(ctx.dailyPath, ctx.sessionId, llmLines);
     await log(`WORKER LLM UPDATED: ${llmLines.join(" | ")}`);
     saveDebounceState(
-      debounceStatePath("codex", ctx.sessionShort),
+      debounceStatePath("codex", ctx.sessionId),
       ctx.userCount,
     );
     await publishSummary(await publication, llmResult.task ?? "", log);

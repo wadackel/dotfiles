@@ -10,12 +10,13 @@ import {
   composeLLMInput,
   dailyNotePath,
   debounceStatePath,
-  escapeObsidianSyntax,
   formatEntryLines,
+  hasEntry,
   insertPlaceholderEntry,
   isThrowawaySession,
   nowTimestamp,
   repoNameFor,
+  shortSessionId,
   upsertDailyNote,
 } from "../../agents/memo/memo-shared.ts";
 import type { SessionInput, Turn } from "../../agents/scripts/vocab-propose.ts";
@@ -359,10 +360,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // --- Main ---
 
 async function runCatchUp(hook: HookData): Promise<void> {
-  const statePath = debounceStatePath(
-    "claude",
-    (hook.session_id ?? "").slice(0, 8),
-  );
+  const statePath = debounceStatePath("claude", hook.session_id ?? "");
   const intervalMs = summaryIntervalMs();
   for (;;) {
     const state = readPacingState(statePath);
@@ -428,7 +426,7 @@ async function summarize(
 
   await log(
     `${catchUp ? "CATCH-UP" : "START"}: session=${
-      sessionId.slice(0, 8)
+      shortSessionId(sessionId)
     } transcript=${transcriptPath}`,
   );
 
@@ -464,7 +462,6 @@ async function summarize(
   });
   let publication: Promise<SummaryTicket | null> | undefined;
   try {
-    const sessionShort = sessionId.slice(0, 8);
     const timestamp = nowTimestamp();
     const dailyPath = dailyNotePath();
     try {
@@ -475,11 +472,10 @@ async function summarize(
     }
 
     // Check if entry already exists (from a previous Stop invocation)
-    const dailyContent = readFileSync(dailyPath, "utf8");
-    const hasExistingEntry = dailyContent.includes(`/${sessionShort})`);
+    const hasExistingEntry = hasEntry(dailyPath, sessionId);
 
     const userCount = countUserMessages(entries);
-    const statePath = debounceStatePath("claude", sessionShort);
+    const statePath = debounceStatePath("claude", sessionId);
     const state = readPacingState(statePath);
     const nowMs = Date.now();
     const step = nextSummaryStep(
@@ -501,10 +497,12 @@ async function summarize(
       return;
     }
 
-    const heuristicLine = `- ${timestamp} - \`(${repoName}/${sessionShort})\` ${
-      escapeObsidianSyntax(heuristic)
-    }`;
-    if (insertPlaceholderEntry(dailyPath, sessionShort, heuristicLine)) {
+    const origin = { timestamp, repoName, sessionId };
+    const [heuristicLine] = formatEntryLines(
+      { summary: heuristic, details: [] },
+      origin,
+    );
+    if (insertPlaceholderEntry(dailyPath, sessionId, heuristicLine)) {
       await log(`HEURISTIC: ${heuristicLine}`);
     }
 
@@ -578,13 +576,9 @@ async function summarize(
       return;
     }
 
-    const llmLines = formatEntryLines(llmResult, {
-      timestamp,
-      repoName,
-      sessionShort,
-    });
+    const llmLines = formatEntryLines(llmResult, origin);
 
-    upsertDailyNote(dailyPath, sessionShort, llmLines);
+    upsertDailyNote(dailyPath, sessionId, llmLines);
     await log(`LLM UPDATED: ${llmLines.join(" | ")}`);
     await publishSummary(await publication, llmResult.task ?? "", log);
     return step;

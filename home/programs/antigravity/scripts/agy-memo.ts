@@ -15,13 +15,14 @@ import {
   composeLLMInput,
   dailyNotePath,
   debounceStatePath,
-  escapeObsidianSyntax,
   formatEntryLines,
+  hasEntry,
   insertPlaceholderEntry,
   isThrowawaySession,
   nowTimestamp,
   repoNameFor,
   saveDebounceState,
+  shortSessionId,
   shouldRunLLM,
   upsertDailyNote,
 } from "../../agents/memo/memo-shared.ts";
@@ -274,9 +275,8 @@ async function mainHook(): Promise<void> {
 
 async function mainWorker(input: HookData): Promise<void> {
   const sessionId = input.conversationId;
-  const sessionShort = sessionId.slice(0, 8);
   const cwd = input.cwd ?? process.cwd();
-  await log(`WORKER START: session=${sessionShort} cwd=${cwd}`);
+  await log(`WORKER START: session=${shortSessionId(sessionId)} cwd=${cwd}`);
 
   let steps: TranscriptStep[];
   try {
@@ -311,11 +311,9 @@ async function mainWorker(input: HookData): Promise<void> {
   const repoName = await repoNameFor(cwd);
   const timestamp = nowTimestamp();
   const userCount = extractUserTexts(steps).length;
-  const statePath = debounceStatePath("agy", sessionShort);
+  const statePath = debounceStatePath("agy", sessionId);
   const runLLM = shouldRunLLM(statePath, userCount);
-  const hasExistingEntry = readFileSync(dailyPath, "utf8").includes(
-    `/${sessionShort})`,
-  );
+  const hasExistingEntry = hasEntry(dailyPath, sessionId);
   if (!runLLM && hasExistingEntry) {
     await log(`WORKER DEBOUNCE: skip (userCount=${userCount}, entry exists)`);
     return;
@@ -326,10 +324,12 @@ async function mainWorker(input: HookData): Promise<void> {
     await log("WORKER SKIP: no summary extractable");
     return;
   }
-  const heuristicLine = `- ${timestamp} - \`(${repoName}/${sessionShort})\` ${
-    escapeObsidianSyntax(heuristic)
-  }`;
-  if (insertPlaceholderEntry(dailyPath, sessionShort, heuristicLine)) {
+  const origin = { timestamp, repoName, sessionId };
+  const [heuristicLine] = formatEntryLines(
+    { summary: heuristic, details: [] },
+    origin,
+  );
+  if (insertPlaceholderEntry(dailyPath, sessionId, heuristicLine)) {
     await log(`WORKER HEURISTIC: ${heuristicLine}`);
   }
   if (!runLLM) {
@@ -362,12 +362,8 @@ async function mainWorker(input: HookData): Promise<void> {
       await log("WORKER LLM: no result, keeping the existing entry");
       return;
     }
-    const llmLines = formatEntryLines(llmResult, {
-      timestamp,
-      repoName,
-      sessionShort,
-    });
-    upsertDailyNote(dailyPath, sessionShort, llmLines);
+    const llmLines = formatEntryLines(llmResult, origin);
+    upsertDailyNote(dailyPath, sessionId, llmLines);
     await log(`WORKER LLM UPDATED: ${llmLines.join(" | ")}`);
     saveDebounceState(statePath, userCount);
     await publishSummary(await publication, llmResult.task ?? "", log);

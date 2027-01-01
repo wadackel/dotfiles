@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../lib/proc.ts";
+import { shortSessionId } from "./memo-shared.ts";
 import { readSessionSummary, summaryPaths } from "./summary-cache.ts";
 import {
   beginSummaryPublication,
@@ -59,9 +60,7 @@ export async function createMemoFixture(
     ? `ses_${randomUUID().replaceAll("-", "")}`
     : randomUUID();
   const id = { homeDir, agent, sessionId };
-  const short = agent === "opencode"
-    ? sessionId.slice(-8)
-    : sessionId.slice(0, 8);
+  const short = shortSessionId(sessionId);
   const work = join(homeDir, `fixture-${agent}`);
   const bin = join(work, "bin");
   const cwd = join(work, "memo-project");

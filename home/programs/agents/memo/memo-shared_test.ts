@@ -11,6 +11,8 @@ import {
   debounceStatePath,
   escapeObsidianSyntax,
   formatEntryLines,
+  hasEntry,
+  insertPlaceholderEntry,
   isThrowawaySession,
   memoRunDir,
   parseLLMOutput,
@@ -174,7 +176,7 @@ test("formatEntryLines: writes the learning as the last detail line", () => {
   assertEquals(
     formatEntryLines(
       { summary: "要約 #tag", details: ["詳細"], learning: "学んだ #rule" },
-      { timestamp: "10:00", repoName: "repo", sessionShort: "abcd1234" },
+      { timestamp: "10:00", repoName: "repo", sessionId: "0198-abcd1234" },
     ),
     [
       "- 10:00 - `(repo/abcd1234)` 要約 ＃tag",
@@ -189,7 +191,7 @@ test("formatEntryLines: omits the learning line when there is none", () => {
     formatEntryLines({ summary: "要約", details: [] }, {
       timestamp: "10:00",
       repoName: "r",
-      sessionShort: "s",
+      sessionId: "s",
     }),
     ["- 10:00 - `(r/s)` 要約"],
   );
@@ -278,6 +280,35 @@ test("upsertDailyNote: inserts before Reading and replaces existing details", as
   );
 });
 
+test("sessions started together keep an entry each", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tmp-"));
+  const daily = `${dir}/daily.md`;
+  await writeFile(daily, "## 🧠 Work\n\n## 📕 Reading\n");
+  // Codex and opencode ids made within the same minute, which open alike.
+  const ids = [
+    "019b7725-41aa-7c13-9f0e-5d2f6a1b8c34",
+    "019b7725-9be2-7d80-8a41-c07e93d4f615",
+    "ses_d315484d9ffeVkV50QtZO4g5Fe",
+    "ses_d315484d2ffeHkT81LmPq7w3Zb",
+  ];
+  for (const sessionId of ids) {
+    const line = formatEntryLines({ summary: sessionId, details: [] }, {
+      timestamp: "10:00",
+      repoName: "repo",
+      sessionId,
+    })[0];
+    assertEquals(hasEntry(daily, sessionId), false);
+    assertEquals(insertPlaceholderEntry(daily, sessionId, line), true);
+    assertEquals(insertPlaceholderEntry(daily, sessionId, "again"), false);
+  }
+  const after = await readFile(daily, "utf8");
+  for (const id of ids) assertStringIncludes(after, id);
+  assertEquals(
+    new Set(ids.map((id) => debounceStatePath("codex", id))).size,
+    ids.length,
+  );
+});
+
 test("upsertDailyNote: silently no-ops when Reading section is missing", async () => {
   const dir = await mkdtemp(join(tmpdir(), "tmp-"));
   const daily = `${dir}/daily.md`;
@@ -299,7 +330,7 @@ test("memoRunDir: rejects an empty HOME instead of using /tmp", () => {
   assertThrows(() => memoRunDir(""), Error, "HOME is empty or not set");
 });
 
-test("debounceStatePath: composes prefix + sessionShort under TMPDIR", () => {
+test("debounceStatePath: composes prefix + short session id under TMPDIR", () => {
   const tmp = process.env.TMPDIR ?? "/tmp";
   assertEquals(
     debounceStatePath("claude", "abc12345"),
@@ -310,8 +341,8 @@ test("debounceStatePath: composes prefix + sessionShort under TMPDIR", () => {
     `${tmp}/codex-memo-llm-abc12345.json`,
   );
   assertEquals(
-    debounceStatePath("opencode", "ses_207e"),
-    `${tmp}/opencode-memo-llm-ses_207e.json`,
+    debounceStatePath("opencode", "ses_d315484d9ffeVkV50QtZO4g5Fe"),
+    `${tmp}/opencode-memo-llm-tZO4g5Fe.json`,
   );
 });
 

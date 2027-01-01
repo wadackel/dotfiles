@@ -197,9 +197,7 @@ test(
       );
       assertEquals((await sub.calls()).length, 0);
       assertEquals(
-        (await readFile(sub.daily, "utf8")).includes(
-          sub.id.sessionId.slice(0, 8),
-        ),
+        (await readFile(sub.daily, "utf8")).includes(sub.short),
         false,
       );
     } finally {

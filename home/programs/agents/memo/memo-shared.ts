@@ -158,20 +158,38 @@ export function parseLLMOutput(raw: string): LLMResult | null {
   };
 }
 
+// --- Session id ---
+
+// The end of the id, not its start: Codex and opencode ids open with the time
+// of creation, and their first 8 characters change only about once a minute and
+// every 17 minutes, so sessions started together would share one entry. The
+// functions below take the whole id, so no caller cuts it its own way.
+export function shortSessionId(sessionId: string): string {
+  return sessionId.slice(-8);
+}
+
+function isEntryOf(text: string, sessionId: string): boolean {
+  return text.includes(`/${shortSessionId(sessionId)})`);
+}
+
+export function hasEntry(dailyPath: string, sessionId: string): boolean {
+  return isEntryOf(readFileSync(dailyPath, "utf8"), sessionId);
+}
+
 // --- Daily Note entry lines ---
 
 export interface EntryOrigin {
   timestamp: string;
   repoName: string;
-  sessionShort: string;
+  sessionId: string;
 }
 
 export function formatEntryLines(
   result: LLMResult,
-  { timestamp, repoName, sessionShort }: EntryOrigin,
+  { timestamp, repoName, sessionId }: EntryOrigin,
 ): string[] {
   const lines = [
-    `- ${timestamp} - \`(${repoName}/${sessionShort})\` ${
+    `- ${timestamp} - \`(${repoName}/${shortSessionId(sessionId)})\` ${
       escapeObsidianSyntax(result.summary)
     }`,
     ...result.details.map((d) => `    - ${escapeObsidianSyntax(d)}`),
@@ -237,14 +255,12 @@ export function isThrowawaySession(
 
 export function upsertDailyNote(
   dailyPath: string,
-  sessionShort: string,
+  sessionId: string,
   entryLines: string[],
 ): void {
   const content = readFileSync(dailyPath, "utf8");
   const lines = content.split("\n");
-  const existingIdx = lines.findIndex((line) =>
-    line.includes(`/${sessionShort})`)
-  );
+  const existingIdx = lines.findIndex((line) => isEntryOf(line, sessionId));
   if (existingIdx >= 0) {
     let endIdx = existingIdx + 1;
     while (endIdx < lines.length && lines[endIdx].startsWith("    -")) {
@@ -268,13 +284,11 @@ export function upsertDailyNote(
 // 呼び出しが失敗したとき（利用上限やタイムアウト）要約が仮の行に戻ったまま残る。
 export function insertPlaceholderEntry(
   dailyPath: string,
-  sessionShort: string,
+  sessionId: string,
   line: string,
 ): boolean {
-  if (readFileSync(dailyPath, "utf8").includes(`/${sessionShort})`)) {
-    return false;
-  }
-  upsertDailyNote(dailyPath, sessionShort, [line]);
+  if (hasEntry(dailyPath, sessionId)) return false;
+  upsertDailyNote(dailyPath, sessionId, [line]);
   return true;
 }
 
@@ -282,11 +296,11 @@ export function insertPlaceholderEntry(
 
 export function debounceStatePath(
   prefix: string,
-  sessionShort: string,
+  sessionId: string,
 ): string {
-  return `${
-    process.env.TMPDIR ?? "/tmp"
-  }/${prefix}-memo-llm-${sessionShort}.json`;
+  return `${process.env.TMPDIR ?? "/tmp"}/${prefix}-memo-llm-${
+    shortSessionId(sessionId)
+  }.json`;
 }
 
 export function shouldRunLLM(

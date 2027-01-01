@@ -208,8 +208,8 @@ test("integration: upsertDailyNote writes opencode entry in expected format", as
     ].join("\n"),
   );
 
-  const sessionShort = "ses_207e";
-  upsertDailyNote(daily, sessionShort, [
+  const sessionShort = "QtZO4g5F";
+  upsertDailyNote(daily, `ses_d315484d9ffeVkV5${sessionShort}`, [
     `- 11:00 - \`(dotfiles/${sessionShort})\` 要約テスト`,
     "    - 詳細1",
     "    - 詳細2",

@@ -7,7 +7,6 @@
 // heuristic-write → debounce → Claude → upsert flow inline rather than the
 // two-stage mainHook/mainWorker structure used by codex-memo.
 
-import { readFileSync } from "node:fs";
 import { appendFile, readFile, stat, writeFile } from "node:fs/promises";
 import { text } from "node:stream/consumers";
 import { run } from "../../agents/lib/proc.ts";
@@ -16,13 +15,14 @@ import {
   composeLLMInput,
   dailyNotePath,
   debounceStatePath,
-  escapeObsidianSyntax,
   formatEntryLines,
+  hasEntry,
   insertPlaceholderEntry,
   isThrowawaySession,
   nowTimestamp,
   repoNameFor,
   saveDebounceState,
+  shortSessionId,
   shouldRunLLM,
   upsertDailyNote,
 } from "../../agents/memo/memo-shared.ts";
@@ -312,11 +312,8 @@ async function main(): Promise<void> {
   }
 
   const sessionId = hookData.session_id;
-  // An id starts with its creation time, and its first 8 characters change only
-  // every 17 minutes or so: sessions started together would share one entry.
-  const sessionShort = sessionId.slice(-8);
   const cwd = hookData.cwd ?? process.cwd();
-  await log(`START: session=${sessionShort} cwd=${cwd}`);
+  await log(`START: session=${shortSessionId(sessionId)} cwd=${cwd}`);
 
   let rows: { messages: MessageRow[]; parts: PartRow[] };
   try {
@@ -359,10 +356,9 @@ async function main(): Promise<void> {
     }
 
     const timestamp = nowTimestamp();
-    const statePath = debounceStatePath("opencode", sessionShort);
+    const statePath = debounceStatePath("opencode", sessionId);
 
-    const dailyContent = readFileSync(dailyPath, "utf8");
-    const hasExistingEntry = dailyContent.includes(`/${sessionShort})`);
+    const hasExistingEntry = hasEntry(dailyPath, sessionId);
     const runLLM = shouldRunLLM(statePath, userCount);
 
     if (!runLLM && hasExistingEntry) {
@@ -370,10 +366,12 @@ async function main(): Promise<void> {
       return;
     }
 
-    const heuristicLine = `- ${timestamp} - \`(${repoName}/${sessionShort})\` ${
-      escapeObsidianSyntax(heuristic)
-    }`;
-    if (insertPlaceholderEntry(dailyPath, sessionShort, heuristicLine)) {
+    const origin = { timestamp, repoName, sessionId };
+    const [heuristicLine] = formatEntryLines(
+      { summary: heuristic, details: [] },
+      origin,
+    );
+    if (insertPlaceholderEntry(dailyPath, sessionId, heuristicLine)) {
       await log(`HEURISTIC: ${heuristicLine}`);
     }
 
@@ -401,12 +399,8 @@ async function main(): Promise<void> {
       return;
     }
 
-    const llmLines = formatEntryLines(llmResult, {
-      timestamp,
-      repoName,
-      sessionShort,
-    });
-    upsertDailyNote(dailyPath, sessionShort, llmLines);
+    const llmLines = formatEntryLines(llmResult, origin);
+    upsertDailyNote(dailyPath, sessionId, llmLines);
     await log(`LLM UPDATED: ${llmLines.join(" | ")}`);
     saveDebounceState(statePath, userCount);
     await publishSummary(await publication, llmResult.task ?? "", log);
