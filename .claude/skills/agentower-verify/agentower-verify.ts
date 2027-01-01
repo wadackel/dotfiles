@@ -36,17 +36,17 @@ function testTimeoutMs(): number {
 }
 
 // `bun test` reports on stderr. Lines of interest:
-//   "(pass) S0: harness smoke (no panes) [811.02ms]"
 //   "(fail) S3: navigation (...) [578.10ms]"   (a timeout is a (fail) too)
 //   " 85 pass"
 //   " 1 fail"
+// The "(pass)" lines are not counted: bun leaves them out when CLAUDECODE,
+// AGENT or REPL_ID is set, and each agent sets another of these.
 function parseReport(stderr: string): {
-  scenarios: Result["scenarios"];
+  names_failed: string[];
   summary: { pass: number | null; fail: number | null };
 } {
-  const TEST_RE = /^\((pass|fail)\) (.+?)(?: \[\d+(?:\.\d+)?m?s\])?$/;
+  const FAIL_RE = /^\(fail\) (.+?)(?: \[\d+(?:\.\d+)?m?s\])?$/;
   const SUMMARY_RE = /^ (\d+) (pass|fail)$/;
-  let passed = 0;
   const names_failed: string[] = [];
   const summary: { pass: number | null; fail: number | null } = {
     pass: null,
@@ -57,19 +57,15 @@ function parseReport(stderr: string): {
     const line = raw.replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
     // After the last test bun lists every failure again under this heading.
     if (/^\d+ tests? failed:$/.test(line)) recap = true;
-    const test = recap ? null : line.match(TEST_RE);
-    if (test) {
-      if (test[1] === "pass") passed++;
-      else names_failed.push(test[2]);
+    const failed = recap ? null : line.match(FAIL_RE);
+    if (failed) {
+      names_failed.push(failed[1]);
       continue;
     }
     const total = line.match(SUMMARY_RE);
     if (total) summary[total[2] as "pass" | "fail"] = Number(total[1]);
   }
-  return {
-    scenarios: { passed, failed: names_failed.length, names_failed },
-    summary,
-  };
+  return { names_failed, summary };
 }
 
 async function main(): Promise<number> {
@@ -87,12 +83,14 @@ async function main(): Promise<number> {
       String(testTimeoutMs()),
       TEST_PATH,
     ],
-    // With CLAUDECODE=1, which every agent session sets, bun prints no line
-    // per passing test.
-    { env: { CLAUDECODE: "" } },
   );
 
-  const { scenarios, summary } = parseReport(test.stderr);
+  const { names_failed, summary } = parseReport(test.stderr);
+  const scenarios = {
+    passed: summary.pass ?? 0,
+    failed: names_failed.length,
+    names_failed,
+  };
 
   if (test.code !== 0 && scenarios.failed === 0) {
     errors.push(
@@ -101,13 +99,6 @@ async function main(): Promise<number> {
   }
   if (scenarios.passed === 0) {
     errors.push("no scenarios ran — test file may be empty or filtered");
-  }
-  if (summary.pass !== scenarios.passed) {
-    errors.push(
-      `parsed ${scenarios.passed} (pass) lines but the summary says ${
-        summary.pass ?? "nothing"
-      } pass`,
-    );
   }
   // Bun prints " 0 fail" on a clean run.
   if (summary.fail !== scenarios.failed) {

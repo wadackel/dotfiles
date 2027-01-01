@@ -37,9 +37,9 @@ The script is self-contained. It:
 
 1. Runs `agentower_e2e_test.ts` under `bun test` with a per-test timeout of
    60 seconds, or six times `AGENTOWER_E2E_TIMEOUT_MS` when that is larger.
-2. Parses the report from stderr: one `(pass)` / `(fail)` line per scenario,
-   cross-checked against the ` N pass` / ` N fail` summary. A mismatch, or a
-   missing summary, is reported in `errors` and makes `ok` false.
+2. Parses the report from stderr: the ` N pass` / ` N fail` summary, and one
+   `(fail)` line per failed scenario. A count of failures that differs between
+   the two, or a missing summary, is reported in `errors` and makes `ok` false.
 3. Emits a single JSON object on stdout.
 
 ### Step 2: Read the JSON result
