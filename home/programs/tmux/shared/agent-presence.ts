@@ -22,6 +22,15 @@ export interface PsRow {
   comm: string;
 }
 
+// Nix runs a wrapped program as `.<name>-wrapped`, and some readers cut that
+// to 15 characters. opencode's shells run under `opencode-pty`, a daemon that
+// loses its opencode parent when the server restarts, so it counts as opencode.
+function processName(comm: string): string {
+  const name = comm.split("/").at(-1)!.trim()
+    .replace(/^\.(.+)-wrapp(?:ed)?$/, "$1");
+  return name === "opencode-pty" ? "opencode" : name;
+}
+
 // Parse a single line of `ps -p <pid> -o ppid=,comm=` output.
 // Inputs vary:
 //   "62800 claude"
@@ -30,8 +39,14 @@ export interface PsRow {
 export function parsePsLine(stdout: string): PsRow | null {
   const m = stdout.trim().match(/^(\d+)\s+(.+)$/);
   if (!m) return null;
-  const comm = (m[2].trim().split("/").pop() ?? "").trim();
-  return { ppid: Number(m[1]), comm };
+  // `.claude-wrapped` keeps its name and so is no agent here: it is the daemon
+  // behind background sessions, while a session in a pane calls itself
+  // `claude`. Counting it would call every background session embedded.
+  const comm = m[2].split("/").at(-1)!.trim();
+  return {
+    ppid: Number(m[1]),
+    comm: comm.startsWith(".claude-wrapp") ? comm : processName(comm),
+  };
 }
 
 // Walk ancestors from `startPid`, counting agent-CLI occurrences. Returns true
@@ -82,10 +97,7 @@ export function parseProcesses(raw: string): Map<number, AgentProcess> {
   for (const line of raw.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
     if (!match) continue;
-    const name = match[3].split("/").at(-1)!.replace(
-      /^\.(.+)-wrapp(?:ed)?$/,
-      "$1",
-    );
+    const name = processName(match[3]);
     const pid = Number(match[1]);
     result.set(pid, { pid, ppid: Number(match[2]), name });
   }

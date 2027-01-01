@@ -1,11 +1,11 @@
 #!/usr/bin/env -S bun --no-env-file --no-install --config=/dev/null
 
 // opencode session-end memo: bridges opencode sessions → Obsidian Daily Note.
-// Invoked by home/programs/opencode/plugin.ts on session.idle /
-// session.status:idle, started by its path with stdin = JSON {session_id, cwd}.
-// Plugin already detaches the worker (unref + ignored stdio), so this script
-// runs the heuristic-write → debounce → Claude → upsert flow inline rather
-// than the two-stage mainHook/mainWorker structure used by codex-memo.
+// Invoked by home/programs/opencode/plugin/index.ts on experimental.idle,
+// started by its path with stdin = JSON {session_id, cwd}. The plugin already
+// detaches the worker (unref + ignored stdio), so this script runs the
+// heuristic-write → debounce → Claude → upsert flow inline rather than the
+// two-stage mainHook/mainWorker structure used by codex-memo.
 
 import { readFileSync } from "node:fs";
 import { appendFile, readFile, stat, writeFile } from "node:fs/promises";
@@ -87,8 +87,8 @@ async function log(msg: string): Promise<void> {
 
 // --- Hook validation ---
 
-// Format documented and validated empirically against opencode 1.14.30 SQLite
-// (`SELECT id FROM session;` returns rows like ses_207e2d5c2ffeuGCp036WZmtae3).
+// Format documented and validated empirically against opencode 2.5.1 SQLite
+// (`SELECT id FROM session_v2;` returns rows like ses_207e...).
 const SESSION_ID_RE = /^ses_[A-Za-z0-9]+$/;
 
 export function validateHookData(raw: unknown): HookData | null {
@@ -141,7 +141,7 @@ function stripControls(raw: string): string {
 // --- SQLite I/O (impure; tested only via integration) ---
 
 function dbPath(): string {
-  return `${process.env.HOME}/.local/share/opencode/opencode-stable.db`;
+  return `${process.env.HOME}/.local/share/opencode/opencode.db`;
 }
 
 async function runSqliteJson(query: string): Promise<unknown[]> {
@@ -165,9 +165,18 @@ async function getRowsForSession(
   // session_id was already validated against SESSION_ID_RE before reaching
   // here, so direct interpolation is injection-safe.
   const messageQuery =
-    `SELECT id, json_extract(data, '$.role') AS role FROM message WHERE session_id = '${sessionId}' ORDER BY time_created`;
+    `SELECT id, type AS role FROM session_message WHERE session_id = '${sessionId}' AND type IN ('user', 'assistant') ORDER BY seq`;
+  // v2 keeps user text in session_message.data and assistant parts in
+  // session_part.data; interleave them by message seq and part ordinal.
   const partQuery =
-    `SELECT message_id, json_extract(data, '$.type') AS type, json_extract(data, '$.text') AS text, json_extract(data, '$.tool') AS tool FROM part WHERE session_id = '${sessionId}' ORDER BY time_created`;
+    `SELECT sm.id AS message_id, 'text' AS type, json_extract(sm.data, '$.text') AS text, NULL AS tool, sm.seq AS seq, 0 AS ord
+     FROM session_message sm
+     WHERE sm.session_id = '${sessionId}' AND sm.type = 'user'
+     UNION ALL
+     SELECT sp.message_id AS message_id, sp.type AS type, json_extract(sp.data, '$.text') AS text, json_extract(sp.data, '$.name') AS tool, sm.seq AS seq, sp.ordinal AS ord
+     FROM session_part sp JOIN session_message sm ON sm.id = sp.message_id
+     WHERE sp.session_id = '${sessionId}' AND sm.type = 'assistant'
+     ORDER BY seq, ord`;
   const messages = await runSqliteJson(messageQuery) as MessageRow[];
   const parts = await runSqliteJson(partQuery) as PartRow[];
   return { messages, parts };
@@ -303,7 +312,9 @@ async function main(): Promise<void> {
   }
 
   const sessionId = hookData.session_id;
-  const sessionShort = sessionId.slice(0, 8);
+  // An id starts with its creation time, and its first 8 characters change only
+  // every 17 minutes or so: sessions started together would share one entry.
+  const sessionShort = sessionId.slice(-8);
   const cwd = hookData.cwd ?? process.cwd();
   await log(`START: session=${sessionShort} cwd=${cwd}`);
 

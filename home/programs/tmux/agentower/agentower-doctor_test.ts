@@ -43,6 +43,19 @@ test("detectAgentCommand: codex binary and path detected", () => {
   assertEquals(detectAgentCommand("/Users/u/.nix-profile/bin/codex"), "codex");
 });
 
+test("detectAgentCommand: opencode binary and wrapper detected", () => {
+  assertEquals(detectAgentCommand("opencode"), "opencode");
+  assertEquals(
+    detectAgentCommand("/etc/profiles/per-user/u/bin/opencode"),
+    "opencode",
+  );
+  assertEquals(
+    detectAgentCommand("/nix/store/x/bin/.opencode-wrapped serve --service"),
+    "opencode",
+  );
+  assertEquals(detectAgentCommand("/usr/bin/opencode-pty daemon"), null);
+});
+
 test("detectAgentCommand: agy binary and path detected", () => {
   assertEquals(detectAgentCommand("agy"), "agy");
   assertEquals(
@@ -199,6 +212,10 @@ test("classifyPane: agent=codex + descendant=codex → OK", () => {
   assertEquals(classifyPane(mkRow("codex"), "codex"), "OK" as Category);
 });
 
+test("classifyPane: agent=opencode + descendant=opencode → OK", () => {
+  assertEquals(classifyPane(mkRow("opencode"), "opencode"), "OK" as Category);
+});
+
 test("classifyPane: agent mismatch → SUSPECT_MISSING_FLAG", () => {
   assertEquals(
     classifyPane(mkRow("claude"), "codex"),
@@ -224,6 +241,10 @@ test("classifyPane: flagged agent + no descendant → STALE_FLAG", () => {
   );
   assertEquals(
     classifyPane(mkRow("codex"), null),
+    "STALE_FLAG" as Category,
+  );
+  assertEquals(
+    classifyPane(mkRow("opencode"), null),
     "STALE_FLAG" as Category,
   );
 });

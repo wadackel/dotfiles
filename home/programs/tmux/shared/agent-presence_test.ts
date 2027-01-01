@@ -113,3 +113,39 @@ test("parsePsLine: full path + trailing whitespace -> trimmed basename", () => {
 test("parsePsLine: malformed line -> null", () => {
   assertEquals(parsePsLine("not a ps line"), null);
 });
+
+test("parsePsLine: a Nix-wrapped agent keeps its own name", () => {
+  assertEquals(
+    parsePsLine("1 /nix/store/x-opencode-2.5.1/bin/.opencode-wrapped"),
+    { ppid: 1, comm: "opencode" },
+  );
+});
+
+test("isEmbedded: a background claude below its daemon -> false", async () => {
+  // chain: bun(100) -> session(200) -> pty host(300) -> daemon(400) -> claude(500)
+  const rows: Record<number, string> = {
+    100: "200 bun",
+    200: "300 claude bg-spare",
+    300: "400 claude bg-pty-host",
+    400: "500 /nix/store/x-claude-2.1.358/bin/.claude-wrapped",
+    500: "1 claude",
+  };
+  assertEquals(
+    await isEmbedded(100, (pid) => Promise.resolve(parsePsLine(rows[pid]))),
+    false,
+  );
+});
+
+test("isEmbedded: claude in an opencode shell whose server is gone -> true", async () => {
+  // chain: bun(100) -> claude(200) -> sh(300) -> opencode-pty(400) -> launchd
+  const rows: Record<number, string> = {
+    100: "200 bun",
+    200: "300 claude",
+    300: "400 sh",
+    400: "1 /Users/u/.cache/opencode/bin/opencode-pty/0.6.0/opencode-pty",
+  };
+  assertEquals(
+    await isEmbedded(100, (pid) => Promise.resolve(parsePsLine(rows[pid]))),
+    true,
+  );
+});

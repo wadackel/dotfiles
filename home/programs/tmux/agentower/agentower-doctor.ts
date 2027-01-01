@@ -3,14 +3,15 @@
 // Diagnostic snapshot for Agentower.
 //
 // Run this when Agentower (prefix+e) is missing a pane that has Claude Code,
-// Codex or agy running. It enumerates every tmux pane, walks each pane's descendant
-// processes, and classifies whether the pane matches what Agentower expects:
+// Codex, opencode or agy running. It enumerates every tmux pane, walks each
+// pane's descendant processes, and classifies whether the pane matches what
+// Agentower expects:
 //
 //   OK                    — @pane_agent matches the detected agent descendant
 //   SUSPECT_MISSING_FLAG  — detected agent descendant and @pane_agent disagree
 //                           (the invisible-in-Agentower signature — Agentower's
 //                            filter requires the right @pane_agent value)
-//   STALE_FLAG            — @pane_agent is claude/codex/agy but no matching descendant
+//   STALE_FLAG            — @pane_agent is claude/codex/opencode/agy but no matching descendant
 //                           (teardown failure or orphaned flag)
 //   NORMAL                — neither condition — not an AI agent pane
 //
@@ -30,7 +31,7 @@ export type Category =
   | "STALE_FLAG"
   | "NORMAL";
 
-export type DetectedAgent = "claude" | "codex" | "agy";
+export type DetectedAgent = "claude" | "codex" | "opencode" | "agy";
 
 export interface ProcInfo {
   pid: number;
@@ -58,6 +59,10 @@ export function detectAgentCommand(cmd: string): DetectedAgent | null {
         return "claude";
       }
       if (seg === "codex") return "codex";
+      if (
+        seg === "opencode" || seg === ".opencode-wrapped" ||
+        seg === ".opencode-wrapp"
+      ) return "opencode";
       if (seg === "agy") return "agy";
     }
   }
@@ -135,7 +140,7 @@ export function classifyPane(
   detectedAgent: DetectedAgent | null,
 ): Category {
   const flagged = row.agent === "claude" || row.agent === "codex" ||
-    row.agent === "agy";
+    row.agent === "opencode" || row.agent === "agy";
   if (flagged && detectedAgent !== null) {
     return row.agent === detectedAgent ? "OK" : "SUSPECT_MISSING_FLAG";
   }

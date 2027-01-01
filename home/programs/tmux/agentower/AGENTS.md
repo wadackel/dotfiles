@@ -18,7 +18,7 @@ The work is not done while the suite fails, or on source-mode output alone.
 
 | Part | Files |
 |---|---|
-| Pane state | One writer per agent sets the `@pane_*` options `pane_row.ts` reads: `claude/scripts/claude-pane-status.ts`, `codex/scripts/codex-pane-status.ts`, `antigravity/scripts/agy-pane-status.ts`, `opencode/plugin.ts`, under `home/programs/` |
+| Pane state | One writer per agent sets the `@pane_*` options `pane_row.ts` reads: `claude/scripts/claude-pane-status.ts`, `codex/scripts/codex-pane-status.ts`, `antigravity/scripts/agy-pane-status.ts`, `opencode/plugin/tui.ts`, under `home/programs/` |
 | Popup | `config/tmux.conf` (`bind-key e`) passes the pane and the client that pressed the key |
 | Sidebar | `home/programs/wezterm/wezterm.lua` starts it outside tmux, names the client it follows (`AGENTOWER_CLIENT_TTY`), and takes the focus back after a jump |
 | Cmd+] / Cmd+[ | `wezterm.lua` sends a user key, `tmux.conf` binds it to `--next` / `--prev` (`step.ts`), and `followers.ts` tells the sidebars |

@@ -59,6 +59,9 @@ export async function createMemoFixture(
     ? `ses_${randomUUID().replaceAll("-", "")}`
     : randomUUID();
   const id = { homeDir, agent, sessionId };
+  const short = agent === "opencode"
+    ? sessionId.slice(-8)
+    : sessionId.slice(0, 8);
   const work = join(homeDir, `fixture-${agent}`);
   const bin = join(work, "bin");
   const cwd = join(work, "memo-project");
@@ -154,23 +157,32 @@ console.log(process.env.FAKE_NO_TASK==='1'?${
   if (agent === "opencode") {
     const quote = (v: unknown) =>
       `'${JSON.stringify(v).replaceAll("'", "''")}'`;
+    const rows = [["user", user1], ["assistant", answer1], ["user", user2], [
+      "assistant",
+      answer2,
+    ]] as const;
     const sql = [
-      "CREATE TABLE IF NOT EXISTS message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER);",
-      "CREATE TABLE IF NOT EXISTS part (message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);",
-      ...[["user", user1], ["assistant", answer1], ["user", user2], [
-        "assistant",
-        answer2,
-      ]].flatMap(([role, text], i) => [
-        `INSERT INTO message VALUES ('${sessionId}-${i}', '${sessionId}', ${
-          quote({ role })
-        }, ${i});`,
-        `INSERT INTO part VALUES ('${sessionId}-${i}', '${sessionId}', ${
-          quote({ type: "text", text })
-        }, ${i});`,
-      ]),
+      "CREATE TABLE IF NOT EXISTS session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT);",
+      "CREATE TABLE IF NOT EXISTS session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT, PRIMARY KEY(message_id, ordinal));",
+      ...rows.flatMap(([role, text], i) => {
+        const id = `${sessionId}-${i}`;
+        const message = role === "user"
+          ? `INSERT INTO session_message VALUES ('${id}', '${sessionId}', 'user', ${i}, ${
+            quote({ text })
+          });`
+          : `INSERT INTO session_message VALUES ('${id}', '${sessionId}', 'assistant', ${i}, ${
+            quote({ content: [] })
+          });`;
+        const part = role === "assistant"
+          ? `INSERT INTO session_part VALUES ('${id}', '${sessionId}', 0, 'text', ${
+            quote({ type: "text", text })
+          });`
+          : "";
+        return [message, part].filter(Boolean);
+      }),
     ].join("\n");
     const result = await run("sqlite3", [
-      join(homeDir, ".local/share/opencode/opencode-stable.db"),
+      join(homeDir, ".local/share/opencode/opencode.db"),
       sql,
     ]);
     assertEquals(result.code, 0, result.stderr);
@@ -198,10 +210,11 @@ console.log(process.env.FAKE_NO_TASK==='1'?${
   let invokes = 0;
   const debounce = join(
     temp,
-    `${agent}-memo-llm-${sessionId.slice(0, 8)}.json`,
+    `${agent}-memo-llm-${short}.json`,
   );
   return {
     id,
+    short,
     daily,
     trace,
     transcript,
@@ -303,7 +316,7 @@ export async function assertMemoPublication(
     const daily = await readFile(f.daily, "utf8");
     assertStringIncludes(
       daily,
-      `(${"memo-project"}/${f.id.sessionId.slice(0, 8)})`,
+      `(${"memo-project"}/${f.short})`,
     );
     assertStringIncludes(
       daily,
@@ -359,9 +372,7 @@ export async function assertMemoFailurePaths(agent: MemoAgent): Promise<void> {
   const summarized = await createMemoFixture(agent);
   try {
     const entry = [
-      `- 09:00 - \`(memo-project/${
-        summarized.id.sessionId.slice(0, 8)
-      })\` 前回の LLM 要約`,
+      `- 09:00 - \`(memo-project/${summarized.short})\` 前回の LLM 要約`,
       "    - 前回の補足",
     ].join("\n");
     await writeFile(summarized.daily, `## Notes\n${entry}\n\n## 📕 Reading\n`);

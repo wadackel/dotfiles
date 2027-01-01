@@ -1,7 +1,7 @@
 // Shared contract + pure helpers + transition builders for the agent-status
 // SSOT system. Imported by claude-pane-status.ts, codex-pane-status.ts,
-// agy-pane-status.ts and opencode/plugin_logic.ts; the last one runs inside opencode's own Bun and
-// reaches this file through the symlink published next to the plugin.
+// agy-pane-status.ts and opencode/plugin_logic.ts; the last one runs inside
+// opencode's own Bun.
 //
 // Web-standard API ONLY. Do NOT add Deno.* / Bun.* / node:* — this file holds
 // the contract and pure helpers, and I/O stays in each agent's writer.

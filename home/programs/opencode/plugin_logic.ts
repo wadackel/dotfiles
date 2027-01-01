@@ -1,223 +1,204 @@
-// Pure event → tmux pane-option op converter for the opencode plugin.
-// Mirrors home/programs/claude/scripts/claude-pane-status.ts:eventToOps so
-// Agentower reads `@pane_*` from both agents through one shared format. Bun-only
-// I/O lives in plugin.ts; this file uses no runtime API, so its tests run
-// outside opencode.
+// Pure logic of the opencode plugin (plugin/index.ts, plugin/tui.ts).
+//
+// The pane state is computed from what the TUI holds now, not from the order
+// of its events: resuming a session, switching to another one and reconnecting
+// to the server then give the same state as having watched it all along.
 
 import {
   ALL_PANE_OPTIONS_FOR_OPENCODE,
   maskPrompt,
   type Op,
-  promptStartTrio,
   SESSION_ID_RE,
+  TOOL_ERROR_MAX_CHARS,
   TOOL_SUBJECT_MAX_CHARS,
   truncate,
-  unsetOps,
-} from "./pane-shared.ts";
+} from "../tmux/shared/pane-shared.ts";
 
-// --- Types ---
+// --- Pane state ---
 
-export interface PaneState {
-  status: string;
-  currentTool: string;
+/** The fields read here of an opencode session message. */
+export interface Message {
+  type: string;
+  text?: string;
+  /** On `idle`, the marker that closes a turn. */
+  outcome?: string;
+  error?: { message?: string };
+  time?: { created?: number; completed?: number };
+  content?: readonly {
+    type: string;
+    name?: string;
+    state?: { status?: string };
+  }[];
 }
 
-// Hook payloads sent by opencode are heterogenous: generic `event:` callbacks
-// surface as `{ type, properties: { sessionID, info?, ... } }`, while named
-// hooks (`chat.message`, `tool.execute.before`, `tool.execute.after`,
-// `permission.ask`) surface flat `{ sessionID, ... }`. selfHealOps and
-// eventToOps accept either shape via duck-typing on this loose type.
-export type HookData = Record<string, unknown>;
-
-// --- Constants ---
-
-// opencode historically used a single TOOL_MAX_CHARS knob; aligned to
-// TOOL_SUBJECT_MAX_CHARS in pane-shared.ts (same value: 24).
-const TOOL_MAX_CHARS = TOOL_SUBJECT_MAX_CHARS;
-
-function str(v: unknown): string {
-  return typeof v === "string" ? v : "";
+export interface SessionView {
+  running: boolean;
+  permissions: number;
+  forms: number;
+  messages: readonly Message[];
 }
 
-// Pull `sessionID` (camelCase, opencode payload convention) or
-// `session_id` (snake_case, defensive) from the hook data, regardless of
-// whether the payload was a flat named-hook input or a generic event whose
-// `properties` carries the id.
-function readSessionId(data: HookData): string {
-  return str(data.sessionID) || str(data.session_id) ||
-    str((data.properties as HookData | undefined)?.sessionID);
+export interface PaneView {
+  /** Root of the session on screen; undefined on the home screen. */
+  sessionId?: string;
+  cwd?: string;
+  /** The root session first, then its subagents. */
+  sessions: readonly SessionView[];
+  /** Questions that belong to no session, such as an MCP server's. */
+  globalForms: number;
+  /** The tabs this window has shown and that are not on screen now. */
+  otherTabs: readonly { busy: boolean; attention: boolean }[];
 }
 
-// Same for cwd — opencode's `session.created` event places it under
-// `properties.info.directory`. Named hooks don't carry cwd directly but
-// plugin.ts can pass it through if it queries the SDK first.
-function readCwd(data: HookData): string {
-  const direct = str(data.cwd) || str(data.directory);
-  if (direct) return direct;
-  const props = data.properties as HookData | undefined;
-  if (!props) return "";
-  return str(props.cwd) ||
-    str((props.info as HookData | undefined)?.directory);
+export type PaneOptions = Partial<
+  Record<(typeof ALL_PANE_OPTIONS_FOR_OPENCODE)[number], string>
+>;
+
+function failure(messages: readonly Message[]): string | undefined {
+  // Messages such as a model switch can follow the marker of a failed turn.
+  const last = messages.findLast((m) => m.type === "idle" || m.type === "user");
+  if (last?.type !== "idle" || last.outcome !== "failed") return undefined;
+  return truncate(last.error?.message?.trim() || "error", TOOL_ERROR_MAX_CHARS);
 }
 
-// Extract a short tool name. opencode's tool.execute payload carries `tool`
-// which is conventionally a string, but plugin runtimes have evolved before:
-// fall back to JSON.stringify(slice) when the field is structured so the
-// pane option is at least debuggable rather than empty.
-function extractToolName(rawTool: unknown): string {
-  if (typeof rawTool === "string") return truncate(rawTool, TOOL_MAX_CHARS);
-  if (rawTool === null || rawTool === undefined) return "";
-  try {
-    return truncate(JSON.stringify(rawTool), TOOL_MAX_CHARS);
-  } catch {
-    return "";
+function statusOf(view: PaneView): { status: string; reason?: string } {
+  const { sessions, otherTabs } = view;
+  // opencode reports a session as running while it waits for an answer, and
+  // shows a subagent's request in the parent's window.
+  if (sessions.some((s) => s.permissions > 0)) {
+    return { status: "waiting", reason: "permission" };
   }
+  if (view.globalForms > 0 || sessions.some((s) => s.forms > 0)) {
+    return { status: "waiting", reason: "question" };
+  }
+  if (otherTabs.some((t) => t.attention)) {
+    return { status: "waiting", reason: "another tab" };
+  }
+  if (sessions.some((s) => s.running)) return { status: "running" };
+  const reason = failure(sessions[0]?.messages ?? []);
+  if (reason) return { status: "error", reason };
+  return { status: otherTabs.some((t) => t.busy) ? "running" : "idle" };
 }
 
-// --- selfHealOps (mirror of claude-pane-status.ts:selfHealOps) ---
-
-export function selfHealOps(data: HookData): Op[] {
-  const sid = readSessionId(data);
-  if (!sid) return [];
-  // Defense-in-depth path-traversal guard; mirrors claude/codex + Agentower.
-  if (!SESSION_ID_RE.test(sid)) return [];
-  const ops: Op[] = [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: sid },
-  ];
-  const cwd = readCwd(data);
-  if (cwd) ops.push({ kind: "set", key: "@pane_cwd", value: cwd });
-  return ops;
+function lastToolIn(
+  messages: readonly Message[],
+  statuses: readonly string[],
+): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const tool = messages[i].content?.findLast((part) =>
+      part.type === "tool" && statuses.includes(part.state?.status ?? "")
+    );
+    if (tool?.name) return truncate(tool.name, TOOL_SUBJECT_MAX_CHARS);
+  }
+  return undefined;
 }
 
-// --- Event → Op mapping (pure, exported for tests) ---
+function currentTool(sessions: readonly SessionView[]): string | undefined {
+  for (const { running, messages } of sessions) {
+    if (!running) continue;
+    // A tool cut off in an earlier turn can keep its running status.
+    const turn = messages.slice(
+      messages.findLastIndex((m) => m.type === "idle") + 1,
+    );
+    const tool = lastToolIn(turn, ["running", "streaming"]);
+    if (tool) return tool;
+  }
+  return undefined;
+}
 
-export function eventToOps(
-  event: string,
-  data: HookData,
-  state: PaneState,
+function seconds(ms: number | undefined): string | undefined {
+  return ms === undefined ? undefined : String(Math.floor(ms / 1000));
+}
+
+export function paneOptions(view: PaneView): PaneOptions {
+  const { status, reason } = statusOf(view);
+  const options: PaneOptions = {
+    "@pane_agent": "opencode",
+    "@pane_status": status,
+    "@pane_wait_reason": reason,
+    "@pane_cwd": view.cwd,
+  };
+  if (!view.sessionId || !SESSION_ID_RE.test(view.sessionId)) return options;
+
+  const messages = view.sessions[0]?.messages ?? [];
+  const prompt = messages.findLast((m) => m.type === "user");
+  const activity = view.sessions.flatMap((s) => {
+    const time = s.messages.at(-1)?.time;
+    return time?.completed ?? time?.created ?? [];
+  });
+  return {
+    ...options,
+    "@pane_session_id": view.sessionId,
+    "@pane_prompt": maskPrompt(prompt?.text) || undefined,
+    "@pane_started_at": seconds(prompt?.time?.created),
+    "@pane_last_activity_at": seconds(
+      activity.length > 0 ? Math.max(...activity) : undefined,
+    ),
+    "@pane_current_tool": currentTool(view.sessions),
+    "@pane_last_tool": lastToolIn(messages, ["completed", "error"]),
+  };
+}
+
+/** What turns `written` into `next`; every key when nothing is written yet. */
+export function diffOps(
+  written: PaneOptions | undefined,
+  next: PaneOptions,
 ): Op[] {
-  // Drain on session.deleted regardless of state.
-  if (event === "session.deleted") {
-    return unsetOps(ALL_PANE_OPTIONS_FOR_OPENCODE);
-  }
-
-  const body: Op[] = (() => {
-    switch (event) {
-      case "session.created": {
-        const now = String(Math.floor(Date.now() / 1000));
-        return [
-          { kind: "set", key: "@pane_status", value: "idle" },
-          { kind: "set", key: "@pane_started_at", value: now },
-          { kind: "set", key: "@pane_last_activity_at", value: now },
-        ];
-      }
-
-      case "session.idle": {
-        // Deprecated alias: opencode emits this when a session transitions
-        // to idle. Kept for forward-compat with older opencode versions.
-        return [{ kind: "set", key: "@pane_status", value: "idle" }];
-      }
-
-      case "session.status": {
-        // Properties carry { type: "busy" | "idle" } in current opencode.
-        // Map busy→running, idle→idle, anything else→no-op so a future
-        // status enum addition doesn't regress to the wrong state.
-        const props = data.properties as HookData | undefined;
-        const t = str(props?.type) || str(data.type);
-        if (t === "busy") {
-          return [{ kind: "set", key: "@pane_status", value: "running" }];
-        }
-        if (t === "idle") {
-          return [{ kind: "set", key: "@pane_status", value: "idle" }];
-        }
-        return [];
-      }
-
-      case "session.error": {
-        const props = data.properties as HookData | undefined;
-        const reason = str(props?.error) || str(data.error) || "error";
-        return [
-          { kind: "set", key: "@pane_status", value: "error" },
-          { kind: "set", key: "@pane_wait_reason", value: reason },
-        ];
-      }
-
-      case "chat.message": {
-        // User submitted a prompt — entering the running state. opencode's
-        // docs describe `output: { message, parts: Part[] }` where parts is
-        // an array of `{ type: "text", text: string }`-like objects (the
-        // user message body lives in parts, not in message.content). We
-        // accept (a) a top-level `prompt` (debug fixtures), (b) the parts
-        // array, (c) `message.content` fallback for older opencode shapes,
-        // so the pure function is testable without rebuilding the full
-        // message tree and forward-compatible with shape evolution.
-        const output = data.output as HookData | undefined;
-        const message = output?.message as HookData | undefined;
-        const parts = output?.parts as Array<HookData> | undefined;
-        const partsText = Array.isArray(parts)
-          ? parts.find((p) => str(p.type) === "text" && str(p.text))?.text ??
-            ""
-          : "";
-        const promptText = str(data.prompt) || str(partsText) ||
-          str(message?.content);
-        const ops: Op[] = [
-          ...promptStartTrio({ nowSec: String(Math.floor(Date.now() / 1000)) }),
-        ];
-        const masked = maskPrompt(promptText);
-        if (masked) {
-          ops.push({ kind: "set", key: "@pane_prompt", value: masked });
-        } else {
-          ops.push({ kind: "unset", key: "@pane_prompt" });
-        }
-        return ops;
-      }
-
-      case "tool.execute.before": {
-        const toolName = extractToolName(data.tool);
-        if (!toolName) return [];
-        return [{ kind: "set", key: "@pane_current_tool", value: toolName }];
-      }
-
-      case "tool.execute.after": {
-        const toolName = extractToolName(data.tool);
-        const now = String(Math.floor(Date.now() / 1000));
-        const ops: Op[] = [
-          { kind: "set", key: "@pane_last_activity_at", value: now },
-        ];
-        if (!toolName) return ops;
-        if (toolName === state.currentTool) {
-          ops.push({ kind: "unset", key: "@pane_current_tool" });
-        }
-        ops.push({ kind: "set", key: "@pane_last_tool", value: toolName });
-        return ops;
-      }
-
-      case "permission.ask": {
-        return [
-          { kind: "set", key: "@pane_status", value: "waiting" },
-          { kind: "set", key: "@pane_wait_reason", value: "permission" },
-        ];
-      }
-
-      default:
-        return [];
-    }
-  })();
-
-  if (body.length === 0) return [];
-  return [...selfHealOps(data), ...body];
+  return ALL_PANE_OPTIONS_FOR_OPENCODE.flatMap((key): Op[] => {
+    const value = next[key];
+    if (written && written[key] === value) return [];
+    return [
+      value === undefined
+        ? { kind: "unset", key }
+        : { kind: "set", key, value },
+    ];
+  });
 }
 
-// The system transform fires on every model call, but the vocabulary digest
-// only changes between sessions, so it is built once per session. A missing
-// session id shares one slot rather than rebuilding on every call.
-export function vocabDigestFor(
-  cache: Map<string, string>,
+// --- Memo ---
+
+/**
+ * The `opencode run` and `acp` clients a session may belong to, from
+ * `LC_ALL=C ps -o pid=,tty=,lstart=,args=`. ps drops the quotes, so a prompt
+ * can look like an option: a doubtful client is listed, never left out.
+ */
+export function runClients(
+  ps: string,
+  session: { id: string; agent?: string; createdMs: number },
+): { pid: number; hasTerminal: boolean }[] {
+  return ps.split("\n").flatMap((line) => {
+    const m = line.match(
+      /^\s*(\d+)\s+(\S+)\s+(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d+)\s+(?:\S*\/)?(?:opencode|\.opencode-wrapped)(\s.*)$/,
+    );
+    if (!m) return [];
+    const [, pid, tty, started, args] = m;
+    const words = args.trim().split(/\s+/);
+    if (!words.includes("run") && !words.includes("acp")) return [];
+    // A fork copies the agent but is listed only under the id it came from.
+    const resumes = words.some((w) =>
+      ["-c", "--continue", "--fork"].includes(w) || w.includes(session.id)
+    );
+    const creates = Date.parse(started) <= session.createdMs &&
+      words.some((w, i) =>
+        w === `--agent=${session.agent}` ||
+        (w === "--agent" && words[i + 1] === session.agent)
+      );
+    // The TUI sets an agent on the sessions it creates, these clients do not.
+    if (session.agent !== undefined && !resumes && !creates) return [];
+    return [{ pid: Number(pid), hasTerminal: !tty.startsWith("?") }];
+  });
+}
+
+// --- Vocabulary ---
+
+// The context hook runs on every model call; the vocabulary digest only
+// changes between sessions, so it is built once per session.
+export async function vocabDigestFor(
+  cache: Map<string, Promise<string>>,
   sessionID: string | undefined,
   vocabDigestEnv: string | undefined,
-  build: () => string,
-): string {
+  build: () => Promise<string>,
+): Promise<string> {
   if (vocabDigestEnv === "off") return "";
   const key = sessionID ?? "";
   let text = cache.get(key);
@@ -225,5 +206,5 @@ export function vocabDigestFor(
     text = build();
     cache.set(key, text);
   }
-  return text;
+  return await text;
 }

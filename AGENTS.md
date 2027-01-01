@@ -21,7 +21,7 @@ A declarative macOS environment: Nix, nix-darwin and home-manager, one flake, tw
 ## Scripts on Bun
 
 - The shebang is `#!/usr/bin/env -S bun --no-env-file --no-install --config=/dev/null`, and its flags are a trust boundary: a plain `bun script.ts` runs the `preload` of a `bunfig.toml` in the current directory and loads the `.env` there, and hooks, skills and the Agentower popup run inside whatever repository is being worked on. Start a script by its path so that the shebang applies, pass the same flags wherever `bun` is named, and build a binary with `--no-compile-autoload-bunfig --no-compile-autoload-dotenv`.
-- Write against `node:*` and web standards, not `Bun.*`, and import from `bun:test` only what `node:test` also exports, so the runtime stays replaceable. `home/programs/opencode/plugin.ts` runs inside opencode's own Bun and is outside the type check.
+- Write against `node:*` and web standards, not `Bun.*`, and import from `bun:test` only what `node:test` also exports, so the runtime stays replaceable. `home/programs/opencode/plugin/` runs inside opencode's own Bun.
 - One root `package.json` serves every script, also one started through a symlink such as `~/.claude/scripts/`. Add a package with `bun add --exact <name>`, or `bunx jsr add <@scope/name>` for JSR and then drop the `^` it writes. An activation step that runs a script names the one in `~/dotfiles`, since a store copy has no `node_modules`.
 - Run a command with `run()` in `home/programs/agents/lib/proc.ts`.
 - Tests run in one process and in UTC, so restore the working directory, `process.env` and signal handlers in `finally`.

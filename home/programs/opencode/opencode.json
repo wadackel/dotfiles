@@ -7,22 +7,10 @@
   "model": "opencode/deepseek-v4-pro",
   "small_model": "opencode/qwen3.5-plus",
 
-  // Agentower (prefix+e) bridges opencode session events → tmux pane
-  // options. Source lives in dotfiles/home/programs/opencode/plugin.ts;
-  // home-manager symlinks it to ~/.config/opencode/plugin.ts. The path must
-  // be absolute (file:// URL) — opencode 1.14.30 resolves relative `./` paths
-  // against CWD, not opencode.json's directory, and treats them as npm-style
-  // package directories looking for package.json. {env:HOME} is opencode's
-  // own template substitution and is profile-independent.
-  "plugin": [
-    "file://{env:HOME}/.config/opencode/plugin.ts"
-  ],
-
-  // opencode 1.x が自動で拾うのは AGENTS.md だけで、~/.claude/CLAUDE.md は読まない。
+  // opencode が自動で拾うのは AGENTS.md だけで、~/.claude/CLAUDE.md は読まない。
   // Claude 側の規則はここへ届かないので、必要なものは instructions で明示する。
   // vault-policy.md の実体は home/programs/agents/shared/ にあり、Codex は同じファイルを
-  // AGENTS.md へ inline する。{env:HOME} は profile 非依存の置換で、plugin 配列と違い
-  // file:// は付かない。
+  // AGENTS.md へ inline する。{env:HOME} は profile 非依存の置換。
   "instructions": [
     "{env:HOME}/.agents/vault-policy.md"
   ],

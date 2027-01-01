@@ -1,441 +1,286 @@
 import { assertEquals } from "@std/assert";
 import { test } from "bun:test";
 import {
-  eventToOps,
-  type PaneState,
-  selfHealOps,
+  diffOps,
+  type Message,
+  paneOptions,
+  type PaneView,
+  runClients,
+  type SessionView,
   vocabDigestFor,
 } from "./plugin_logic.ts";
-import { maskPrompt, type Op } from "./pane-shared.ts";
+import { ALL_PANE_OPTIONS_FOR_OPENCODE } from "../tmux/shared/pane-shared.ts";
 
-const STATE: PaneState = { status: "idle", currentTool: "" };
+const ID = "ses_d315484d9ffeVkV50QtZO4g5Fe";
 
-// Helpers to assert without time-dependent fields. eventToOps stamps
-// `@pane_started_at` / `@pane_last_activity_at` with the wall-clock second,
-// so tests strip them before comparing the structural Op set.
-function stripTimestamps(ops: Op[]): Op[] {
-  return ops.filter((o) =>
-    o.key !== "@pane_started_at" && o.key !== "@pane_last_activity_at"
-  );
+function session(over: Partial<SessionView> = {}): SessionView {
+  return { running: false, permissions: 0, forms: 0, messages: [], ...over };
 }
 
-function findSet(ops: Op[], key: string): string | undefined {
-  for (const o of ops) {
-    if (o.kind === "set" && o.key === key) return o.value;
-  }
-  return undefined;
+function view(over: Partial<PaneView> = {}): PaneView {
+  return {
+    sessionId: ID,
+    cwd: "/repo",
+    sessions: [session()],
+    globalForms: 0,
+    otherTabs: [],
+    ...over,
+  };
 }
 
-function findUnset(ops: Op[], key: string): boolean {
-  return ops.some((o) => o.kind === "unset" && o.key === key);
+function user(text: string, created = 1_700_000_000_000): Message {
+  return { type: "user", text, time: { created } };
 }
 
-// --- maskPrompt ---
+function idle(outcome: string, message?: string): Message {
+  return { type: "idle", outcome, error: message ? { message } : undefined };
+}
 
-test("maskPrompt: empty string stays empty", () => {
-  assertEquals(maskPrompt(""), "");
-  assertEquals(maskPrompt(undefined), "");
-  assertEquals(maskPrompt(null), "");
-  assertEquals(maskPrompt(42), "");
-});
+function tool(name: string, status: string): Message {
+  return {
+    type: "assistant",
+    content: [{ type: "tool", name, state: { status } }],
+  };
+}
 
-test("maskPrompt: control bytes stripped, whitespace collapsed", () => {
-  // Only the C0/C1 control bytes themselves are stripped; ASCII payload
-  // bytes like the `[2J` that follow ESC remain — that is the documented
-  // contract (and matches claude-pane-status.ts:maskPrompt).
-  assertEquals(maskPrompt("hello\x1bworld"), "hello world");
-  assertEquals(maskPrompt("a\x00b\x07c"), "a b c");
-  assertEquals(maskPrompt("a    b   c"), "a b c");
-});
+function state(over: Partial<PaneView>): (string | undefined)[] {
+  const options = paneOptions(view(over));
+  return [options["@pane_status"], options["@pane_wait_reason"]];
+}
 
-test("maskPrompt: 40+ chars truncated with ellipsis", () => {
-  const long = "x".repeat(50);
-  const masked = maskPrompt(long);
-  assertEquals(masked.length, 41); // 40 chars + "…"
-  assertEquals(masked.endsWith("…"), true);
-});
+// --- status ---
 
-// --- selfHealOps ---
-
-test("selfHealOps: missing sessionID → empty", () => {
-  assertEquals(selfHealOps({}), []);
-  assertEquals(selfHealOps({ cwd: "/tmp" }), []);
-});
-
-test("selfHealOps: sessionID set → @pane_agent=opencode + session_id", () => {
-  const ops = selfHealOps({ sessionID: "abc-123" });
-  assertEquals(findSet(ops, "@pane_agent"), "opencode");
-  assertEquals(findSet(ops, "@pane_session_id"), "abc-123");
-});
-
-test("selfHealOps: snake_case session_id also accepted", () => {
-  const ops = selfHealOps({ session_id: "snake-123" });
-  assertEquals(findSet(ops, "@pane_session_id"), "snake-123");
-});
-
-test("selfHealOps: cwd from properties.info.directory", () => {
-  const ops = selfHealOps({
-    sessionID: "x",
-    properties: { info: { directory: "/work/proj" } },
-  });
-  assertEquals(findSet(ops, "@pane_cwd"), "/work/proj");
-});
-
-test("selfHealOps: invalid sessionID (path traversal) drops event", () => {
-  // Defense-in-depth: writer-side SESSION_ID_RE assertion. Agentower re-validates.
-  assertEquals(selfHealOps({ sessionID: "../bad", cwd: "/tmp" }), []);
-  assertEquals(selfHealOps({ session_id: "sess:001" }), []);
-  assertEquals(selfHealOps({ sessionID: "a".repeat(129) }), []);
-});
-
-// --- eventToOps ---
-
-test("eventToOps: session.created → status=idle + started_at + activity", () => {
-  const ops = eventToOps("session.created", { sessionID: "s1" }, STATE);
-  assertEquals(findSet(ops, "@pane_agent"), "opencode");
-  assertEquals(findSet(ops, "@pane_status"), "idle");
-  // started_at and last_activity_at are present (timestamp values not asserted)
-  assertEquals(typeof findSet(ops, "@pane_started_at"), "string");
-  assertEquals(typeof findSet(ops, "@pane_last_activity_at"), "string");
-});
-
-test("eventToOps: chat.message → status=running + prompt masked", () => {
-  const ops = eventToOps(
-    "chat.message",
-    { sessionID: "s1", prompt: "hello\x1bworld" },
-    STATE,
-  );
-  assertEquals(findSet(ops, "@pane_status"), "running");
-  // ESC byte → space (regex strips control bytes only); whitespace runs are
-  // collapsed to a single space.
-  assertEquals(findSet(ops, "@pane_prompt"), "hello world");
-});
-
-test("eventToOps: chat.message with empty prompt → @pane_prompt unset", () => {
-  const ops = eventToOps("chat.message", { sessionID: "s1" }, STATE);
-  assertEquals(findUnset(ops, "@pane_prompt"), true);
-});
-
-test("eventToOps: chat.message reads prompt from output.parts text", () => {
-  const ops = eventToOps(
-    "chat.message",
-    {
-      sessionID: "s1",
-      output: {
-        message: { role: "user" },
-        parts: [
-          { type: "text", text: "what is 2+2" },
-          { type: "image", url: "ignore" },
-        ],
-      },
-    },
-    STATE,
-  );
-  assertEquals(findSet(ops, "@pane_prompt"), "what is 2+2");
-});
-
-test("eventToOps: permission.ask → waiting + reason=permission", () => {
-  const ops = eventToOps("permission.ask", { sessionID: "s1" }, STATE);
-  assertEquals(findSet(ops, "@pane_status"), "waiting");
-  assertEquals(findSet(ops, "@pane_wait_reason"), "permission");
-});
-
-test("eventToOps: tool.execute.before string tool → set current_tool", () => {
-  const ops = eventToOps(
-    "tool.execute.before",
-    { sessionID: "s1", tool: "bash" },
-    STATE,
-  );
-  assertEquals(findSet(ops, "@pane_current_tool"), "bash");
-});
-
-test("eventToOps: tool.execute.before structured tool → JSON-truncated fallback", () => {
-  const ops = eventToOps(
-    "tool.execute.before",
-    { sessionID: "s1", tool: { name: "edit", id: "x" } },
-    STATE,
-  );
-  const v = findSet(ops, "@pane_current_tool");
-  assertEquals(typeof v, "string");
-  assertEquals(v!.startsWith("{"), true);
-});
-
-test("eventToOps: tool.execute.after → unset current + set last + activity", () => {
-  const stateMid: PaneState = { status: "running", currentTool: "bash" };
-  const ops = eventToOps(
-    "tool.execute.after",
-    { sessionID: "s1", tool: "bash" },
-    stateMid,
-  );
-  assertEquals(findUnset(ops, "@pane_current_tool"), true);
-  assertEquals(findSet(ops, "@pane_last_tool"), "bash");
-  assertEquals(typeof findSet(ops, "@pane_last_activity_at"), "string");
-});
-
-test("eventToOps: tool.execute.after when tool != currentTool → keep current_tool", () => {
-  const stateMid: PaneState = { status: "running", currentTool: "edit" };
-  const ops = eventToOps(
-    "tool.execute.after",
-    { sessionID: "s1", tool: "bash" },
-    stateMid,
-  );
-  // Different tool finished → don't unset @pane_current_tool (last-wins for
-  // concurrent tools, mirrors claude-pane-status.ts:PostToolUse behavior).
-  assertEquals(findUnset(ops, "@pane_current_tool"), false);
-  assertEquals(findSet(ops, "@pane_last_tool"), "bash");
-});
-
-test("eventToOps: session.idle → status=idle", () => {
-  const ops = eventToOps("session.idle", { sessionID: "s1" }, STATE);
-  assertEquals(findSet(ops, "@pane_status"), "idle");
-});
-
-test("eventToOps: session.status busy → running", () => {
-  const ops = eventToOps(
-    "session.status",
-    { sessionID: "s1", properties: { type: "busy" } },
-    STATE,
-  );
-  assertEquals(findSet(ops, "@pane_status"), "running");
-});
-
-test("eventToOps: session.status idle → idle", () => {
-  const ops = eventToOps(
-    "session.status",
-    { sessionID: "s1", properties: { type: "idle" } },
-    STATE,
-  );
-  assertEquals(findSet(ops, "@pane_status"), "idle");
-});
-
-test("eventToOps: session.error → status=error + wait_reason", () => {
-  const ops = eventToOps(
-    "session.error",
-    { sessionID: "s1", properties: { error: "rate_limit" } },
-    STATE,
-  );
-  assertEquals(findSet(ops, "@pane_status"), "error");
-  assertEquals(findSet(ops, "@pane_wait_reason"), "rate_limit");
-});
-
-test("eventToOps: session.deleted → drain all options", () => {
-  const ops = eventToOps("session.deleted", { sessionID: "s1" }, STATE);
-  // Drain emits unset for every ALL_PANE_OPTIONS entry.
-  assertEquals(ops.every((o) => o.kind === "unset"), true);
-  assertEquals(findUnset(ops, "@pane_agent"), true);
-  assertEquals(findUnset(ops, "@pane_status"), true);
-  assertEquals(findUnset(ops, "@pane_session_id"), true);
-});
-
-test("eventToOps: unknown event → empty Op[]", () => {
-  const ops = eventToOps(
-    "session.totally-new-event",
-    { sessionID: "s1" },
-    STATE,
-  );
-  assertEquals(ops, []);
-});
-
-test("eventToOps: missing sessionID → no selfHeal prefix on body", () => {
-  // session.idle still emits its body but selfHealOps prepends nothing
-  // when sessionID is absent. The single body op survives.
-  const ops = eventToOps("session.idle", {}, STATE);
-  assertEquals(ops.length, 1);
-  assertEquals(findSet(ops, "@pane_status"), "idle");
-});
-
-// Sanity: stripTimestamps usage is exercised in at least one place to keep
-// the helper from rotting silently. Same body as session.created but asserts
-// the structural Op set after stripping.
-test("eventToOps: session.created structural op set (timestamps stripped)", () => {
-  const ops = eventToOps("session.created", { sessionID: "s1" }, STATE);
-  const stripped = stripTimestamps(ops);
+test("status: a permission request waits, also while other tools run", () => {
+  const messages = [user("go"), tool("read", "running")];
   assertEquals(
-    stripped.some((o) => o.kind === "set" && o.key === "@pane_agent"),
-    true,
+    state({ sessions: [session({ running: true, permissions: 1, messages })] }),
+    ["waiting", "permission"],
   );
+});
+
+test("status: a question waits although the session is still running", () => {
+  assertEquals(state({ sessions: [session({ running: true, forms: 1 })] }), [
+    "waiting",
+    "question",
+  ]);
+  assertEquals(state({ sessionId: undefined, sessions: [], globalForms: 1 }), [
+    "waiting",
+    "question",
+  ]);
+});
+
+test("status: a subagent's request and work count for the parent", () => {
+  const parent = session({ messages: [user("go"), idle("succeeded")] });
+  assertEquals(state({ sessions: [parent, session({ permissions: 1 })] }), [
+    "waiting",
+    "permission",
+  ]);
+  assertEquals(state({ sessions: [parent, session({ running: true })] }), [
+    "running",
+    undefined,
+  ]);
+});
+
+test("status: a failed turn stays an error until the next prompt", () => {
+  const failed = [user("go"), idle("failed", "model not found")];
+  const error = ["error", "model not found"];
+  assertEquals(state({ sessions: [session({ messages: failed })] }), error);
   assertEquals(
-    stripped.some((o) =>
-      o.kind === "set" && o.key === "@pane_status" && o.value === "idle"
-    ),
-    true,
-  );
-});
-// === Phase B.1: fixture-based op-array baselines ===
-// Locked-in current behavior so Phase B.2 (import-substitution)
-// and Phase C (transition-builder migration) can prove bit-
-// identical Op[] output. Generated from capture-opencode-fixtures.ts.
-// Identifiers are b1-prefixed to avoid collision with existing helpers.
-
-const B1_TS_KEYS = new Set(["@pane_started_at", "@pane_last_activity_at"]);
-
-function b1Normalize(ops: Op[]): Op[] {
-  return ops.map((op) =>
-    op.kind === "set" && B1_TS_KEYS.has(op.key)
-      ? { kind: "set" as const, key: op.key, value: "<NORMALIZED>" }
-      : op
-  );
-}
-
-const b1State: PaneState = { status: "", currentTool: "" };
-
-test("Phase B.1 fixture: session.created", () => {
-  const ops = b1Normalize(
-    eventToOps("session.created", {
-      type: "session.created",
-      properties: { sessionID: "test-sid", info: { directory: "/repo" } },
-    }, b1State),
-  );
-  assertEquals(ops, [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: "test-sid" },
-    { kind: "set", key: "@pane_cwd", value: "/repo" },
-    { kind: "set", key: "@pane_status", value: "idle" },
-    { kind: "set", key: "@pane_started_at", value: "<NORMALIZED>" },
-    { kind: "set", key: "@pane_last_activity_at", value: "<NORMALIZED>" },
-  ]);
-});
-
-test("Phase B.1 fixture: session.idle", () => {
-  const ops = b1Normalize(
-    eventToOps("session.idle", {
-      type: "session.idle",
-      properties: { sessionID: "test-sid" },
-    }, b1State),
-  );
-  assertEquals(ops, [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: "test-sid" },
-    { kind: "set", key: "@pane_status", value: "idle" },
-  ]);
-});
-
-test("Phase B.1 fixture: session.status busy", () => {
-  const ops = b1Normalize(
-    eventToOps("session.status", {
-      type: "session.status",
-      properties: { sessionID: "test-sid", type: "busy" },
-    }, b1State),
-  );
-  assertEquals(ops, [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: "test-sid" },
-    { kind: "set", key: "@pane_status", value: "running" },
-  ]);
-});
-
-test("Phase B.1 fixture: session.error", () => {
-  const ops = b1Normalize(
-    eventToOps("session.error", {
-      type: "session.error",
-      properties: { sessionID: "test-sid", error: "rate-limit" },
-    }, b1State),
-  );
-  assertEquals(ops, [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: "test-sid" },
-    { kind: "set", key: "@pane_status", value: "error" },
-    { kind: "set", key: "@pane_wait_reason", value: "rate-limit" },
-  ]);
-});
-
-test("Phase B.1 fixture: chat.message with prompt", () => {
-  const ops = b1Normalize(
-    eventToOps("chat.message", {
-      sessionID: "test-sid",
-      directory: "/repo",
-      prompt: "do the thing",
-    }, b1State),
-  );
-  assertEquals(ops, [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: "test-sid" },
-    { kind: "set", key: "@pane_cwd", value: "/repo" },
-    { kind: "set", key: "@pane_status", value: "running" },
-    { kind: "set", key: "@pane_started_at", value: "<NORMALIZED>" },
-    { kind: "set", key: "@pane_last_activity_at", value: "<NORMALIZED>" },
-    { kind: "set", key: "@pane_prompt", value: "do the thing" },
-  ]);
-});
-
-test("Phase B.1 fixture: tool.execute.before Bash", () => {
-  const ops = b1Normalize(
-    eventToOps(
-      "tool.execute.before",
-      { sessionID: "test-sid", tool: "Bash" },
-      b1State,
-    ),
-  );
-  assertEquals(ops, [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: "test-sid" },
-    { kind: "set", key: "@pane_current_tool", value: "Bash" },
-  ]);
-});
-
-test("Phase B.1 fixture: tool.execute.after Bash matching", () => {
-  const ops = b1Normalize(
-    eventToOps("tool.execute.after", { sessionID: "test-sid", tool: "Bash" }, {
-      ...b1State,
-      currentTool: "Bash",
+    state({
+      sessions: [
+        session({ messages: [...failed, { type: "model-selected" }] }),
+      ],
     }),
+    error,
   );
-  assertEquals(ops, [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: "test-sid" },
-    { kind: "set", key: "@pane_last_activity_at", value: "<NORMALIZED>" },
-    { kind: "unset", key: "@pane_current_tool" },
-    { kind: "set", key: "@pane_last_tool", value: "Bash" },
-  ]);
-});
-
-test("Phase B.1 fixture: permission.ask", () => {
-  const ops = b1Normalize(
-    eventToOps("permission.ask", { sessionID: "test-sid" }, b1State),
-  );
-  assertEquals(ops, [
-    { kind: "set", key: "@pane_agent", value: "opencode" },
-    { kind: "set", key: "@pane_session_id", value: "test-sid" },
-    { kind: "set", key: "@pane_status", value: "waiting" },
-    { kind: "set", key: "@pane_wait_reason", value: "permission" },
-  ]);
-});
-
-test("Phase B.1 fixture: session.deleted", () => {
-  const ops = b1Normalize(
-    eventToOps("session.deleted", { sessionID: "test-sid" }, b1State),
-  );
-  assertEquals(ops, [
-    { kind: "unset", key: "@pane_agent" },
-    { kind: "unset", key: "@pane_status" },
-    { kind: "unset", key: "@pane_session_id" },
-    { kind: "unset", key: "@pane_started_at" },
-    { kind: "unset", key: "@pane_cwd" },
-    { kind: "unset", key: "@pane_prompt" },
-    { kind: "unset", key: "@pane_wait_reason" },
-    { kind: "unset", key: "@pane_current_tool" },
-    { kind: "unset", key: "@pane_last_tool" },
-    { kind: "unset", key: "@pane_last_activity_at" },
-  ]);
-});
-
-test("vocabDigestFor builds the digest once per session", () => {
-  const cache = new Map<string, string>();
-  let builds = 0;
-  const build = () => `digest ${++builds}`;
-  assertEquals(vocabDigestFor(cache, "s1", undefined, build), "digest 1");
-  assertEquals(vocabDigestFor(cache, "s1", undefined, build), "digest 1");
-  assertEquals(vocabDigestFor(cache, "s2", undefined, build), "digest 2");
-  assertEquals(vocabDigestFor(cache, undefined, undefined, build), "digest 3");
-  assertEquals(vocabDigestFor(cache, undefined, undefined, build), "digest 3");
-  assertEquals(builds, 3);
-});
-
-test("vocabDigestFor does nothing when VOCAB_DIGEST=off", () => {
-  let builds = 0;
   assertEquals(
-    vocabDigestFor(new Map(), "s1", "off", () => `digest ${++builds}`),
-    "",
+    state({ sessions: [session({ messages: [...failed, user("retry")] })] }),
+    ["idle", undefined],
   );
+});
+
+test("status: an interrupted or finished turn is idle", () => {
+  for (const outcome of ["interrupted", "succeeded"]) {
+    assertEquals(
+      state({ sessions: [session({ messages: [user("go"), idle(outcome)] })] }),
+      ["idle", undefined],
+    );
+  }
+});
+
+test("status: another tab shows only when this session has nothing to say", () => {
+  const busy = { busy: true, attention: false };
+  const asking = { busy: true, attention: true };
+  const failed = session({ messages: [user("go"), idle("failed", "boom")] });
+  assertEquals(state({ otherTabs: [busy] }), ["running", undefined]);
+  assertEquals(state({ sessions: [failed], otherTabs: [busy] }), [
+    "error",
+    "boom",
+  ]);
+  assertEquals(
+    state({ sessions: [session({ running: true })], otherTabs: [asking] }),
+    ["waiting", "another tab"],
+  );
+  assertEquals(
+    state({ sessions: [session({ permissions: 1 })], otherTabs: [asking] }),
+    ["waiting", "permission"],
+  );
+});
+
+// --- options ---
+
+test("paneOptions: the home screen is an idle opencode without a session", () => {
+  assertEquals(
+    paneOptions(view({ sessionId: undefined, sessions: [] })),
+    {
+      "@pane_agent": "opencode",
+      "@pane_status": "idle",
+      "@pane_wait_reason": undefined,
+      "@pane_cwd": "/repo",
+    },
+  );
+});
+
+test("paneOptions: prompt, times and tools come from the messages", () => {
+  const options = paneOptions(view({
+    sessions: [
+      session({
+        running: true,
+        messages: [
+          user("first"),
+          tool("bash", "running"),
+          idle("interrupted"),
+          user("second\x1b prompt", 1_700_000_100_000),
+          tool("read", "completed"),
+          tool("edit", "running"),
+        ],
+      }),
+      session({
+        messages: [{
+          type: "assistant",
+          time: { completed: 1_700_000_200_000 },
+        }],
+      }),
+    ],
+  }));
+  assertEquals(options["@pane_session_id"], ID);
+  assertEquals(options["@pane_prompt"], "second prompt");
+  assertEquals(options["@pane_started_at"], "1700000100");
+  assertEquals(options["@pane_last_activity_at"], "1700000200");
+  assertEquals(options["@pane_current_tool"], "edit");
+  assertEquals(options["@pane_last_tool"], "read");
+});
+
+test("paneOptions: a tool cut off in an earlier turn is not current", () => {
+  const messages = [user("a"), tool("bash", "running"), idle("interrupted")];
+  const at = (running: boolean) =>
+    paneOptions(view({
+      sessions: [session({ running, messages: [...messages, user("b")] })],
+    }))["@pane_current_tool"];
+  assertEquals(at(true), undefined);
+  assertEquals(at(false), undefined);
+});
+
+test("paneOptions: a session id outside the allowlist is not written", () => {
+  const options = paneOptions(view({ sessionId: "../x" }));
+  assertEquals(options["@pane_session_id"], undefined);
+  assertEquals(options["@pane_status"], "idle");
+});
+
+// --- diffOps ---
+
+test("diffOps: the first write covers every key, later ones the changes", () => {
+  const first = { "@pane_status": "error", "@pane_wait_reason": "boom" };
+  assertEquals(
+    diffOps(undefined, first).map((op) => op.key),
+    [...ALL_PANE_OPTIONS_FOR_OPENCODE],
+  );
+  assertEquals(diffOps(first, { ...first }), []);
+  assertEquals(diffOps(first, { "@pane_status": "idle" }), [
+    { kind: "set", key: "@pane_status", value: "idle" },
+    { kind: "unset", key: "@pane_wait_reason" },
+  ]);
+});
+
+// --- runClients ---
+
+const BEFORE = "Fri Jan  1 09:46:00 2027";
+const AFTER = "Fri Jan  1 09:48:00 2027";
+const createdMs = Date.parse("Fri Jan  1 09:47:00 2027");
+
+function clients(
+  agent: string | undefined,
+  rows: readonly [started: string, args: string][],
+): number[] {
+  const ps = rows.map(([at, args], i) => `  ${i} ttys001  ${at}     ${args}`);
+  return runClients(ps.join("\n"), { id: ID, agent, createdMs })
+    .map((client) => client.pid);
+}
+
+test("runClients: finds `opencode run`, not the TUI, server or wrappers", () => {
+  assertEquals(
+    clients(undefined, [
+      [BEFORE, "opencode run fix it"],
+      [BEFORE, "/nix/store/x/bin/.opencode-wrapped --print-logs run fix it"],
+      [BEFORE, "opencode --log-level debug run fix it"],
+      [BEFORE, "opencode run explain the --agent flag"],
+      [BEFORE, "opencode acp"],
+      [BEFORE, "opencode"],
+      [BEFORE, "/nix/store/x/bin/.opencode-wrapped serve --service"],
+      [BEFORE, "timeout 15 opencode run fix it"],
+    ]),
+    [0, 1, 2, 3, 4],
+  );
+});
+
+test("runClients: a session with an agent needs a client that names it", () => {
+  assertEquals(
+    clients("build", [
+      [BEFORE, "opencode run --agent build a"],
+      [BEFORE, "opencode run about --agent x --agent=build"],
+      [AFTER, "opencode run --agent build a session of its own"],
+      [BEFORE, "opencode run c"],
+      [AFTER, `opencode run -s ${ID} go on`],
+      [AFTER, `opencode run --session=${ID} go on`],
+      [AFTER, "opencode run --agent build -c go on"],
+      [AFTER, "opencode run --continue go on"],
+      [AFTER, "opencode run -s ses_origin --fork go on"],
+    ]),
+    [0, 1, 4, 5, 6, 7, 8],
+  );
+});
+
+test("runClients: tells a client without a terminal", () => {
+  const ps = [
+    `  101 ??       ${BEFORE}     opencode run a`,
+    `  102 ttys001  ${BEFORE}     opencode run b`,
+  ].join("\n");
+  assertEquals(runClients(ps, { id: ID, createdMs }), [
+    { pid: 101, hasTerminal: false },
+    { pid: 102, hasTerminal: true },
+  ]);
+});
+
+// --- vocabDigestFor ---
+
+test("vocabDigestFor builds the digest once per session", async () => {
+  const cache = new Map<string, Promise<string>>();
+  let builds = 0;
+  const build = () => Promise.resolve(`digest ${++builds}`);
+  assertEquals(
+    await Promise.all([
+      vocabDigestFor(cache, "s1", undefined, build),
+      vocabDigestFor(cache, "s1", undefined, build),
+    ]),
+    ["digest 1", "digest 1"],
+  );
+  assertEquals(await vocabDigestFor(cache, "s2", undefined, build), "digest 2");
+  assertEquals(builds, 2);
+});
+
+test("vocabDigestFor does nothing when VOCAB_DIGEST=off", async () => {
+  let builds = 0;
+  const build = () => Promise.resolve(`digest ${++builds}`);
+  assertEquals(await vocabDigestFor(new Map(), "s1", "off", build), "");
   assertEquals(builds, 0);
 });
