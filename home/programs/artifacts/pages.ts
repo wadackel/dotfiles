@@ -57,9 +57,6 @@ export function htmlArtifactHtml(token: string, meta: ArtifactMeta): string {
       version: meta.version,
     },
   });
-  const src = `/a/${
-    encodeURIComponent(meta.id)
-  }/raw/index.html?v=${meta.version}`;
   return `<!doctype html>
 <html lang="ja">
 <head>${HEAD}<link rel="stylesheet" href="/__web/host.css"><title>${
@@ -68,7 +65,7 @@ export function htmlArtifactHtml(token: string, meta: ArtifactMeta): string {
 <body data-page="html">
 <script>window.__ARTIFACT_PAGE__ = ${config};</script>
 <div id="html-shell" class="html-shell">
-  <iframe id="artifact-frame" class="artifact-frame" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" src="${src}" title="${
+  <iframe id="artifact-frame" class="artifact-frame" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" title="${
     escapeHtml(meta.title)
   }"></iframe>
 </div>
@@ -96,7 +93,7 @@ export function sheetArtifactHtml(token: string, meta: ArtifactMeta): string {
     escapeHtml(meta.title)
   }</title></head>
 <body data-page="sheet">
-<script>window.__ARTIFACT_PAGE__ = ${config};</script>
+<script id="artifact-page-config" type="application/json">${config}</script>
 <div id="root"></div>
 <script type="module" src="/__web/sheet.js"></script>
 </body>
@@ -168,12 +165,18 @@ export const RUNTIME_SCRIPT = `(() => {
       set = new Set();
       subscribers.set(key, set);
     }
+    if (set.size === 0 && hasParent) {
+      window.parent.postMessage({ __artifact: "subscribe", key }, "*");
+    }
     set.add(callback);
     return () => {
       const current = subscribers.get(key);
       if (!current) return;
       current.delete(callback);
-      if (current.size === 0) subscribers.delete(key);
+      if (current.size === 0) {
+        subscribers.delete(key);
+        if (hasParent) window.parent.postMessage({ __artifact: "unsubscribe", key }, "*");
+      }
     };
   };
   const Artifact = Object.freeze({
@@ -195,8 +198,10 @@ export const RUNTIME_SCRIPT = `(() => {
 
 export function injectRuntime(html: string): string {
   const tag = `<script data-artifact-runtime>${RUNTIME_SCRIPT}</script>`;
-  const lower = html.toLowerCase();
-  const index = lower.lastIndexOf("</body");
-  if (index === -1) return html + tag;
-  return html.slice(0, index) + tag + html.slice(index);
+  const head = /<head\b[^>]*>/i.exec(html);
+  if (head && head.index !== undefined) {
+    const at = head.index + head[0].length;
+    return html.slice(0, at) + tag + html.slice(at);
+  }
+  return tag + html;
 }

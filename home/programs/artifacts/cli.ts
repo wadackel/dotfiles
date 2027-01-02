@@ -322,9 +322,8 @@ async function main(argv: string[]): Promise<void> {
       }
       const res = await call(
         "GET",
-        `/api/artifacts/${encodeURIComponent(id)}/data/${
-          encodeURIComponent(args[1])
-        }`,
+        `/api/artifacts/${encodeURIComponent(id)}/data/item`,
+        { query: { key: args[1]! } },
       );
       if (!res.ok) await responseError(res);
       console.log(await res.text());
@@ -346,10 +345,9 @@ async function main(argv: string[]): Promise<void> {
       }
       await callJson(
         "PUT",
-        `/api/artifacts/${encodeURIComponent(id)}/data/${
-          encodeURIComponent(key)
-        }`,
+        `/api/artifacts/${encodeURIComponent(id)}/data/item`,
         {
+          query: { key },
           json: { value },
         },
       );
@@ -361,9 +359,8 @@ async function main(argv: string[]): Promise<void> {
       const id = refToId(args[0]!);
       const res = await call(
         "DELETE",
-        `/api/artifacts/${encodeURIComponent(id)}/data/${
-          encodeURIComponent(args[1]!)
-        }`,
+        `/api/artifacts/${encodeURIComponent(id)}/data/item`,
+        { query: { key: args[1]! } },
       );
       if (!res.ok) await responseError(res);
       console.log(`Deleted ${args[1]}`);

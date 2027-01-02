@@ -4,14 +4,13 @@
 
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
+import { isDeepStrictEqual } from "node:util";
 import * as core from "@fortune-sheet/core";
+import JSZip from "jszip";
 
 export class SheetError extends Error {}
 
 const require = createRequire(import.meta.url);
-const { HandleZip } = require(
-  "@corbe30/fortune-excel/dist/ToFortuneSheet/HandleZip.js",
-);
 const { FortuneFile } = require(
   "@corbe30/fortune-excel/dist/ToFortuneSheet/FortuneFile.js",
 );
@@ -32,6 +31,13 @@ export interface Sheet {
 
 export const DEFAULT_ROWS = 84;
 export const DEFAULT_COLS = 60;
+export const MAX_SHEET_ROWS = 5000;
+export const MAX_SHEET_COLS = 256;
+export const MAX_SHEET_COUNT = 50;
+export const MAX_TOTAL_CELLS = 4_000_000;
+const MAX_XLSX_ENTRIES = 4096;
+const MAX_XLSX_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_XLSX_TOTAL_BYTES = 128 * 1024 * 1024;
 const MAX_SHEET_NAME = 31;
 const EPHEMERAL_KEYS = new Set([
   "status",
@@ -224,10 +230,16 @@ function validateRows(input: unknown): unknown[][] {
   if (!Array.isArray(input)) {
     throw new SheetError("Sheet input must be a two-dimensional array");
   }
+  if (input.length > MAX_SHEET_ROWS) {
+    throw new SheetError(`Sheet exceeds ${MAX_SHEET_ROWS} rows`);
+  }
   const rows: unknown[][] = [];
   for (const row of input) {
     if (!Array.isArray(row)) {
       throw new SheetError("Sheet input must be a two-dimensional array");
+    }
+    if (row.length > MAX_SHEET_COLS) {
+      throw new SheetError(`Sheet exceeds ${MAX_SHEET_COLS} columns`);
     }
     rows.push(row.map((cell) => validateCellInput(cell)));
   }
@@ -264,9 +276,16 @@ export function parseInputRows(
     return validateRows(parsed);
   }
   const delimiter = format === "csv" ? "," : "\t";
-  return parseDelimited(input, delimiter).map((row) =>
-    row.map(coerceDelimitedValue)
-  );
+  const parsed = parseDelimited(input, delimiter);
+  if (parsed.length > MAX_SHEET_ROWS) {
+    throw new SheetError(`Sheet exceeds ${MAX_SHEET_ROWS} rows`);
+  }
+  return parsed.map((row) => {
+    if (row.length > MAX_SHEET_COLS) {
+      throw new SheetError(`Sheet exceeds ${MAX_SHEET_COLS} columns`);
+    }
+    return row.map(coerceDelimitedValue);
+  });
 }
 
 function matrixFromRows(
@@ -274,12 +293,26 @@ function matrixFromRows(
   baseRows = 0,
   baseCols = 0,
 ): SheetMatrix {
-  const rowCount = Math.max(DEFAULT_ROWS, baseRows, rows.length + 15);
-  const colCount = Math.max(
-    DEFAULT_COLS,
-    baseCols,
-    ...rows.map((row) => row.length + 5),
+  if (rows.length > MAX_SHEET_ROWS) {
+    throw new SheetError(`Sheet exceeds ${MAX_SHEET_ROWS} rows`);
+  }
+  const rowCount = Math.min(
+    MAX_SHEET_ROWS,
+    Math.max(DEFAULT_ROWS, baseRows, rows.length + 15),
   );
+  const colCount = Math.min(
+    MAX_SHEET_COLS,
+    Math.max(
+      DEFAULT_COLS,
+      baseCols,
+      ...rows.map((row) => row.length + 5),
+    ),
+  );
+  if (
+    colCount > MAX_SHEET_COLS || rows.some((row) => row.length > MAX_SHEET_COLS)
+  ) {
+    throw new SheetError(`Sheet exceeds ${MAX_SHEET_COLS} columns`);
+  }
   const data: SheetMatrix = Array.from(
     { length: rowCount },
     () => Array.from({ length: colCount }, () => null),
@@ -294,11 +327,17 @@ function matrixFromRows(
 
 function normalizeMatrix(input: unknown): SheetMatrix {
   if (!Array.isArray(input)) return matrixFromRows([]);
+  if (input.length > MAX_SHEET_ROWS) {
+    throw new SheetError(`Sheet exceeds ${MAX_SHEET_ROWS} rows`);
+  }
   const rows: (Cell | null)[][] = [];
   let maxCols = DEFAULT_COLS;
   for (const row of input) {
     if (!Array.isArray(row)) {
       throw new SheetError("Sheet data must be a two-dimensional array");
+    }
+    if (row.length > MAX_SHEET_COLS) {
+      throw new SheetError(`Sheet exceeds ${MAX_SHEET_COLS} columns`);
     }
     const cleaned = row.map((cell) => {
       if (cell === null || cell === undefined) return null;
@@ -323,6 +362,9 @@ function normalizeMatrix(input: unknown): SheetMatrix {
 
 function matrixFromCelldata(celldata: unknown): SheetMatrix {
   if (!Array.isArray(celldata)) return matrixFromRows([]);
+  if (celldata.length > MAX_SHEET_ROWS * MAX_SHEET_COLS) {
+    throw new SheetError("Workbook has too many cells");
+  }
   let maxR = 0;
   let maxC = 0;
   for (const entry of celldata) {
@@ -331,8 +373,13 @@ function matrixFromCelldata(celldata: unknown): SheetMatrix {
     if (typeof item.r === "number") maxR = Math.max(maxR, item.r);
     if (typeof item.c === "number") maxC = Math.max(maxC, item.c);
   }
-  const rows = Math.max(DEFAULT_ROWS, maxR + 20);
-  const cols = Math.max(DEFAULT_COLS, maxC + 10);
+  if (maxR >= MAX_SHEET_ROWS || maxC >= MAX_SHEET_COLS) {
+    throw new SheetError(
+      `Sheet cell is outside the supported ${MAX_SHEET_ROWS} x ${MAX_SHEET_COLS} range`,
+    );
+  }
+  const rows = Math.min(MAX_SHEET_ROWS, Math.max(DEFAULT_ROWS, maxR + 20));
+  const cols = Math.min(MAX_SHEET_COLS, Math.max(DEFAULT_COLS, maxC + 10));
   const data: SheetMatrix = Array.from(
     { length: rows },
     () => Array.from({ length: cols }, () => null),
@@ -376,9 +423,13 @@ export function normalizeSheets(input: unknown): Sheet[] {
   if (!Array.isArray(input) || input.length === 0) {
     throw new SheetError("A workbook needs at least one sheet");
   }
+  if (input.length > MAX_SHEET_COUNT) {
+    throw new SheetError(`Workbook exceeds ${MAX_SHEET_COUNT} sheets`);
+  }
   const usedNames = new Set<string>();
   const usedIds = new Set<string>();
   const sheets: Sheet[] = [];
+  let totalCells = 0;
   input.forEach((raw, index) => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       throw new SheetError("Sheet must be an object");
@@ -387,6 +438,10 @@ export function normalizeSheets(input: unknown): Sheet[] {
     const data = source.data !== undefined
       ? normalizeMatrix(source.data)
       : matrixFromCelldata(source.celldata);
+    totalCells += data.length * (data[0]?.length ?? 0);
+    if (totalCells > MAX_TOTAL_CELLS) {
+      throw new SheetError("Workbook is too large");
+    }
     let id = typeof source.id === "string" && source.id.trim()
       ? source.id.trim()
       : sheetId();
@@ -458,7 +513,11 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
   let last = "";
   for (let pass = 0; pass < 10; pass++) {
     try {
-      (core.api as any).calculateFormula(ctx);
+      for (const sheet of ctx.luckysheetfile) {
+        if (!Array.isArray(sheet.data) || sheet.data.length === 0) continue;
+        ctx.currentSheetId = sheet.id;
+        (core.api as any).calculateFormula(ctx, sheet.id);
+      }
     } catch (error) {
       // A malformed formula should not take down the whole host; keep what we have.
       console.warn("artifact host: formula recalculation failed", error);
@@ -482,7 +541,14 @@ export function parseA1(cell: string): { r: number; c: number } {
   for (const ch of match[1]!.toUpperCase()) {
     c = c * 26 + (ch.charCodeAt(0) - 64);
   }
-  return { r: Number(match[2]) - 1, c: c - 1 };
+  const r = Number(match[2]) - 1;
+  const col = c - 1;
+  if (r < 0 || r >= MAX_SHEET_ROWS || col < 0 || col >= MAX_SHEET_COLS) {
+    throw new SheetError(
+      `Cell is outside the supported ${MAX_SHEET_ROWS} x ${MAX_SHEET_COLS} range: ${cell}`,
+    );
+  }
+  return { r, c: col };
 }
 
 export function columnName(index: number): string {
@@ -602,14 +668,24 @@ export function writeSheetRange(
   const rows = validateRows(options.rows);
   const needRows = topLeft.r0 + rows.length;
   const needCols = topLeft.c0 + Math.max(0, ...rows.map((row) => row.length));
+  if (needRows > MAX_SHEET_ROWS) {
+    throw new SheetError(`Sheet exceeds ${MAX_SHEET_ROWS} rows`);
+  }
+  if (needCols > MAX_SHEET_COLS) {
+    throw new SheetError(`Sheet exceeds ${MAX_SHEET_COLS} columns`);
+  }
   if (needRows > sheet.data.length) {
-    for (let r = sheet.data.length; r < needRows + 15; r++) {
+    const targetRows = Math.min(MAX_SHEET_ROWS, needRows + 15);
+    for (let r = sheet.data.length; r < targetRows; r++) {
       sheet.data.push(
         new Array(sheet.data[0]?.length ?? DEFAULT_COLS).fill(null),
       );
     }
   }
-  const width = Math.max(sheet.data[0]?.length ?? DEFAULT_COLS, needCols + 5);
+  const width = Math.min(
+    MAX_SHEET_COLS,
+    Math.max(sheet.data[0]?.length ?? DEFAULT_COLS, needCols + 5),
+  );
   for (const row of sheet.data) {
     while (row.length < width) row.push(null);
   }
@@ -662,20 +738,196 @@ function xlsxWarnings(files: Record<string, unknown>): string[] {
   return warnings;
 }
 
+function xmlUnescape(value: string): string {
+  return value
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&amp;", "&")
+    .replace(
+      /&#x([0-9a-fA-F]+);/g,
+      (_, hex) => String.fromCodePoint(parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)));
+}
+
+function xmlAttrs(text: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  for (const match of text.matchAll(/([A-Za-z_][\w:.-]*)\s*=\s*"([^"]*)"/g)) {
+    attrs[match[1]!] = xmlUnescape(match[2]!);
+  }
+  return attrs;
+}
+
+async function safeUnzipXlsx(
+  bytes: Uint8Array,
+  filename: string,
+): Promise<Record<string, string | ArrayBuffer>> {
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(bytes);
+  } catch (error) {
+    throw new SheetError(
+      `Unable to read XLSX (${filename}): ${(error as Error).message}`,
+    );
+  }
+  const entries = Object.values(zip.files).filter((entry) => !entry.dir);
+  if (entries.length > MAX_XLSX_ENTRIES) {
+    throw new SheetError("XLSX has too many entries");
+  }
+  let total = 0;
+  for (const entry of entries) {
+    const size = Number((entry as any)._data?.uncompressedSize ?? 0);
+    if (size > MAX_XLSX_ENTRY_BYTES) {
+      throw new SheetError("XLSX entry is too large");
+    }
+    total += size;
+    if (total > MAX_XLSX_TOTAL_BYTES) {
+      throw new SheetError("XLSX expands to too much data");
+    }
+  }
+  const files: Record<string, string | ArrayBuffer> = {};
+  try {
+    for (const entry of entries) {
+      const suffix = entry.name.split(".").pop()?.toLowerCase() ?? "";
+      if (
+        ["png", "jpeg", "jpg", "gif", "bmp", "tif", "webp"].includes(suffix)
+      ) {
+        const data = await entry.async("base64");
+        files[entry.name] = `data:image/${suffix};base64,${data}`;
+      } else if (suffix === "emf") {
+        files[entry.name] = await entry.async("arraybuffer");
+      } else {
+        files[entry.name] = await entry.async("string");
+      }
+    }
+  } catch (error) {
+    throw new SheetError(
+      `Unable to read XLSX (${filename}): ${(error as Error).message}`,
+    );
+  }
+  return files;
+}
+
+function resolveWorksheetPaths(
+  files: Record<string, string | ArrayBuffer>,
+): Map<string, string> {
+  const paths = new Map<string, string>();
+  const workbook = files["xl/workbook.xml"];
+  const rels = files["xl/_rels/workbook.xml.rels"];
+  if (typeof workbook !== "string" || typeof rels !== "string") return paths;
+  const relMap = new Map<string, string>();
+  for (const match of rels.matchAll(/<Relationship\b[^>]*>/g)) {
+    const attrs = xmlAttrs(match[0]);
+    if (attrs.Id && attrs.Target) {
+      let target = attrs.Target.replace(/^\/+/, "");
+      if (!target.startsWith("xl/")) target = `xl/${target}`;
+      relMap.set(attrs.Id, target);
+    }
+  }
+  for (const match of workbook.matchAll(/<sheet\b[^>]*>/g)) {
+    const attrs = xmlAttrs(match[0]);
+    const name = attrs.name;
+    const rid = attrs["r:id"] ?? attrs.id;
+    if (!name || !rid) continue;
+    const target = relMap.get(rid);
+    if (target) paths.set(name, target);
+  }
+  return paths;
+}
+
+function applyXlsxCellTypes(
+  files: Record<string, string | ArrayBuffer>,
+  sheets: Sheet[],
+): void {
+  const sheetPaths = resolveWorksheetPaths(files);
+  for (const sheet of sheets) {
+    const path = sheetPaths.get(sheet.name);
+    if (!path) continue;
+    const xml = files[path];
+    if (typeof xml !== "string") continue;
+    for (
+      const match of xml.matchAll(
+        /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g,
+      )
+    ) {
+      const attrs = xmlAttrs(match[1] ?? "");
+      const ref = attrs.r;
+      if (!ref) continue;
+      let pos: { r: number; c: number };
+      try {
+        pos = parseA1(ref);
+      } catch {
+        continue;
+      }
+      const cell = sheet.data[pos.r]?.[pos.c];
+      if (!cell) continue;
+      const inner = match[2] ?? "";
+      const valueMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(inner);
+      const raw = valueMatch ? xmlUnescape(valueMatch[1]!) : undefined;
+      const t = attrs.t;
+      if (t === "b") {
+        if (raw !== undefined) {
+          const bool = raw.trim() === "1" ||
+            raw.trim().toLowerCase() === "true";
+          cell.v = bool;
+          cell.m = bool ? "TRUE" : "FALSE";
+          cell.ct = {
+            ...(cell.ct ?? {}),
+            fa: cell.ct?.fa ?? "General",
+            t: "b",
+          };
+        }
+      } else if (t === undefined || t === "n") {
+        if (raw !== undefined && raw !== "") {
+          const value = Number(raw);
+          if (Number.isFinite(value)) {
+            cell.v = value;
+            if (cell.m === undefined || cell.m === raw) cell.m = raw;
+            cell.ct = {
+              ...(cell.ct ?? {}),
+              fa: cell.ct?.fa ?? "General",
+              t: "n",
+            };
+          }
+        }
+      } else if (t === "s") {
+        // FortuneFile already resolved shared strings into text and (for rich text) ct.s.
+        if (typeof cell.v === "string" && cell.m === undefined) cell.m = cell.v;
+        if (cell.ct === undefined && typeof cell.v === "string") {
+          cell.ct = { fa: "General", t: "s" };
+        }
+      } else if (t === "str") {
+        if (raw !== undefined) {
+          cell.v = raw;
+          if (cell.m === undefined) cell.m = raw;
+          cell.ct = {
+            ...(cell.ct ?? {}),
+            fa: cell.ct?.fa ?? "General",
+            t: "s",
+          };
+        }
+      } else if (t === "inlineStr") {
+        if (cell.v === undefined) {
+          const texts = [...inner.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)]
+            .map((item) => xmlUnescape(item[1]!));
+          if (texts.length > 0) {
+            const text = texts.join("");
+            cell.v = text;
+            cell.m = text;
+          }
+        }
+      }
+    }
+  }
+}
+
 async function importXlsx(
   bytes: Uint8Array,
   filename: string,
 ): Promise<{ sheets: Sheet[]; warnings: string[] }> {
-  const file = new File([bytes as any], filename, {
-    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  });
-  let zip: any;
-  try {
-    zip = new HandleZip(file);
-  } catch (error) {
-    throw new SheetError(`Unable to read XLSX: ${(error as Error).message}`);
-  }
-  const files = await zip.unzipFile();
+  const files = await safeUnzipXlsx(bytes, filename);
   const warnings = xlsxWarnings(files);
   let parsed: any;
   try {
@@ -683,12 +935,15 @@ async function importXlsx(
     fortuneFile.Parse();
     parsed = fortuneFile.serialize();
   } catch (error) {
-    throw new SheetError(`Unable to parse XLSX: ${(error as Error).message}`);
+    throw new SheetError(
+      `Unable to parse XLSX (${filename}): ${(error as Error).message}`,
+    );
   }
   if (!parsed || !Array.isArray(parsed.sheets) || parsed.sheets.length === 0) {
     throw new SheetError("XLSX contained no worksheets");
   }
   const sheets = normalizeSheets(parsed.sheets);
+  applyXlsxCellTypes(files, sheets);
   return { sheets: recalculateSheets(sheets), warnings };
 }
 
@@ -795,6 +1050,78 @@ export function addSheet(sheets: Sheet[], name: string): Sheet[] {
   return reconcileSheetOrder([...sheets, sheet]);
 }
 
+function renameFormulaRefs(formula: string, from: string, to: string): string {
+  const quotedFrom = `'${from.replaceAll("'", "''")}'`;
+  const quotedTo = `'${to.replaceAll("'", "''")}'`;
+  const fromLower = from.toLowerCase();
+  let out = "";
+  let i = 0;
+  while (i < formula.length) {
+    const ch = formula[i]!;
+    if (ch === '"') {
+      out += ch;
+      i += 1;
+      while (i < formula.length) {
+        const cur = formula[i]!;
+        out += cur;
+        i += 1;
+        if (cur === '"') {
+          if (formula[i] === '"') {
+            out += '"';
+            i += 1;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      let raw = "";
+      while (j < formula.length) {
+        if (formula[j] === "'") {
+          if (formula[j + 1] === "'") {
+            raw += "'";
+            j += 2;
+            continue;
+          }
+          break;
+        }
+        raw += formula[j];
+        j += 1;
+      }
+      const closing = j < formula.length && formula[j] === "'";
+      if (
+        closing && formula[j + 1] === "!" && raw.toLowerCase() === fromLower
+      ) {
+        out += `${quotedTo}!`;
+        i = j + 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (
+      formula.substring(i, i + from.length).toLowerCase() ===
+        fromLower && formula[i + from.length] === "!"
+    ) {
+      const prev = i > 0 ? formula[i - 1]! : "";
+      const validPrev = !/[A-Za-z0-9_'.]/.test(prev);
+      const isSimple = /^[A-Za-z_][A-Za-z0-9_]*$/.test(from);
+      if (validPrev && isSimple) {
+        out += `${to}!`;
+        i += from.length + 1;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 export function renameSheet(
   sheets: Sheet[],
   from: string,
@@ -815,7 +1142,16 @@ export function renameSheet(
     throw new SheetError(`Sheet already exists: ${clean}`);
   }
   sheet.name = clean;
-  return sheets;
+  for (const item of sheets) {
+    for (const row of item.data) {
+      for (const cell of row) {
+        if (cell && typeof cell.f === "string") {
+          cell.f = renameFormulaRefs(cell.f, from, clean);
+        }
+      }
+    }
+  }
+  return recalculateSheets(sheets);
 }
 
 export function removeSheet(sheets: Sheet[], name: string): Sheet[] {
@@ -849,4 +1185,106 @@ export function duplicateSheet(
   copy.name = target;
   copy.order = sheets.length;
   return reconcileSheetOrder([...sheets, copy]);
+}
+
+function comparableSheet(sheet: Sheet): Record<string, any> {
+  const { data: _data, ...rest } = sheet;
+  return rest;
+}
+
+function mergeSheetData(
+  base: Sheet,
+  incoming: Sheet,
+  current: Sheet,
+): SheetMatrix {
+  const rowCount = Math.max(
+    base.data.length,
+    incoming.data.length,
+    current.data.length,
+  );
+  const colCount = Math.max(
+    base.data[0]?.length ?? 0,
+    incoming.data[0]?.length ?? 0,
+    current.data[0]?.length ?? 0,
+  );
+  const data: SheetMatrix = [];
+  for (let r = 0; r < rowCount; r++) {
+    const row: (Cell | null)[] = new Array(colCount).fill(null);
+    for (let c = 0; c < colCount; c++) {
+      const b = base.data[r]?.[c] ?? null;
+      const i = incoming.data[r]?.[c] ?? null;
+      const cur = current.data[r]?.[c] ?? null;
+      const incomingChanged = !isDeepStrictEqual(i, b);
+      row[c] = incomingChanged ? i : cur;
+    }
+    data.push(row);
+  }
+  return data;
+}
+
+function mergeSheet(base: Sheet, incoming: Sheet, current: Sheet): Sheet {
+  const merged: Sheet = { ...incoming };
+  const keys = new Set([
+    ...Object.keys(base),
+    ...Object.keys(incoming),
+    ...Object.keys(current),
+  ]);
+  for (const key of keys) {
+    if (key === "data") continue;
+    const incomingChanged = !isDeepStrictEqual(incoming[key], base[key]);
+    merged[key] = incomingChanged ? incoming[key] : current[key];
+  }
+  merged.data = mergeSheetData(base, incoming, current);
+  return merged;
+}
+
+/** Merges a browser snapshot into a workbook that changed since that snapshot was loaded. */
+export function mergeWorkbooks(
+  baseInput: unknown,
+  incomingInput: unknown,
+  currentInput: unknown,
+): Sheet[] {
+  const base = normalizeSheets(baseInput);
+  const incoming = normalizeSheets(incomingInput);
+  const current = normalizeSheets(currentInput);
+  const baseById = new Map(base.map((sheet) => [sheet.id, sheet]));
+  const currentById = new Map(current.map((sheet) => [sheet.id, sheet]));
+  const result: Sheet[] = [];
+  const seen = new Set<string>();
+  for (const inc of incoming) {
+    seen.add(inc.id);
+    const b = baseById.get(inc.id);
+    const cur = currentById.get(inc.id);
+    if (cur) {
+      if (b) result.push(mergeSheet(b, inc, cur));
+      else result.push(inc);
+      continue;
+    }
+    if (!b) {
+      result.push(inc);
+      continue;
+    }
+    const localChanged = !isDeepStrictEqual(
+      comparableSheet(inc),
+      comparableSheet(b),
+    ) || !isDeepStrictEqual(inc.data, b.data);
+    if (localChanged) result.push(inc);
+  }
+  for (const cur of current) {
+    if (seen.has(cur.id)) continue;
+    const b = baseById.get(cur.id);
+    if (!b) {
+      result.push(cur);
+      continue;
+    }
+    const remoteChanged = !isDeepStrictEqual(
+      comparableSheet(cur),
+      comparableSheet(b),
+    ) || !isDeepStrictEqual(cur.data, b.data);
+    if (remoteChanged) result.push(cur);
+  }
+  result.forEach((sheet, index) => {
+    sheet.order = index;
+  });
+  return result;
 }

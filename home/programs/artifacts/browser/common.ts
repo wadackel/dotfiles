@@ -34,6 +34,7 @@ export type HostEvent =
     value?: unknown;
     deleted?: boolean;
     clear?: boolean;
+    clientId?: string;
   }
   | {
     type: "sheet";
@@ -43,6 +44,10 @@ export type HostEvent =
   };
 
 export function pageConfig(): PageConfig {
+  const embedded = document.getElementById("artifact-page-config");
+  if (embedded?.textContent) {
+    return JSON.parse(embedded.textContent) as PageConfig;
+  }
   const config = window.__ARTIFACT_PAGE__;
   if (!config) throw new Error("Missing page configuration");
   return config;

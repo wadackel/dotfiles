@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -173,8 +174,9 @@ function fileUploads(
 
 describe("HTML artifacts and data API", () => {
   test("publishes, serves sandboxed pages, updates in place, and keeps data", async () => {
-    const { host } = await setup();
+    const { host, dir } = await setup();
     const stream = await eventsFor(host);
+    expect(statSync(`${dir}/token`).mode & 0o777).toBe(0o600);
 
     const unauthorized = await fetch(`${host.url}/api/artifacts`);
     expect(unauthorized.status).toBe(401);
@@ -210,7 +212,8 @@ describe("HTML artifacts and data API", () => {
     expect(pageHtml).toContain(
       'sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"',
     );
-    expect(pageHtml).toContain(`/a/${created.id}/raw/index.html?v=1`);
+    expect(pageHtml).toContain('"version":1');
+    expect(pageHtml).not.toContain('src="/a/');
 
     const raw = await fetch(`${host.url}/a/${created.id}/raw/index.html`);
     expect(raw.status).toBe(200);
@@ -234,7 +237,7 @@ describe("HTML artifacts and data API", () => {
     expect([400, 404]).toContain(traversal.status);
 
     // Data set/get/list/delete/clear and SSE events.
-    await apiJson(host, `/api/artifacts/${created.id}/data/feedback`, {
+    await apiJson(host, `/api/artifacts/${created.id}/data/item?key=feedback`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ value: { pick: "B", memo: "ok" } }),
@@ -247,7 +250,7 @@ describe("HTML artifacts and data API", () => {
     expect(data).toEqual({ feedback: { pick: "B", memo: "ok" } });
     const single = await api(
       host,
-      `/api/artifacts/${created.id}/data/feedback`,
+      `/api/artifacts/${created.id}/data/item?key=feedback`,
     );
     expect(await single.json()).toEqual({ pick: "B", memo: "ok" });
 
@@ -277,7 +280,7 @@ describe("HTML artifacts and data API", () => {
     // Delete data and clear.
     const deleteKey = await api(
       host,
-      `/api/artifacts/${created.id}/data/feedback`,
+      `/api/artifacts/${created.id}/data/item?key=feedback`,
       { method: "DELETE" },
     );
     expect(deleteKey.status).toBe(204);
@@ -291,7 +294,7 @@ describe("HTML artifacts and data API", () => {
     expect(await apiJson(host, `/api/artifacts/${created.id}/data`)).toEqual(
       {},
     );
-    await apiJson(host, `/api/artifacts/${created.id}/data/a`, {
+    await apiJson(host, `/api/artifacts/${created.id}/data/item?key=a`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ value: 1 }),
@@ -331,6 +334,64 @@ describe("HTML artifacts and data API", () => {
     expect((await api(host, `/api/artifacts/${created.id}`)).status).toBe(404);
     expect(await apiJson(host, "/api/artifacts")).toEqual([]);
   });
+
+  test("rejects unknown hosts, malformed URLs, and dangerous data keys", async () => {
+    const { host } = await setup();
+    const forbidden = await fetch(`${host.url}/`, {
+      headers: { Host: "evil.example" },
+    });
+    expect(forbidden.status).toBe(403);
+    const malformed = await fetch(`${host.url}/%E0%A4%A`);
+    expect(malformed.status).toBe(400);
+    const badApi = await fetch(`${host.url}/api/artifacts/%E0%A4%A`, {
+      headers: authHeaders(host.store.token),
+    });
+    expect(badApi.status).toBe(400);
+
+    const created = await apiJson(host, "/api/artifacts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Keys",
+        files: fileUploads({ "index.html": "<!doctype html><p>keys" }),
+      }),
+    });
+    const id = created.id;
+    const setKey = (key: string, value: unknown) =>
+      apiJson(
+        host,
+        `/api/artifacts/${id}/data/item?key=${encodeURIComponent(key)}`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ value }),
+        },
+      );
+    await setKey(".", { dot: true });
+    await setKey("..", { dots: true });
+    await setKey("keep", 1);
+    expect(await apiJson(host, `/api/artifacts/${id}/data`)).toEqual({
+      ".": { dot: true },
+      "..": { dots: true },
+      keep: 1,
+    });
+    const delDot = await api(host, `/api/artifacts/${id}/data/item?key=.`, {
+      method: "DELETE",
+    });
+    expect(delDot.status).toBe(204);
+    expect(await apiJson(host, `/api/artifacts/${id}/data`)).toEqual({
+      "..": { dots: true },
+      keep: 1,
+    });
+    const delDots = await api(host, `/api/artifacts/${id}/data/item?key=..`, {
+      method: "DELETE",
+    });
+    expect(delDots.status).toBe(204);
+    expect((await api(host, `/api/artifacts/${id}`)).status).toBe(200);
+    expect(await apiJson(host, `/api/artifacts/${id}/data`)).toEqual({
+      keep: 1,
+    });
+  });
 });
 
 describe("sheet API", () => {
@@ -353,7 +414,13 @@ describe("sheet API", () => {
     expect(created.url).toBe(`https://artifacts.test/a/${created.id}/`);
 
     const page = await fetch(`${host.url}/a/${created.id}/`);
-    expect(await page.text()).toContain("/__web/sheet.js");
+    expect(page.headers.get("content-security-policy")).toContain(
+      "script-src 'self'",
+    );
+    const pageBody = await page.text();
+    expect(pageBody).toContain("/__web/sheet.js");
+    expect(pageBody).toContain('id="artifact-page-config"');
+    expect(pageBody).not.toContain("window.__ARTIFACT_PAGE__");
 
     const workbook = await apiJson(host, `/api/artifacts/${created.id}/sheet`);
     expect(workbook.sheets[0].name).toBe("tasks");
@@ -472,10 +539,100 @@ describe("sheet API", () => {
         `/api/artifacts/${created.id}/sheet/read?format=json&sheet=missing`,
       )).status,
     ).toBe(400);
+    const broken = await api(
+      host,
+      `/api/artifacts/${created.id}/sheet/import?filename=broken.xlsx`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: "not a zip file",
+      },
+    );
+    expect(broken.status).toBe(400);
+    const hugeRange = await api(
+      host,
+      `/api/artifacts/${created.id}/sheet/read?format=json&range=A1:XFD1048576`,
+    );
+    expect(hugeRange.status).toBe(400);
     const removed = await api(host, `/api/artifacts/${created.id}`, {
       method: "DELETE",
     });
     expect(removed.status).toBe(204);
+  });
+
+  test("merges concurrent browser and CLI edits without losing other cells", async () => {
+    const { host } = await setup();
+    const createdRes = await api(
+      host,
+      "/api/sheets?title=Merge&filename=m.csv",
+      {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: "a,b\n,\n",
+      },
+    );
+    const created = (await createdRes.json()) as any;
+    const id = created.id;
+    const loaded = await apiJson(host, `/api/artifacts/${id}/sheet`);
+    const baseVersion = loaded.version as number;
+    const baseSheets = structuredClone(loaded.sheets);
+
+    await apiJson(
+      host,
+      `/api/artifacts/${id}/sheet/write?range=B1&format=json&sheet=m`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify([["CLI"]]),
+      },
+    );
+    const edited = structuredClone(baseSheets);
+    edited[0].data[0][0] = {
+      v: "browser",
+      m: "browser",
+      ct: { fa: "General", t: "s" },
+    };
+    const putRes = await api(host, `/api/artifacts/${id}/sheet`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sheets: edited,
+        clientId: "client-1",
+        baseVersion,
+        baseSheets,
+      }),
+    });
+    const put = (await putRes.json()) as any;
+    expect(put.merged).toBe(true);
+    const final = await apiJson(
+      host,
+      `/api/artifacts/${id}/sheet/read?format=json&sheet=m&range=A1:B1`,
+    );
+    expect(final.sheets[0].values).toEqual([["browser", "CLI"]]);
+
+    const write = (range: string, value: string) =>
+      apiJson(
+        host,
+        `/api/artifacts/${id}/sheet/write?range=${range}&format=json&sheet=m`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify([[value]]),
+        },
+      );
+    const [w1, w2] = await Promise.all([
+      write("A2", "one"),
+      write("C2", "three"),
+    ]);
+    expect(w1.changed && w2.changed).toBe(true);
+    const after = await apiJson(
+      host,
+      `/api/artifacts/${id}/sheet/read?format=json&sheet=m&range=A1:C2`,
+    );
+    expect(after.sheets[0].values).toEqual([
+      ["browser", "CLI", null],
+      ["one", null, "three"],
+    ]);
   });
 });
 

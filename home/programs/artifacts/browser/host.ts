@@ -123,12 +123,24 @@ function initLibrary(token: string): void {
     window.clearTimeout(reloadTimer);
     reloadTimer = window.setTimeout(() => void load(), 80);
   };
+  let hadDisconnect = false;
   subscribeEvents(
     token,
     (event: HostEvent) => {
-      if (event.type.startsWith("artifact.")) reloadSoon();
+      if (
+        event.type.startsWith("artifact.") || event.type === "sheet" ||
+        event.type === "data"
+      ) reloadSoon();
     },
-    (connected) => setStatus(status, connected),
+    (connected) => {
+      setStatus(status, connected);
+      if (!connected) {
+        hadDisconnect = true;
+      } else if (hadDisconnect) {
+        hadDisconnect = false;
+        void load();
+      }
+    },
   );
   void load();
 }
@@ -139,11 +151,15 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
     | null;
   const status = document.getElementById("connection-status");
   if (!iframe) return;
+  const clientId = globalThis.crypto?.randomUUID?.() ??
+    `client-${Math.random().toString(36).slice(2)}`;
   let loadedVersion = artifact.version;
   let hadDisconnect = false;
+  const subscribedKeys = new Set<string>();
 
   const loadVersion = (version: number) => {
     loadedVersion = version;
+    subscribedKeys.clear();
     iframe.src = `/a/${
       encodeURIComponent(artifact.id)
     }/raw/index.html?v=${version}`;
@@ -161,6 +177,29 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
     }
   };
 
+  const resyncData = async () => {
+    if (subscribedKeys.size === 0) return;
+    try {
+      const res = await api(
+        token,
+        `/api/artifacts/${encodeURIComponent(artifact.id)}/data`,
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as Record<string, unknown>;
+      for (const key of subscribedKeys) {
+        const present = Object.hasOwn(data, key);
+        iframe.contentWindow?.postMessage({
+          __artifact: "change",
+          key,
+          value: present ? data[key] : undefined,
+          deleted: !present,
+        }, "*");
+      }
+    } catch {
+      // Reconnection retries later.
+    }
+  };
+
   const reply = (id: number, ok: boolean, result?: unknown, error?: string) => {
     iframe.contentWindow?.postMessage({
       __artifact: "response",
@@ -174,9 +213,18 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
   window.addEventListener("message", (event) => {
     if (event.source !== iframe.contentWindow) return;
     const message = event.data;
+    if (!message || typeof message !== "object") return;
+    if (message.__artifact === "subscribe" && typeof message.key === "string") {
+      subscribedKeys.add(message.key);
+      return;
+    }
     if (
-      !message || typeof message !== "object" || message.__artifact !== "call"
-    ) return;
+      message.__artifact === "unsubscribe" && typeof message.key === "string"
+    ) {
+      subscribedKeys.delete(message.key);
+      return;
+    }
+    if (message.__artifact !== "call") return;
     const id = message.id;
     if (typeof id !== "number" || typeof message.method !== "string") return;
     const args: unknown[] = Array.isArray(message.args) ? message.args : [];
@@ -190,7 +238,7 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
           }
           const res = await api(
             token,
-            `${base}/data/${encodeURIComponent(key)}`,
+            `${base}/data/item?key=${encodeURIComponent(key)}`,
           );
           if (res.status === 404) return undefined;
           if (!res.ok) throw new Error(`data.get failed (${res.status})`);
@@ -209,11 +257,11 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
           }
           const res = await api(
             token,
-            `${base}/data/${encodeURIComponent(key)}`,
+            `${base}/data/item?key=${encodeURIComponent(key)}`,
             {
               method: "PUT",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ value }),
+              body: JSON.stringify({ value, clientId }),
             },
           );
           if (!res.ok) throw new Error(`data.set failed (${res.status})`);
@@ -226,7 +274,7 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
           }
           const res = await api(
             token,
-            `${base}/data/${encodeURIComponent(key)}`,
+            `${base}/data/item?key=${encodeURIComponent(key)}`,
             { method: "DELETE" },
           );
           if (res.status === 404) return null;
@@ -262,6 +310,7 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
         return;
       }
       if (event.type === "data" && event.artifactId === artifact.id) {
+        if (event.clientId === clientId) return;
         if (event.clear) {
           iframe.contentWindow?.postMessage({
             __artifact: "change",
@@ -283,18 +332,24 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
         return;
       }
       if (event.type === "artifact.deleted" && event.id === artifact.id) {
-        iframe.src = "/";
+        window.location.assign("/");
       }
     },
     (connected) => {
       setStatus(status, connected);
-      if (!connected) hadDisconnect = true;
-      else if (hadDisconnect) {
+      if (!connected) {
+        hadDisconnect = true;
+      } else if (hadDisconnect) {
         hadDisconnect = false;
-        void syncVersion();
+        void (async () => {
+          await syncVersion();
+          await resyncData();
+        })();
       }
     },
   );
+
+  loadVersion(artifact.version);
 
   let syncTimer: number | undefined;
   window.addEventListener("focus", () => {

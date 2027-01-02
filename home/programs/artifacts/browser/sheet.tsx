@@ -19,6 +19,9 @@ import {
   pageConfig,
   subscribeEvents,
 } from "./common.ts";
+import { installHtmlSanitizer } from "./sanitize.ts";
+
+installHtmlSanitizer();
 
 type Cell = Record<string, any>;
 type SheetData = (Cell | null)[][];
@@ -68,8 +71,9 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
   const { token } = config;
   const artifact = config.artifact;
   const clientId = useMemo(
-    () => (globalThis.crypto?.randomUUID?.() ??
-      `client-${Math.random().toString(36).slice(2)}`),
+    () =>
+      globalThis.crypto?.randomUUID?.() ??
+        `client-${Math.random().toString(36).slice(2)}`,
     [],
   );
   const [sheets, setSheets] = useState<Sheet[] | null>(null);
@@ -84,12 +88,21 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
 
   const versionRef = useRef(artifact.version);
   const mountedRef = useRef(true);
+  const baseRef = useRef<{ version: number; sheets: Sheet[] } | null>(null);
   const pendingRef = useRef<Sheet[] | null>(null);
+  const importingRef = useRef(false);
   const saveTimerRef = useRef<number | undefined>(undefined);
   const savingRef = useRef(false);
+  const savePromiseRef = useRef<Promise<void> | null>(null);
   const flushRef = useRef<() => Promise<void>>(async () => {});
+  const loadRef = useRef<() => Promise<void>>(async () => {});
   const workbookRef = useRef<WorkbookInstance | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const clearPending = () => {
+    window.clearTimeout(saveTimerRef.current);
+    pendingRef.current = null;
+  };
 
   const load = useCallback(async () => {
     try {
@@ -100,47 +113,102 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
         `/api/artifacts/${encodeURIComponent(artifact.id)}/sheet`,
       );
       if (!mountedRef.current) return;
+      clearPending();
       versionRef.current = data.version;
+      baseRef.current = {
+        version: data.version,
+        sheets: structuredClone(data.sheets),
+      };
       setSheets(data.sheets);
       setReloadKey((key) => key + 1);
       setLoadError(null);
+      setSaveError(null);
       if (data.meta?.title) setTitle(data.meta.title);
     } catch (error) {
       if (!mountedRef.current) return;
       setLoadError((error as Error).message);
     }
   }, [token, artifact.id]);
+  loadRef.current = load;
 
   flushRef.current = async () => {
-    if (savingRef.current) return;
-    const snapshot = pendingRef.current;
-    if (!snapshot) return;
-    pendingRef.current = null;
+    if (savingRef.current) {
+      await savePromiseRef.current;
+      return;
+    }
+    if (!pendingRef.current) return;
     savingRef.current = true;
     setSaving(true);
-    try {
-      const result = await apiJson<{ version: number; changed: boolean }>(
-        token,
-        `/api/artifacts/${encodeURIComponent(artifact.id)}/sheet`,
-        {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ sheets: snapshot, clientId }),
-        },
-      );
-      versionRef.current = result.version;
-      setSaveError(null);
-    } catch (error) {
-      setSaveError((error as Error).message);
-      setNotice("保存できませんでした。再接続後に再度編集してください。");
-    } finally {
-      savingRef.current = false;
-      if (mountedRef.current) setSaving(false);
-      if (pendingRef.current) void flushRef.current();
-    }
+    const run = (async () => {
+      try {
+        for (;;) {
+          const snapshot = pendingRef.current;
+          if (!snapshot) break;
+          pendingRef.current = null;
+          const base = baseRef.current;
+          try {
+            const result = await apiJson<
+              {
+                version: number;
+                changed: boolean;
+                merged?: boolean;
+                sheets?: Sheet[];
+              }
+            >(
+              token,
+              `/api/artifacts/${encodeURIComponent(artifact.id)}/sheet`,
+              {
+                method: "PUT",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  sheets: snapshot,
+                  clientId,
+                  baseVersion: base?.version,
+                  baseSheets: base?.sheets,
+                }),
+              },
+            );
+            versionRef.current = result.version;
+            if (result.merged && Array.isArray(result.sheets)) {
+              baseRef.current = {
+                version: result.version,
+                sheets: structuredClone(result.sheets),
+              };
+              if (mountedRef.current) {
+                setSheets(result.sheets);
+                setReloadKey((key) => key + 1);
+              }
+            } else {
+              baseRef.current = {
+                version: result.version,
+                sheets: structuredClone(snapshot),
+              };
+            }
+            if (mountedRef.current) {
+              setSaveError(null);
+              setNotice(null);
+            }
+          } catch (error) {
+            if (!pendingRef.current) pendingRef.current = snapshot;
+            if (mountedRef.current) {
+              setSaveError((error as Error).message);
+              setNotice("保存できませんでした。接続が戻ると再試行します。");
+            }
+            break;
+          }
+        }
+      } finally {
+        savingRef.current = false;
+        savePromiseRef.current = null;
+        if (mountedRef.current) setSaving(false);
+      }
+    })();
+    savePromiseRef.current = run;
+    await run;
   };
 
   const scheduleSave = useCallback((data: any[]) => {
+    if (importingRef.current) return;
     pendingRef.current = data as Sheet[];
     window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
@@ -148,8 +216,23 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
     }, 300);
   }, []);
 
-  const loadRef = useRef(load);
-  loadRef.current = load;
+  const flushNow = async () => {
+    window.clearTimeout(saveTimerRef.current);
+    for (;;) {
+      if (savingRef.current) {
+        await (savePromiseRef.current ?? Promise.resolve());
+        continue;
+      }
+      if (!pendingRef.current) break;
+      await flushRef.current();
+      if (pendingRef.current) break;
+    }
+    if (pendingRef.current || savingRef.current) {
+      throw new Error(
+        "保存できていない変更があるため書き出せません。再接続後に再試行してください。",
+      );
+    }
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -160,7 +243,9 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
       (event: HostEvent) => {
         if (event.type === "sheet" && event.artifactId === artifact.id) {
           if (
-            event.clientId !== clientId && event.version !== versionRef.current
+            event.clientId !== clientId &&
+            event.version !== versionRef.current &&
+            !pendingRef.current && !savingRef.current
           ) {
             void loadRef.current();
           }
@@ -174,7 +259,9 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
           }
           return;
         }
-        if (event.type === "artifact.deleted" && event.id === artifact.id) {
+        if (
+          event.type === "artifact.deleted" && event.id === artifact.id
+        ) {
           setLoadError("この artifact は削除されました。");
         }
       },
@@ -185,7 +272,11 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
           hadDisconnect = true;
         } else if (hadDisconnect) {
           hadDisconnect = false;
-          void loadRef.current();
+          void (async () => {
+            if (savingRef.current) await savePromiseRef.current;
+            if (pendingRef.current) await flushRef.current();
+            if (!pendingRef.current) await loadRef.current();
+          })();
         }
       },
     );
@@ -196,14 +287,21 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
     };
   }, [token, artifact.id, clientId]);
 
-  const inputSheets = useMemo(() => (sheets ? toFortuneInput(sheets) : []), [
-    sheets,
-  ]);
+  const inputSheets = useMemo(
+    () => (sheets ? toFortuneInput(sheets) : []),
+    [sheets],
+  );
 
   const importFile = async (file: File) => {
+    importingRef.current = true;
     setImporting(true);
     setNotice(null);
     try {
+      window.clearTimeout(saveTimerRef.current);
+      if (savingRef.current) {
+        await (savePromiseRef.current ?? Promise.resolve());
+      }
+      pendingRef.current = null;
       const res = await api(
         token,
         `/api/artifacts/${
@@ -231,13 +329,15 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
         version: number;
         warnings?: string[];
       };
+      pendingRef.current = null;
+      await loadRef.current();
       if (Array.isArray(result.warnings) && result.warnings.length > 0) {
         setNotice(result.warnings.join(" / "));
       }
-      await load();
     } catch (error) {
       setNotice((error as Error).message);
     } finally {
+      importingRef.current = false;
       setImporting(false);
     }
   };
@@ -245,6 +345,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
   const exportSheet = async (format: "xlsx" | "csv" | "tsv") => {
     setNotice(null);
     try {
+      await flushNow();
       let sheetName: string | undefined;
       if (format !== "xlsx") {
         const current = (workbookRef.current as any)?.getSheet?.();

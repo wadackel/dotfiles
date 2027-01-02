@@ -18,6 +18,7 @@ import {
   duplicateSheet,
   exportWorkbook,
   importIntoWorkbook,
+  mergeWorkbooks,
   parseInputRows,
   readSheets,
   removeSheet,
@@ -63,6 +64,7 @@ type HostEvent =
     value?: unknown;
     deleted?: boolean;
     clear?: boolean;
+    clientId?: string;
   }
   | {
     type: "sheet";
@@ -72,7 +74,11 @@ type HostEvent =
   };
 
 const JSON_LIMIT = 16 * 1024 * 1024;
+const UPLOAD_JSON_LIMIT = 150 * 1024 * 1024;
 const UPLOAD_LIMIT = 160 * 1024 * 1024;
+const SHEET_UPLOAD_LIMIT = 64 * 1024 * 1024;
+const SHEET_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'";
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
   const body = Buffer.from(JSON.stringify(value));
@@ -130,8 +136,11 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-async function readJson(req: IncomingMessage): Promise<any> {
-  const buf = await readBody(req, JSON_LIMIT);
+async function readJson(
+  req: IncomingMessage,
+  limit = JSON_LIMIT,
+): Promise<any> {
+  const buf = await readBody(req, limit);
   if (buf.byteLength === 0) return {};
   try {
     return JSON.parse(buf.toString("utf8"));
@@ -166,6 +175,27 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
   const hostname = options.hostname ?? "127.0.0.1";
   const port = options.port ?? 0;
   const sseClients = new Set<ServerResponse>();
+  const locks = new Map<string, Promise<void>>();
+
+  const withLock = async <T>(
+    id: string,
+    fn: () => T | Promise<T>,
+  ): Promise<T> => {
+    const previous = locks.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next = previous.then(() => current);
+    locks.set(id, next);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (locks.get(id) === next) locks.delete(id);
+    }
+  };
 
   const broadcast = (event: HostEvent) => {
     const payload = `data: ${JSON.stringify(event)}\n\n`;
@@ -179,6 +209,20 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
   };
 
   let baseUrl = options.baseUrl?.replace(/\/+$/, "") ?? "";
+
+  const hostAllowed = (req: IncomingMessage): boolean => {
+    const host = (req.headers.host ?? "").toLowerCase();
+    if (!host) return false;
+    if (/^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(host)) return true;
+    if (!baseUrl) return false;
+    try {
+      const publicUrl = new URL(baseUrl);
+      return host === publicUrl.host.toLowerCase() ||
+        host === publicUrl.hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+  };
 
   const requireAuth = (req: IncomingMessage): void => {
     const header = req.headers.authorization ?? "";
@@ -234,19 +278,35 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
     }
     if (sub === "" && method === "PUT") {
       const body = await readJson(req);
-      const result = store.saveSheet(id, body.sheets);
-      if (result.changed) {
-        broadcast({
-          type: "sheet",
-          artifactId: id,
-          version: result.meta.version,
-          clientId: typeof body.clientId === "string" ? body.clientId : null,
-        });
-      }
-      sendJson(res, 200, {
-        version: result.meta.version,
-        changed: result.changed,
+      const result = await withLock(id, () => {
+        const current = store.getSheet(id);
+        let next = body.sheets;
+        let merged = false;
+        if (
+          typeof body.baseVersion === "number" &&
+          body.baseVersion !== current.meta.version &&
+          body.baseSheets !== undefined
+        ) {
+          next = mergeWorkbooks(body.baseSheets, body.sheets, current.sheets);
+          merged = true;
+        }
+        const saved = store.saveSheet(id, next);
+        if (saved.changed) {
+          broadcast({
+            type: "sheet",
+            artifactId: id,
+            version: saved.meta.version,
+            clientId: typeof body.clientId === "string" ? body.clientId : null,
+          });
+        }
+        return {
+          version: saved.meta.version,
+          changed: saved.changed,
+          merged,
+          ...(merged ? { sheets: saved.sheets } : {}),
+        };
       });
+      sendJson(res, 200, result);
       return true;
     }
     if (sub === "read" && method === "GET") {
@@ -273,7 +333,6 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
       return true;
     }
     if (sub === "write" && method === "POST") {
-      const { sheets } = store.getSheet(id);
       const range = url.searchParams.get("range");
       if (!range) throw new ArtifactError("range is required");
       const format = (url.searchParams.get("format") ?? "json") as
@@ -285,88 +344,97 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
       }
       const body = await readBody(req, JSON_LIMIT);
       const rows = parseInputRows(body.toString("utf8"), format);
-      const next = writeSheetRange(sheets, {
-        sheet: url.searchParams.get("sheet") ?? undefined,
-        range,
-        rows,
-      });
-      const result = store.saveSheet(id, next);
-      if (result.changed) {
-        broadcast({
-          type: "sheet",
-          artifactId: id,
-          version: result.meta.version,
-          clientId: null,
+      const sheetName = url.searchParams.get("sheet") ?? undefined;
+      const result = await withLock(id, () => {
+        const { sheets } = store.getSheet(id);
+        const next = writeSheetRange(sheets, {
+          sheet: sheetName,
+          range,
+          rows,
         });
-      }
-      sendJson(res, 200, {
-        version: result.meta.version,
-        changed: result.changed,
+        const saved = store.saveSheet(id, next);
+        if (saved.changed) {
+          broadcast({
+            type: "sheet",
+            artifactId: id,
+            version: saved.meta.version,
+            clientId: null,
+          });
+        }
+        return { version: saved.meta.version, changed: saved.changed };
       });
+      sendJson(res, 200, result);
       return true;
     }
     if (sub === "ops" && method === "POST") {
       const body = await readJson(req);
-      const { sheets } = store.getSheet(id);
       const op = body.op;
       const name = typeof body.name === "string" ? body.name : "";
-      let next = sheets;
-      if (op === "add") next = addSheet(sheets, name);
-      else if (op === "rename") {
-        next = renameSheet(sheets, name, String(body.to ?? ""));
-      } else if (op === "remove") next = removeSheet(sheets, name);
-      else if (op === "duplicate") {
-        next = duplicateSheet(
-          sheets,
-          name,
-          typeof body.as === "string" ? body.as : undefined,
-        );
-      } else throw new ArtifactError("Unknown sheet operation");
-      const result = store.saveSheet(id, next);
-      if (result.changed) {
-        broadcast({
-          type: "sheet",
-          artifactId: id,
-          version: result.meta.version,
-          clientId: null,
-        });
-      }
-      sendJson(res, 200, {
-        version: result.meta.version,
-        changed: result.changed,
-        sheets: result.sheets.map((sheet) => ({
-          name: sheet.name,
-          id: sheet.id,
-          order: sheet.order,
-        })),
+      const result = await withLock(id, () => {
+        const { sheets } = store.getSheet(id);
+        let next = sheets;
+        if (op === "add") next = addSheet(sheets, name);
+        else if (op === "rename") {
+          next = renameSheet(sheets, name, String(body.to ?? ""));
+        } else if (op === "remove") next = removeSheet(sheets, name);
+        else if (op === "duplicate") {
+          next = duplicateSheet(
+            sheets,
+            name,
+            typeof body.as === "string" ? body.as : undefined,
+          );
+        } else throw new ArtifactError("Unknown sheet operation");
+        const saved = store.saveSheet(id, next);
+        if (saved.changed) {
+          broadcast({
+            type: "sheet",
+            artifactId: id,
+            version: saved.meta.version,
+            clientId: null,
+          });
+        }
+        return {
+          version: saved.meta.version,
+          changed: saved.changed,
+          sheets: saved.sheets.map((sheet) => ({
+            name: sheet.name,
+            id: sheet.id,
+            order: sheet.order,
+          })),
+        };
       });
+      sendJson(res, 200, result);
       return true;
     }
     if (sub === "import" && method === "POST") {
       const filename = url.searchParams.get("filename") ?? "";
       if (!filename) throw new ArtifactError("filename is required");
       sheetSourceFormat(filename);
-      const bytes = await readBody(req, UPLOAD_LIMIT);
-      const { sheets } = store.getSheet(id);
-      const imported = await importIntoWorkbook(sheets, {
-        filename,
-        bytes,
-        sheetName: url.searchParams.get("sheet") ?? undefined,
-      });
-      const result = store.saveSheet(id, imported.sheets);
-      if (result.changed) {
-        broadcast({
-          type: "sheet",
-          artifactId: id,
-          version: result.meta.version,
-          clientId: null,
+      const bytes = await readBody(req, SHEET_UPLOAD_LIMIT);
+      const targetSheet = url.searchParams.get("sheet") ?? undefined;
+      const result = await withLock(id, async () => {
+        const { sheets } = store.getSheet(id);
+        const imported = await importIntoWorkbook(sheets, {
+          filename,
+          bytes,
+          sheetName: targetSheet,
         });
-      }
-      sendJson(res, 200, {
-        version: result.meta.version,
-        changed: result.changed,
-        warnings: imported.warnings,
+        const saved = store.saveSheet(id, imported.sheets);
+        if (saved.changed) {
+          broadcast({
+            type: "sheet",
+            artifactId: id,
+            version: saved.meta.version,
+            clientId: null,
+          });
+        }
+        return {
+          version: saved.meta.version,
+          changed: saved.changed,
+          warnings: imported.warnings,
+        };
       });
+      sendJson(res, 200, result);
       return true;
     }
     if (sub === "export" && method === "GET") {
@@ -435,7 +503,7 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
         return;
       }
       if (method === "POST") {
-        const body = await readJson(req);
+        const body = await readJson(req, UPLOAD_JSON_LIMIT);
         const meta = store.createHtml(body.title, body.files);
         broadcast({ type: "artifact.created", artifact: meta });
         sendJson(res, 201, withUrl(meta, baseUrl));
@@ -450,7 +518,7 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
       const filename = url.searchParams.get("filename") ?? "";
       if (!filename) throw new ArtifactError("filename is required");
       sheetSourceFormat(filename);
-      const bytes = await readBody(req, UPLOAD_LIMIT);
+      const bytes = await readBody(req, SHEET_UPLOAD_LIMIT);
       const created = await createWorkbookFromSource({
         filename,
         bytes,
@@ -474,7 +542,7 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
           return;
         }
         if (method === "PATCH") {
-          const body = await readJson(req);
+          const body = await readJson(req, UPLOAD_JSON_LIMIT);
           const meta = store.get(id);
           if (meta.kind === "html") {
             const updated = store.updateHtml(id, {
@@ -532,8 +600,9 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
             return;
           }
         }
-        if (tail.length === 2) {
-          const key = tail[1]!;
+        if (tail.length === 2 && tail[1] === "item") {
+          const key = url.searchParams.get("key");
+          if (!key) throw new ArtifactError("key is required");
           if (method === "GET") {
             const found = store.getDataKey(id, key);
             if (!found.exists) {
@@ -547,9 +616,19 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
             if (!Object.hasOwn(body, "value")) {
               throw new ArtifactError("value is required");
             }
-            store.setDataKey(id, key, body.value);
-            broadcast({ type: "data", artifactId: id, key, value: body.value });
-            sendJson(res, 200, { key, value: body.value });
+            const changed = store.setDataKey(id, key, body.value);
+            if (changed) {
+              broadcast({
+                type: "data",
+                artifactId: id,
+                key,
+                value: body.value,
+                clientId: typeof body.clientId === "string"
+                  ? body.clientId
+                  : undefined,
+              });
+            }
+            sendJson(res, 200, { key, value: body.value, changed });
             return;
           }
           if (method === "DELETE") {
@@ -576,10 +655,13 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> => {
-    const url = new URL(req.url ?? "/", "http://localhost");
     const method = req.method ?? "GET";
-    const segments = decodeSegments(url.pathname);
+    const rawUrl = req.url ?? "/";
+    let url: URL | undefined;
     try {
+      if (!hostAllowed(req)) throw new ArtifactError("Forbidden host", 403);
+      url = new URL(rawUrl, "http://localhost");
+      const segments = decodeSegments(url.pathname);
       if (url.pathname === "/" && method === "GET") {
         sendHtml(res, 200, libraryHtml(store.token), {
           "content-security-policy":
@@ -617,6 +699,9 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
             meta.kind === "html"
               ? htmlArtifactHtml(store.token, meta)
               : sheetArtifactHtml(store.token, meta),
+            meta.kind === "sheet"
+              ? { "content-security-policy": SHEET_CSP }
+              : {},
           );
           return;
         }
@@ -651,15 +736,15 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
         }
         return;
       }
+      const apiRequest = rawUrl.startsWith("/api/");
       if (error instanceof ArtifactError || error instanceof SheetError) {
         const status = error instanceof ArtifactError ? error.status : 400;
-        if (url.pathname.startsWith("/api/")) {
-          sendJson(res, status, { error: error.message });
-        } else sendText(res, status, error.message);
+        if (apiRequest) sendJson(res, status, { error: error.message });
+        else sendText(res, status, error.message);
         return;
       }
       console.error("artifact host error:", error);
-      if (url.pathname.startsWith("/api/")) {
+      if (apiRequest) {
         sendJson(res, 500, { error: "Internal server error" });
       } else sendText(res, 500, "Internal server error");
     }

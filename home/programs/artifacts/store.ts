@@ -223,16 +223,16 @@ export class ArtifactStore {
   private loadOrCreateToken(): string {
     const file = join(this.dataDir, "token");
     if (existsSync(file)) {
+      chmodSync(file, 0o600);
       const token = readFileSync(file, "utf8").trim();
       if (token) return token;
     }
     const token = randomBytes(24).toString("base64url");
-    atomicWrite(file, `${token}\n`);
-    try {
-      chmodSync(file, 0o600);
-    } catch {
-      // Best effort; the data directory is private already.
-    }
+    const tmp = `${file}.tmp-${randomBytes(4).toString("hex")}`;
+    writeFileSync(tmp, `${token}\n`, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, file);
+    chmodSync(file, 0o600);
     return token;
   }
 
@@ -403,7 +403,7 @@ export class ArtifactStore {
     this.writeMeta(meta);
   }
 
-  setDataKey(id: string, key: string, value: unknown): void {
+  setDataKey(id: string, key: string, value: unknown): boolean {
     this.requireMeta(id);
     if (typeof key !== "string" || key.length === 0) {
       throw new ArtifactError("Data key is required");
@@ -413,6 +413,9 @@ export class ArtifactStore {
       throw new ArtifactError(`Reserved data key: ${key}`);
     }
     const data = this.getData(id);
+    if (Object.hasOwn(data, key) && isDeepStrictEqual(data[key], value)) {
+      return false;
+    }
     Object.defineProperty(data, key, {
       value,
       enumerable: true,
@@ -420,6 +423,7 @@ export class ArtifactStore {
       writable: true,
     });
     this.writeData(id, data);
+    return true;
   }
 
   deleteDataKey(id: string, key: string): boolean {

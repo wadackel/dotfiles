@@ -8,8 +8,12 @@ import {
   encodeDelimited,
   exportWorkbook,
   importIntoWorkbook,
+  MAX_SHEET_COLS,
+  normalizeSheets,
+  parseA1,
   parseDelimited,
   parseInputRows,
+  parseRange,
   readSheets,
   removeSheet,
   renameSheet,
@@ -175,5 +179,79 @@ describe("sheet workbook", () => {
       bytes,
     });
     expect(replaced.sheets.map((s) => s.name)).toEqual(["S"]);
+  });
+
+  test("recalculates each sheet in place and keeps cross-sheet references", () => {
+    const main = createWorkbookFromRows([[10]], "main")[0]!;
+    const second = createWorkbookFromRows([[0]], "Second")[0]!;
+    let sheets = [main, { ...second, order: 1 }];
+    sheets = writeSheetRange(sheets, {
+      sheet: "Second",
+      range: "A1",
+      rows: [["=1+1", "=main!A1*2"]],
+    });
+    expect(sheets[0]!.data[0]![0]!.v).toBe(10);
+    expect(sheets[1]!.data[0]![0]!.v).toBe(2);
+    expect(sheets[1]!.data[0]![1]!.v).toBe(20);
+  });
+
+  test("updates cross-sheet formulas when a sheet is renamed", () => {
+    const main = createWorkbookFromRows(
+      [[7, "=Other!A1*2"]],
+      "main",
+    )[0]!;
+    const other = createWorkbookFromRows([[7]], "Other")[0]!;
+    let sheets = [main, { ...other, order: 1 }];
+    sheets = writeSheetRange(sheets, {
+      sheet: "Other",
+      range: "A1",
+      rows: [[7]],
+    });
+    expect(sheets[0]!.data[0]![1]!.v).toBe(14);
+    const renamed = renameSheet(sheets, "Other", "Renamed");
+    expect(renamed[0]!.data[0]![1]!.f).toContain("Renamed!");
+    expect(renamed[0]!.data[0]![1]!.v).toBe(14);
+  });
+
+  test("preserves numeric and boolean cell types through xlsx import and export", async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet("Types");
+    ws.getCell("A1").value = 10;
+    ws.getCell("B1").value = 20.5;
+    ws.getCell("C1").value = true;
+    ws.getCell("D1").value = "text";
+    const bytes = new Uint8Array(await wb.xlsx.writeBuffer());
+    const imported = await createWorkbookFromSource({
+      filename: "types.xlsx",
+      bytes,
+    });
+    const cells = imported.sheets[0]!.data[0]!;
+    expect(cells[0]!.v).toBe(10);
+    expect(cells[1]!.v).toBe(20.5);
+    expect(cells[2]!.v).toBe(true);
+    expect(cells[3]!.v).toBe("text");
+    const exported = await exportWorkbook(imported.sheets, "xlsx");
+    const out = new ExcelJS.Workbook();
+    await out.xlsx.load(exported as any);
+    const outWs = out.getWorksheet("Types")!;
+    expect(outWs.getCell("A1").value).toBe(10);
+    expect(outWs.getCell("B1").value).toBe(20.5);
+    expect(outWs.getCell("C1").value).toBe(true);
+    expect(outWs.getCell("D1").value).toBe("text");
+  });
+
+  test("rejects oversized ranges and columns", () => {
+    expect(() => parseA1("XFD1048576")).toThrow();
+    expect(() => parseRange("A1:XFD1048576")).toThrow();
+    expect(() =>
+      normalizeSheets([{
+        name: "Too wide",
+        data: [new Array(MAX_SHEET_COLS + 1).fill(null)],
+      }])
+    ).toThrow();
+    const sheets = createWorkbookFromRows([[1]], "S");
+    expect(() =>
+      writeSheetRange(sheets, { range: "A1", rows: [new Array(300).fill(1)] })
+    ).toThrow();
   });
 });
