@@ -316,6 +316,23 @@ describe("sheet workbook", () => {
         .toThrow(SheetError);
     }
 
+    let nested: unknown = "Infinity";
+    for (let i = 0; i < 12; i++) nested = [nested];
+    const nestedSheets = normalizeSheets([{
+      name: "Nested",
+      data: [[{
+        v: nested,
+        m: "",
+        ct: { fa: "General", t: "s" },
+      }]],
+    }]);
+    expect(() =>
+      writeSheetRange(nestedSheets, {
+        range: "B1",
+        rows: [["=LCM(A1)"]],
+      })
+    ).toThrow(SheetError);
+
     sheets = createWorkbookFromRows([[1]], "S");
     const ok = writeSheetRange(sheets, {
       range: "B1",
@@ -464,11 +481,15 @@ describe("sheet workbook", () => {
     ).toThrow(SheetError);
 
     const rows = Array.from({ length: 1000 }, () => ["=1+1"]);
-    rows.push(["=RAND()"]);
+    rows.push(["=RAND()"], ["=rand()"], ["=Rand()"], ["=randbetween(1,3)"]);
+    rows.push(["=now()"]);
     const started = Date.now();
     const sheets = createWorkbookFromRows(rows, "Dense");
     expect(sheets[0]!.data[0]![0]!.v).toBe(2);
-    expect(typeof sheets[0]!.data[1000]![0]!.v).toBe("number");
+    for (const index of [1000, 1001, 1002, 1003]) {
+      expect(typeof sheets[0]!.data[index]![0]!.v).toBe("number");
+    }
+    expect(typeof sheets[0]!.data[1004]![0]!.v).toBe("string");
     expect(Date.now() - started).toBeLessThan(3000);
   });
 });

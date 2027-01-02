@@ -530,14 +530,18 @@ function formulaTextLength(value: unknown, depth = 0): number {
   return 0;
 }
 
-function formulaValueCount(value: unknown, depth = 0): number {
-  if (!Array.isArray(value) || depth >= 8) {
-    return value === undefined || value === null ? 0 : 1;
-  }
+function formulaValueCount(value: unknown): number {
   let total = 0;
-  for (const item of value) {
-    total += formulaValueCount(item, depth + 1);
-    if (total > 1_000_000) return total;
+  const stack = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (Array.isArray(current)) {
+      if (current.length > 1_000_000) return 1_000_001;
+      for (let i = 0; i < current.length; i++) stack.push(current[i]);
+    } else if (current !== undefined && current !== null) {
+      total += 1;
+      if (total > 1_000_000) return total;
+    }
   }
   return total;
 }
@@ -672,13 +676,13 @@ function guardFormulaCall(
     case "GCD": {
       let count = 0;
       const visit = (value: unknown, depth: number): void => {
-        if (Array.isArray(value) && depth < 8) {
+        count += 1;
+        if (count > 1000) fail("Formula argument list is too large");
+        if (Array.isArray(value)) {
+          if (depth >= 8) fail("Formula argument nesting is too deep");
           for (const item of value) visit(item, depth + 1);
           return;
         }
-        count += 1;
-        if (count > 1000) fail("Formula argument list is too large");
-        if (Array.isArray(value)) return;
         const number = formulaNumber(value);
         if (Number.isNaN(number)) return;
         if (!Number.isFinite(number)) fail("Formula argument is not finite");
@@ -906,6 +910,7 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
       if (Date.now() > deadline) {
         fail("Formula recalculation exceeded the time limit");
       }
+      const normalizedName = String(name ?? "").toUpperCase();
       for (const param of params) {
         if (typeof param === "string") {
           if (param.length > MAX_FORMULA_RESULT_STRING) {
@@ -919,8 +924,8 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
           }
         }
       }
-      guardFormulaCall(String(name ?? "").toUpperCase(), params, fail);
-      const result = originalCallFunction.call(this, name, params);
+      guardFormulaCall(normalizedName, params, fail);
+      const result = originalCallFunction.call(this, normalizedName, params);
       if (limitError) throw limitError;
       if (result !== undefined && result !== null) {
         const size = checkFormulaResult(result, fail);
@@ -1785,6 +1790,26 @@ function comparableSheet(sheet: Sheet): Record<string, any> {
   return rest;
 }
 
+function cellChangedForMerge(
+  incoming: Cell | null,
+  base: Cell | null,
+): boolean {
+  const incomingFormula = incoming && typeof incoming === "object" &&
+    typeof incoming.f === "string";
+  const baseFormula = base && typeof base === "object" &&
+    typeof base.f === "string";
+  if (!incomingFormula && !baseFormula) {
+    return !isDeepStrictEqual(incoming, base);
+  }
+  if (
+    !incoming || !base || typeof incoming !== "object" ||
+    typeof base !== "object"
+  ) return true;
+  const { v: _incomingV, m: _incomingM, ...incomingRest } = incoming;
+  const { v: _baseV, m: _baseM, ...baseRest } = base;
+  return !isDeepStrictEqual(incomingRest, baseRest);
+}
+
 function mergeSheetData(
   base: Sheet,
   incoming: Sheet,
@@ -1807,7 +1832,7 @@ function mergeSheetData(
       const b = base.data[r]?.[c] ?? null;
       const i = incoming.data[r]?.[c] ?? null;
       const cur = current.data[r]?.[c] ?? null;
-      const incomingChanged = !isDeepStrictEqual(i, b);
+      const incomingChanged = cellChangedForMerge(i, b);
       row[c] = incomingChanged ? i : cur;
     }
     data.push(row);

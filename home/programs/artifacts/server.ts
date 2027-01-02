@@ -292,15 +292,10 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
         ) {
           const base = normalizeSheets(body.baseSheets);
           const incoming = normalizeSheets(body.sheets);
-          const incomingRenamed = rewriteRenamedSheets(base, incoming);
-          const mergedSheets = mergeWorkbooks(
-            base,
-            incomingRenamed.sheets,
-            current.sheets,
-          );
+          const mergedSheets = mergeWorkbooks(base, incoming, current.sheets);
           const remoteRenamed = rewriteRenamedSheets(base, mergedSheets);
           next = remoteRenamed.sheets;
-          rewrittenChanged = incomingRenamed.changed || remoteRenamed.changed;
+          rewrittenChanged = remoteRenamed.changed;
           merged = true;
         } else {
           const normalized = normalizeSheets(body.sheets);

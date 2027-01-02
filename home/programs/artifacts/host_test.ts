@@ -716,6 +716,73 @@ describe("sheet API", () => {
     ]);
   });
 
+  test("preserves a remote formula edit when a stale client renames a sheet", async () => {
+    const { host } = await setup();
+    const created = await apiJson(
+      host,
+      "/api/sheets?title=RenameEdit&filename=main.csv",
+      {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: "7\n",
+      },
+    );
+    const id = created.id;
+    const json = { "content-type": "application/json" };
+    await apiJson(host, `/api/artifacts/${id}/sheet/ops`, {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ op: "add", name: "Other" }),
+    });
+    await apiJson(
+      host,
+      `/api/artifacts/${id}/sheet/write?range=A1&format=json&sheet=Other`,
+      { method: "POST", headers: json, body: JSON.stringify([[7]]) },
+    );
+    await apiJson(
+      host,
+      `/api/artifacts/${id}/sheet/write?range=B1&format=json&sheet=main`,
+      { method: "POST", headers: json, body: JSON.stringify([["=Other!A1"]]) },
+    );
+    const base = await apiJson(host, `/api/artifacts/${id}/sheet`);
+    await apiJson(
+      host,
+      `/api/artifacts/${id}/sheet/write?range=B1&format=json&sheet=main`,
+      {
+        method: "POST",
+        headers: json,
+        body: JSON.stringify([["=Other!A1*2"]]),
+      },
+    );
+    const incoming = structuredClone(base.sheets);
+    incoming[1].name = "Raw Data";
+    incoming[0].data[0][1] = { ...incoming[0].data[0][1], v: 99, m: "99" };
+    incoming[0].data[0][2] = {
+      v: "LOCAL",
+      m: "LOCAL",
+      ct: { fa: "General", t: "s" },
+    };
+    const put = await api(host, `/api/artifacts/${id}/sheet`, {
+      method: "PUT",
+      headers: json,
+      body: JSON.stringify({
+        sheets: incoming,
+        clientId: "c-rename",
+        baseVersion: base.version,
+        baseSheets: base.sheets,
+      }),
+    });
+    expect(put.status).toBe(200);
+    const saved = await apiJson(host, `/api/artifacts/${id}/sheet`);
+    expect(saved.sheets.map((sheet: any) => sheet.name)).toEqual([
+      "main",
+      "Raw Data",
+    ]);
+    expect(saved.sheets[0].data[0][1].f).toBe("='Raw Data'!A1*2");
+    expect(saved.sheets[0].data[0][1].v).toBe(14);
+    expect(saved.sheets[0].data[0][2].v).toBe("LOCAL");
+  });
+
   test("keeps rewritten formulas when merging stale or pending renames", async () => {
     for (const mode of ["local", "remote"]) {
       const { host } = await setup();
