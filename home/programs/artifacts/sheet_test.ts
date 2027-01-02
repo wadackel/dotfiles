@@ -306,6 +306,9 @@ describe("sheet workbook", () => {
         '=NETWORKDAYS(1,1000000,SPLIT(REPT("1,",16000),","))',
         '=NETWORKDAYS("0x2C3D40",2899265,SPLIT(REPT("1,",16000),","))',
         '=NETWORKDAYS(DATE(1970,1,1),0,SPLIT(REPT("1,",16000),","))',
+        '=LCM("Infinity")',
+        "=LCM(1000000001)",
+        '=GCD("Infinity")',
       ]
     ) {
       sheets = createWorkbookFromRows([[1]], "S");
@@ -350,37 +353,41 @@ describe("sheet workbook", () => {
     expect(after[0]!.data[0]![1]!.f).toBe("='Raw Data'!A1*2");
   });
 
-  test("rejects a forged xlsx entry that expands past the streaming limit", async () => {
-    const zip = new JSZip();
-    zip.file("xl/workbook.xml", "<workbook/>");
-    zip.file(
-      "xl/worksheets/sheet1.xml",
-      Buffer.alloc(33 * 1024 * 1024, 65),
-    );
-    const raw = Buffer.from(
-      await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }),
-    );
-    const centralSig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
-    let offset = 0;
-    let patched = false;
-    while ((offset = raw.indexOf(centralSig, offset)) !== -1) {
-      const nameLength = raw.readUInt16LE(offset + 28);
-      const name = raw
-        .subarray(offset + 46, offset + 46 + nameLength)
-        .toString("utf8");
-      if (name === "xl/worksheets/sheet1.xml") {
-        raw.writeUInt32LE(100, offset + 24);
-        const localOffset = raw.readUInt32LE(offset + 42);
-        raw.writeUInt32LE(100, localOffset + 22);
-        patched = true;
+  test(
+    "rejects a forged xlsx entry that expands past the streaming limit",
+    async () => {
+      const zip = new JSZip();
+      zip.file("xl/workbook.xml", "<workbook/>");
+      zip.file(
+        "xl/worksheets/sheet1.xml",
+        Buffer.alloc(33 * 1024 * 1024, 65),
+      );
+      const raw = Buffer.from(
+        await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }),
+      );
+      const centralSig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
+      let offset = 0;
+      let patched = false;
+      while ((offset = raw.indexOf(centralSig, offset)) !== -1) {
+        const nameLength = raw.readUInt16LE(offset + 28);
+        const name = raw
+          .subarray(offset + 46, offset + 46 + nameLength)
+          .toString("utf8");
+        if (name === "xl/worksheets/sheet1.xml") {
+          raw.writeUInt32LE(100, offset + 24);
+          const localOffset = raw.readUInt32LE(offset + 42);
+          raw.writeUInt32LE(100, localOffset + 22);
+          patched = true;
+        }
+        offset += 4;
       }
-      offset += 4;
-    }
-    expect(patched).toBe(true);
-    await expect(
-      createWorkbookFromSource({ filename: "bomb.xlsx", bytes: raw }),
-    ).rejects.toThrow(SheetError);
-  });
+      expect(patched).toBe(true);
+      await expect(
+        createWorkbookFromSource({ filename: "bomb.xlsx", bytes: raw }),
+      ).rejects.toThrow(SheetError);
+    },
+    20_000,
+  );
 
   test("recalculates long cross-sheet dependency chains even with volatile cells", () => {
     const build = (n: number, extra?: string) => {

@@ -668,6 +668,27 @@ function guardFormulaCall(
       }
       return;
     }
+    case "LCM":
+    case "GCD": {
+      let count = 0;
+      const visit = (value: unknown, depth: number): void => {
+        if (Array.isArray(value) && depth < 8) {
+          for (const item of value) visit(item, depth + 1);
+          return;
+        }
+        count += 1;
+        if (count > 1000) fail("Formula argument list is too large");
+        if (Array.isArray(value)) return;
+        const number = formulaNumber(value);
+        if (Number.isNaN(number)) return;
+        if (!Number.isFinite(number)) fail("Formula argument is not finite");
+        if (Math.abs(number) > 1_000_000_000) {
+          fail("Formula argument is too large");
+        }
+      };
+      for (const param of params) visit(param, 0);
+      return;
+    }
     case "CRITBINOM": {
       const trials = formulaNumber(params[0]);
       if (!Number.isNaN(trials)) {
