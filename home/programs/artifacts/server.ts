@@ -293,8 +293,8 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
           merged = true;
         }
         const normalized = normalizeSheets(next);
-        rewriteRenamedSheets(current.sheets, normalized);
-        const saved = store.saveSheet(id, normalized);
+        const rewritten = rewriteRenamedSheets(current.sheets, normalized);
+        const saved = store.saveSheet(id, rewritten.sheets);
         if (saved.changed) {
           broadcast({
             type: "sheet",
@@ -307,7 +307,8 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
           version: saved.meta.version,
           changed: saved.changed,
           merged,
-          ...(merged ? { sheets: saved.sheets } : {}),
+          ...(rewritten.changed ? { rewritten: true } : {}),
+          ...(merged || rewritten.changed ? { sheets: saved.sheets } : {}),
         };
       });
       sendJson(res, 200, result);

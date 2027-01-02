@@ -339,7 +339,8 @@ describe("sheet workbook", () => {
     const after = [structuredClone(main), structuredClone(other)];
     after[0]!.data[0]![1]!.f = "=Other!A1*2";
     after[1]!.name = "Raw Data";
-    rewriteRenamedSheets(before, after);
+    const rewritten = rewriteRenamedSheets(before, after);
+    expect(rewritten.changed).toBe(true);
     expect(after[0]!.data[0]![1]!.f).toBe("='Raw Data'!A1*2");
   });
 
@@ -375,28 +376,36 @@ describe("sheet workbook", () => {
     ).rejects.toThrow(SheetError);
   });
 
-  test("recalculates cross-sheet dependency chains beyond ten passes", () => {
-    const n = 15;
-    const mainData: unknown[][] = [[1]];
-    const otherData: unknown[][] = [];
-    for (let i = 0; i < n; i++) {
-      otherData.push([`=Main!A${i + 1}+1`]);
-      if (i + 1 < n) mainData.push([`=Other!A${i + 1}+1`]);
+  test("recalculates long cross-sheet dependency chains even with volatile cells", () => {
+    const build = (n: number, extra?: string) => {
+      const mainData: unknown[][] = [[1]];
+      const otherData: unknown[][] = [];
+      for (let i = 0; i < n; i++) {
+        otherData.push([`=Main!A${i + 1}+1`]);
+        if (i + 1 < n) mainData.push([`=Other!A${i + 1}+1`]);
+      }
+      if (extra) mainData.push([extra]);
+      return recalculateSheets(
+        normalizeSheets([
+          {
+            name: "Main",
+            data: mainData.map((row) => row.map((v) => makeCell(v))),
+          },
+          {
+            name: "Other",
+            data: otherData.map((row) => row.map((v) => makeCell(v))),
+          },
+        ]),
+      );
+    };
+    for (const n of [15, 105]) {
+      const sheets = build(n, '="NOW()"');
+      expect(sheets[0]!.data[n - 1]![0]!.v).toBe(2 * n - 1);
+      expect(sheets[1]!.data[n - 1]![0]!.v).toBe(2 * n);
     }
-    const sheets = recalculateSheets(
-      normalizeSheets([
-        {
-          name: "Main",
-          data: mainData.map((row) => row.map((v) => makeCell(v))),
-        },
-        {
-          name: "Other",
-          data: otherData.map((row) => row.map((v) => makeCell(v))),
-        },
-      ]),
-    );
-    expect(sheets[0]!.data[n - 1]![0]!.v).toBe(2 * n - 1);
-    expect(sheets[1]!.data[n - 1]![0]!.v).toBe(2 * n);
+    const volatile = build(15, "=RAND()");
+    expect(volatile[0]!.data[14]![0]!.v).toBe(29);
+    expect(volatile[1]!.data[14]![0]!.v).toBe(30);
   });
 
   test("decodes XML entities in xlsx sheet names and keeps cell types", async () => {
@@ -425,5 +434,9 @@ describe("sheet workbook", () => {
   test("bounds total formula output across a workbook", () => {
     const rows = Array.from({ length: 600 }, () => ['=REPT("A",32767)']);
     expect(() => createWorkbookFromRows(rows, "Many")).toThrow(SheetError);
+    const hidden = Array.from({ length: 600 }, () => [
+      '=LEN(REPT("A",32767))',
+    ]);
+    expect(() => createWorkbookFromRows(hidden, "Hidden")).toThrow(SheetError);
   });
 });

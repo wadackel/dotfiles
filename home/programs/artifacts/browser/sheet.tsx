@@ -215,6 +215,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
                 version: number;
                 changed: boolean;
                 merged?: boolean;
+                rewritten?: boolean;
                 sheets?: Sheet[];
               }
             >(
@@ -240,7 +241,10 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
             clearRetry();
             markReachable();
             const hasPending = pendingRef.current !== null;
-            if (result.merged && Array.isArray(result.sheets)) {
+            if (
+              (result.merged || result.rewritten) &&
+              Array.isArray(result.sheets)
+            ) {
               if (!hasPending) {
                 baseRef.current = {
                   version: result.version,
@@ -297,7 +301,11 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
   };
 
   const scheduleSave = useCallback((data: any[]) => {
-    if (importingRef.current) return;
+    if (importingRef.current) {
+      pendingRef.current = data as Sheet[];
+      window.clearTimeout(saveTimerRef.current);
+      return;
+    }
     pendingRef.current = data as Sheet[];
     window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
@@ -401,6 +409,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
     importingRef.current = true;
     setImporting(true);
     setNotice(null);
+    let pendingBeforeImport: Sheet[] | null = null;
     try {
       window.clearTimeout(saveTimerRef.current);
       clearRetry();
@@ -408,6 +417,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
       if (savingRef.current) {
         await (savePromiseRef.current ?? Promise.resolve());
       }
+      pendingBeforeImport = pendingRef.current;
       pendingRef.current = null;
       const res = await api(
         token,
@@ -448,10 +458,19 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
         setNotice(result.warnings.join(" / "));
       }
     } catch (error) {
+      if (!pendingRef.current && pendingBeforeImport) {
+        pendingRef.current = pendingBeforeImport;
+      }
       setNotice((error as Error).message);
     } finally {
       importingRef.current = false;
       setImporting(false);
+      if (pendingRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = window.setTimeout(() => {
+          void flushRef.current();
+        }, 300);
+      }
     }
   };
 

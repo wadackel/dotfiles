@@ -456,6 +456,14 @@ describe("page runtime injection", () => {
     expect(htmlInjected.indexOf("data-artifact-runtime")).toBeLessThan(
       htmlInjected.indexOf("<body>"),
     );
+
+    const templateFake =
+      "<!doctype html><template><head></head></template><p>body</p>";
+    const templateInjected = injectRuntime(templateFake);
+    expect(templateInjected.startsWith("<!doctype html>")).toBe(true);
+    expect(templateInjected.indexOf("data-artifact-runtime")).toBeLessThan(
+      templateInjected.indexOf("<template>"),
+    );
   });
 });
 
@@ -745,6 +753,9 @@ describe("sheet API", () => {
       }),
     });
     expect(second.status).toBe(200);
+    const secondBody = (await second.json()) as any;
+    expect(secondBody.rewritten).toBe(true);
+    expect(secondBody.sheets[0].data[0][1].f).toBe("='Raw Data'!A1*2");
     current = await apiJson(host, `/api/artifacts/${id}/sheet`);
     expect(current.sheets[0].data[0][1].f).toBe("='Raw Data'!A1*2");
     expect(current.sheets[0].data[0][1].v).toBe(14);

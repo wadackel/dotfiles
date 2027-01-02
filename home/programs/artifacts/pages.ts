@@ -250,7 +250,9 @@ export function injectRuntime(html: string): string {
     }
     if (
       name === "script" || name === "style" || name === "textarea" ||
-      name === "title"
+      name === "title" || name === "template" || name === "noscript" ||
+      name === "iframe" || name === "xmp" || name === "noembed" ||
+      name === "noframes"
     ) {
       const close = new RegExp(`</${escapeRegExp(name)}\\s*>`, "i");
       const match = close.exec(html.slice(end + 1));

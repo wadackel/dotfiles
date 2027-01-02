@@ -593,6 +593,12 @@ function guardFormulaCall(
       }
       return;
     }
+    case "HTML2TEXT": {
+      if (formulaTextLength(params[0]) > 4096) {
+        fail("Formula HTML input is too large");
+      }
+      return;
+    }
     case "REPT": {
       const textLength = formulaTextLength(params[0]);
       const count = Number(params[1]);
@@ -703,20 +709,24 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
   const ctx = (core.defaultContext as any)() as any;
   ctx.luckysheetfile = sheets.map((sheet) => ({ ...sheet }));
   ctx.currentSheetId = ctx.luckysheetfile[0]?.id ?? "";
+  let formulaCellCount = 0;
   let hasVolatileFormula = false;
   for (const sheet of ctx.luckysheetfile) {
     if (!Array.isArray(sheet.data) || sheet.data.length === 0) continue;
     sheet.data.forEach((row: any[]) => {
       row.forEach((cell: any) => {
         if (cell && typeof cell === "object" && cell.f) {
+          formulaCellCount += 1;
           // Recalculation writes fresh cached values; stale ones can hide errors.
           delete cell.v;
           delete cell.m;
-          if (
-            typeof cell.f === "string" &&
-            /\b(?:RAND|RANDBETWEEN|NOW|TODAY)\s*\(/i.test(cell.f)
-          ) {
-            hasVolatileFormula = true;
+          if (typeof cell.f === "string") {
+            const withoutStrings = cell.f.replace(/"(?:[^"]|"")*"/g, "");
+            if (
+              /\b(?:RAND|RANDBETWEEN|NOW|TODAY)\s*\(/i.test(withoutStrings)
+            ) {
+              hasVolatileFormula = true;
+            }
           }
         }
       });
@@ -775,7 +785,15 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
       const result = originalCallFunction.call(this, name, params);
       if (limitError) throw limitError;
       if (result !== undefined && result !== null) {
-        checkFormulaResult(result, fail);
+        const size = checkFormulaResult(result, fail);
+        passOutputChars += size.chars;
+        passArrayCells += size.cells;
+        if (
+          passOutputChars > MAX_TOTAL_FORMULA_OUTPUT_CHARS ||
+          passArrayCells > MAX_TOTAL_FORMULA_ARRAY_CELLS
+        ) {
+          fail("Formula outputs are too large");
+        }
       }
       return result;
     };
@@ -814,7 +832,13 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
   const snapshot = () =>
     JSON.stringify(ctx.luckysheetfile.map((sheet: Sheet) => sheet.data));
   let last = "";
-  const maxPasses = hasVolatileFormula ? 10 : 100;
+  const adaptivePasses = Math.max(
+    25,
+    Math.min(1000, Math.floor(500_000 / Math.max(1, formulaCellCount))),
+  );
+  const maxPasses = hasVolatileFormula
+    ? Math.min(300, adaptivePasses)
+    : adaptivePasses;
   for (let pass = 0; pass < maxPasses; pass++) {
     if (Date.now() > deadline) {
       throw limitError ??
@@ -1519,7 +1543,7 @@ function renameFormulaRefs(formula: string, from: string, to: string): string {
 export function rewriteRenamedSheets(
   previous: Sheet[],
   next: Sheet[],
-): Sheet[] {
+): { sheets: Sheet[]; changed: boolean } {
   const previousNames = new Map(
     previous.map((sheet) => [sheet.id, sheet.name]),
   );
@@ -1530,17 +1554,22 @@ export function rewriteRenamedSheets(
       renames.set(oldName.toLowerCase(), sheet.name);
     }
   }
-  if (renames.size === 0) return next;
+  if (renames.size === 0) return { sheets: next, changed: false };
+  let changed = false;
   for (const sheet of next) {
     for (const row of sheet.data) {
       for (const cell of row) {
         if (cell && typeof cell.f === "string") {
-          cell.f = rewriteFormulaSheetRefs(cell.f, renames);
+          const updated = rewriteFormulaSheetRefs(cell.f, renames);
+          if (updated !== cell.f) {
+            cell.f = updated;
+            changed = true;
+          }
         }
       }
     }
   }
-  return next;
+  return { sheets: next, changed };
 }
 
 export function renameSheet(
