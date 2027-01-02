@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { run } from "../../agents/lib/proc.ts";
 import { isEmbedded } from "../../tmux/shared/agent-presence.ts";
+import { findServers } from "../../tmux/shared/background-shells.ts";
 import {
   ALL_PANE_OPTIONS_FOR_AGY,
   ALL_PANE_OPTIONS_FOR_CLAUDE,
@@ -16,10 +17,12 @@ import {
 import { processTableParents } from "../../tmux/shared/pane-writer-io.ts";
 import {
   diffOps,
+  type Job,
   type Message,
   type PaneOptions,
   paneOptions,
   type PaneView,
+  serverWatch,
 } from "../plugin_logic.ts";
 
 // Polled because switching sessions raises no event. Each round reads the
@@ -65,12 +68,16 @@ interface Context {
       };
       message: { list(id: string): readonly Message[] | undefined };
     };
+    /** Jobs of the session and its subagents. */
+    job: { list(id: string): readonly (Job & { shellID?: string })[] };
+    shell: { get(id: string): { pid?: number } | undefined };
   };
 }
 
 function readView(
-  { location, ui, data: { session } }: Context,
+  { location, ui, data: { session, job, shell } }: Context,
   shownHere: Set<string>,
+  serversAmong: ReturnType<typeof serverWatch>,
 ): PaneView {
   const route = ui.router.current();
   // `opencode --continue` shows the id "dummy" until it has found the session.
@@ -83,6 +90,7 @@ function readView(
   const ids = sessionId
     ? new Set([sessionId, ...session.family(sessionId)])
     : [];
+  const jobs = sessionId ? job.list(sessionId) : [];
   return {
     sessionId,
     cwd: at?.directory,
@@ -92,6 +100,12 @@ function readView(
       forms: session.form.list(id)?.length ?? 0,
       messages: session.message.list(id) ?? [],
     })),
+    jobs,
+    servers: serversAmong(
+      jobs.flatMap(({ id, shellID }) =>
+        shellID ? [{ id, pid: shell.get(shellID)?.pid }] : []
+      ),
+    ),
     globalForms: session.form.list("global", at)?.length ?? 0,
     // Every window of a directory lists the same tabs, also those only another
     // window works in.
@@ -113,6 +127,7 @@ export default {
       .catch(() => {});
 
     const shownHere = new Set<string>();
+    const serversAmong = serverWatch(findServers);
     let written: PaneOptions | undefined;
     let writing: Promise<void> | undefined;
     let warned = false;
@@ -121,7 +136,7 @@ export default {
     async function update(target: string): Promise<void> {
       const startedAt = resumed;
       try {
-        const next = paneOptions(readView(ctx, shownHere));
+        const next = paneOptions(readView(ctx, shownHere, serversAmong));
         const ops = diffOps(written, next);
         if (ops.length === 0) return;
         const { code, stderr } = await run("tmux", chainSetArgs(target, ops));

@@ -124,6 +124,7 @@ export const ALL_PANE_OPTIONS_FOR_OPENCODE = [
   "@pane_current_tool",
   "@pane_last_tool",
   "@pane_last_activity_at",
+  "@pane_background",
 ] as const satisfies readonly PaneOptionKey[];
 
 export const ALL_PANE_OPTIONS_FOR_AGY = [

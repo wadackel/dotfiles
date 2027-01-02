@@ -9,10 +9,9 @@
 // results per op). Log I/O errors are swallowed — hook must never break the
 // session when the log destination is unavailable.
 
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:os";
 import { text } from "node:stream/consumers";
+import { run } from "../../agents/lib/proc.ts";
 import { isEmbedded } from "../../tmux/shared/agent-presence.ts";
 import {
   appendJsonlLog,
@@ -44,6 +43,17 @@ import {
   unsetOps,
 } from "../../tmux/shared/pane-shared.ts";
 import { asksUser } from "../../tmux/shared/asks-user.ts";
+import {
+  backgroundKind,
+  backgroundSummary,
+  childrenOf,
+  leftForUser,
+  probeTree,
+  type ProcRow,
+  readListeners,
+  readProcesses,
+  type ShellProbe,
+} from "../../tmux/shared/background-shells.ts";
 import {
   deriveStatus,
   type FactEvent,
@@ -263,15 +273,6 @@ export function subagentSelfHealOps(state: PaneState, data: HookData): Op[] {
 
 // --- Background wait ---
 
-// A background shell or monitor, as the process table shows it at Stop.
-export interface ShellProbe {
-  // TCP ports the shell's process tree listens on.
-  ports: readonly number[];
-  // A headless browser in the tree that does not listen itself: a client the
-  // job drives, as Playwright's browsers are for its webServer.
-  headlessClient: boolean;
-  startedAtSec: number;
-}
 export interface BackgroundProbe {
   // Keyed by the background task id from the Stop payload.
   shells: ReadonlyMap<string, ShellProbe>;
@@ -291,21 +292,10 @@ export const NO_PROBE: BackgroundProbe = {
 // without a listener, which came up at most twice in that time.
 export const CRON_HORIZON_SECONDS = 4 * 3600;
 
-// macOS answers a bind to port 0 from net.inet.ip.portrange.first (49152) up;
-// servers started for the user name a port below it.
-const EPHEMERAL_PORT_FIRST = 49152;
-
 // A cron fires once Claude is idle and can fire minutes late, so its wait
 // outlasts the scheduled time by this much before Agentower gives up on it.
 const CRON_GRACE_SECONDS = 15 * 60;
 
-const BACKGROUND_LABELS: Record<string, string> = {
-  shell: "shell",
-  monitor: "monitor",
-  subagent: "agent",
-  workflow: "workflow",
-  teammate: "teammate",
-};
 const TERMINAL_TASK_STATUSES = new Set([
   "completed",
   "failed",
@@ -321,14 +311,6 @@ const TERMINAL_TASK_STATUSES = new Set([
 function isArtifactWatch(task: Record<string, unknown>): boolean {
   return str(task.type) === "monitor" && !str(task.command) &&
     !str(task.server) && !str(task.tool);
-}
-
-// A dev server or preview keeps listening on the port it was given, and
-// Claude waits for nobody while it runs. A job that serves itself binds port
-// 0 or drives a headless browser, and ends.
-function leftForUser(p: ShellProbe): boolean {
-  return !p.headlessClient &&
-    p.ports.some((port) => port < EPHEMERAL_PORT_FIRST);
 }
 
 // How one background task or cron was judged at Stop. It goes to the hook log
@@ -371,7 +353,7 @@ export function backgroundDecisions(
     const task = raw as Record<string, unknown>;
     const base = {
       id: str(task.id),
-      kind: BACKGROUND_LABELS[str(task.type)] ?? "task",
+      kind: backgroundKind(str(task.type)),
       status: str(task.status),
     };
     const skip = (why: string): BackgroundDecision => ({
@@ -458,11 +440,9 @@ export function backgroundWait(
     d.counted
   );
   if (counted.length === 0) return null;
-  const counts = new Map<string, number>();
-  for (const d of counted) counts.set(d.kind, (counts.get(d.kind) ?? 0) + 1);
   const limits = counted.map((d) => d.untilSec);
   return {
-    summary: [...counts].map(([label, n]) => `${label} ${n}`).join(" · "),
+    summary: backgroundSummary(counted.map((d) => d.kind)),
     untilSec: limits.includes(null) ? null : Math.max(...limits as number[]),
   };
 }
@@ -1188,68 +1168,9 @@ async function writeLogRecord(record: LogRecord): Promise<void> {
 
 // --- Process ancestry ---
 
-// Captures one of the child's output streams and discards the other, which run()
-// cannot express: it pipes both.
-function capture(
-  cmd: string,
-  args: string[],
-  stream: "stdout" | "stderr",
-): Promise<{ code: number; output: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      stdio: [
-        "ignore",
-        stream === "stdout" ? "pipe" : "ignore",
-        stream === "stderr" ? "pipe" : "ignore",
-      ],
-    });
-    const chunks: Buffer[] = [];
-    child[stream]!.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.on("error", reject);
-    child.on("close", (code, signal) => {
-      resolve({
-        code: code ?? 128 + (signal ? constants.signals[signal] : 0),
-        output: Buffer.concat(chunks).toString("utf8"),
-      });
-    });
-  });
-}
-
 const fetchParent = processTableParents();
 
 // --- Background shells ---
-
-export interface ProcRow {
-  pid: number;
-  ppid: number;
-  etimeSec: number;
-  name: string;
-  command: string;
-}
-
-// `ps -o etime`: [[dd-]hh:]mm:ss.
-export function parseEtime(raw: string): number | null {
-  const m = raw.trim().match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
-  if (!m) return null;
-  const [, d, h, min, s] = m.map((v) => Number(v ?? 0));
-  return ((d * 24 + h) * 60 + min) * 60 + s;
-}
-
-export function parseProcRows(output: string): ProcRow[] {
-  return output.split("\n").flatMap((line) => {
-    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s?(.*)$/);
-    const etimeSec = m ? parseEtime(m[3]) : null;
-    if (!m || etimeSec === null) return [];
-    const name = m[4].replace(/^\.(.+)-wrapp(?:ed)?$/, "$1");
-    return [{
-      pid: Number(m[1]),
-      ppid: Number(m[2]),
-      etimeSec,
-      name,
-      command: m[5],
-    }];
-  });
-}
 
 // Claude Code runs a background command as `eval '<command>'` in a zsh child,
 // re-quoted (a quote becomes '"'"', a newline shows as \012 in ps). Comparing
@@ -1267,17 +1188,7 @@ export function matchShells(
   listeners: ReadonlyMap<number, readonly number[]>,
   nowSec: number,
 ): Map<string, ShellProbe> {
-  const children = new Map<number, ProcRow[]>();
-  for (const p of procs) {
-    children.set(p.ppid, [...(children.get(p.ppid) ?? []), p]);
-  }
-  const tree = (root: ProcRow): ProcRow[] => {
-    const out = [root];
-    for (let i = 0; i < out.length && i < 4096; i++) {
-      out.push(...(children.get(out[i].pid) ?? []));
-    }
-    return out;
-  };
+  const children = childrenOf(procs);
   // One wrapper per task, the longest command first and the shortest wrapper
   // that contains it: `pnpm build` must not take the wrapper of
   // `pnpm build && pnpm preview`, nor two runs of one command the same start.
@@ -1299,28 +1210,9 @@ export function matchShells(
     });
     if (best < 0) continue;
     const [{ w }] = free.splice(best, 1);
-    const members = tree(w);
-    probe.set(task.id, {
-      ports: members.flatMap((p) => listeners.get(p.pid) ?? []),
-      headlessClient: members.some((p) =>
-        p !== w && !listeners.has(p.pid) && /headless/i.test(p.command)
-      ),
-      startedAtSec: nowSec - w.etimeSec,
-    });
+    probe.set(task.id, probeTree(w, children, listeners, nowSec));
   }
   return probe;
-}
-
-// `lsof -F pn`: a `p<pid>` line, then an `n<addr>:<port>` line per socket.
-export function parseListeners(output: string): Map<number, number[]> {
-  const out = new Map<number, number[]>();
-  let pid = 0;
-  for (const line of output.split("\n")) {
-    if (/^p\d+$/.test(line)) pid = Number(line.slice(1));
-    const port = line.startsWith("n") ? line.match(/:(\d+)$/) : null;
-    if (pid && port) out.set(pid, [...(out.get(pid) ?? []), Number(port[1])]);
-  }
-  return out;
 }
 
 async function probeShells(
@@ -1339,13 +1231,7 @@ async function probeShells(
     );
   if (tasks.length === 0) return new Map();
   try {
-    const ps = await capture(
-      "ps",
-      ["-ww", "-A", "-o", "pid=,ppid=,etime=,ucomm=,command="],
-      "stdout",
-    );
-    if (ps.code !== 0) return new Map();
-    const procs = parseProcRows(ps.output);
+    const procs = await readProcesses();
     const byPid = new Map(procs.map((p) => [p.pid, p]));
     let claude = byPid.get(process.pid);
     for (let i = 0; claude && claude.name !== "claude" && i < 32; i++) {
@@ -1360,21 +1246,11 @@ async function probeShells(
     }
     candidates.shift();
     if (candidates.length === 0) return new Map();
-    // lsof exits 1 when nothing listens; the output is still the answer.
-    const lsof = await capture("lsof", [
-      "-nP",
-      "-a",
-      "-iTCP",
-      "-sTCP:LISTEN",
-      "-p",
-      candidates.join(","),
-      "-Fpn",
-    ], "stdout");
     return matchShells(
       tasks,
       procs,
       claude.pid,
-      parseListeners(lsof.output),
+      await readListeners(candidates),
       Math.floor(Date.now() / 1000),
     );
   } catch {
@@ -1427,8 +1303,8 @@ export async function probeBackground(
 async function tmuxRun(
   args: string[],
 ): Promise<{ code: number; stderr: string }> {
-  const { code, output } = await capture("tmux", args, "stderr");
-  return { code, stderr: output.trim() };
+  const { code, stderr } = await run("tmux", args);
+  return { code, stderr: stderr.trim() };
 }
 
 export { appendSubagent, count, hasSubagent, parseShowOptions, removeSubagent };

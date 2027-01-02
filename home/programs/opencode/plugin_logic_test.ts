@@ -7,6 +7,7 @@ import {
   paneOptions,
   type PaneView,
   runClients,
+  serverWatch,
   type SessionView,
   vocabDigestFor,
 } from "./plugin_logic.ts";
@@ -23,6 +24,8 @@ function view(over: Partial<PaneView> = {}): PaneView {
     sessionId: ID,
     cwd: "/repo",
     sessions: [session()],
+    jobs: [],
+    servers: new Set(),
     globalForms: 0,
     otherTabs: [],
     ...over,
@@ -128,6 +131,49 @@ test("status: another tab shows only when this session has nothing to say", () =
   );
 });
 
+test("status: background work left by a finished turn keeps the pane running", () => {
+  const job = (id: string, kind: string, status = "running") => ({
+    id,
+    kind,
+    status,
+  });
+  const shown = (over: Partial<PaneView>) => {
+    const options = paneOptions(view(over));
+    return [options["@pane_status"], options["@pane_background"]];
+  };
+  const done = session({ messages: [user("go"), idle("succeeded")] });
+  const jobs = [job("a", "shell"), job("b", "shell"), job("c", "subagent")];
+
+  assertEquals(shown({ sessions: [done], jobs }), [
+    "running",
+    "shell 2 · agent 1",
+  ]);
+  // A server is left for the user, who can go on.
+  assertEquals(
+    shown({ sessions: [done], jobs, servers: new Set(["a", "b"]) }),
+    ["running", "agent 1"],
+  );
+  assertEquals(
+    shown({ jobs: [job("a", "shell")], servers: new Set(["a"]) }),
+    ["idle", undefined],
+  );
+  assertEquals(shown({ jobs: [job("a", "shell", "completed")] }), [
+    "idle",
+    undefined,
+  ]);
+  // A turn under way shows its tool, not what runs behind it.
+  assertEquals(shown({ sessions: [session({ running: true })], jobs }), [
+    "running",
+    undefined,
+  ]);
+  const failed = session({ messages: [user("go"), idle("failed", "boom")] });
+  assertEquals(shown({ sessions: [failed], jobs }), ["error", undefined]);
+  assertEquals(shown({ sessions: [session({ permissions: 1 })], jobs }), [
+    "waiting",
+    undefined,
+  ]);
+});
+
 // --- options ---
 
 test("paneOptions: the home screen is an idle opencode without a session", () => {
@@ -138,6 +184,7 @@ test("paneOptions: the home screen is an idle opencode without a session", () =>
       "@pane_status": "idle",
       "@pane_wait_reason": undefined,
       "@pane_cwd": "/repo",
+      "@pane_background": undefined,
     },
   );
 });
@@ -201,6 +248,57 @@ test("diffOps: the first write covers every key, later ones the changes", () => 
     { kind: "set", key: "@pane_status", value: "idle" },
     { kind: "unset", key: "@pane_wait_reason" },
   ]);
+});
+
+// --- serverWatch ---
+
+test("serverWatch: finds a server that opens its port later, then stops asking", async () => {
+  let at = 0;
+  let listening: number[] = [];
+  const asked: (readonly number[])[] = [];
+  const among = serverWatch((pids) => {
+    asked.push(pids);
+    return Promise.resolve(listening);
+  }, () => at);
+  const settle = () => new Promise((r) => setTimeout(r));
+  const shells = [{ id: "a", pid: 1 }, { id: "gone" }];
+
+  assertEquals([...among(shells)], []);
+  await settle();
+  among(shells);
+  assertEquals(asked, [[1]]);
+
+  // A shell not seen before is checked at once.
+  among([...shells, { id: "b", pid: 2 }]);
+  await settle();
+  assertEquals(asked, [[1], [1, 2]]);
+
+  listening = [1];
+  at = 5000;
+  among(shells);
+  await settle();
+  assertEquals([...among(shells)], ["a"]);
+  at = 10_000;
+  among(shells);
+  assertEquals(asked.length, 3);
+});
+
+test("serverWatch: a failed check is tried again", async () => {
+  let at = 0;
+  let calls = 0;
+  const among = serverWatch(() => {
+    calls++;
+    return calls === 1
+      ? Promise.reject(new Error("lsof"))
+      : Promise.resolve([1]);
+  }, () => at);
+  const shells = [{ id: "a", pid: 1 }];
+  among(shells);
+  await new Promise((r) => setTimeout(r));
+  at = 5000;
+  among(shells);
+  await new Promise((r) => setTimeout(r));
+  assertEquals([...among(shells)], ["a"]);
 });
 
 // --- runClients ---

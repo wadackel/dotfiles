@@ -5,6 +5,10 @@
 // to the server then give the same state as having watched it all along.
 
 import {
+  backgroundKind,
+  backgroundSummary,
+} from "../tmux/shared/background-shells.ts";
+import {
   ALL_PANE_OPTIONS_FOR_OPENCODE,
   maskPrompt,
   type Op,
@@ -38,12 +42,23 @@ export interface SessionView {
   messages: readonly Message[];
 }
 
+/** The fields read here of an opencode background job. */
+export interface Job {
+  id: string;
+  kind: string;
+  status: string;
+}
+
 export interface PaneView {
   /** Root of the session on screen; undefined on the home screen. */
   sessionId?: string;
   cwd?: string;
   /** The root session first, then its subagents. */
   sessions: readonly SessionView[];
+  /** The background work of those sessions. */
+  jobs: readonly Job[];
+  /** The jobs that are servers left running for the user. */
+  servers: ReadonlySet<string>;
   /** Questions that belong to no session, such as an MCP server's. */
   globalForms: number;
   /** The tabs this window has shown and that are not on screen now. */
@@ -61,7 +76,9 @@ function failure(messages: readonly Message[]): string | undefined {
   return truncate(last.error?.message?.trim() || "error", TOOL_ERROR_MAX_CHARS);
 }
 
-function statusOf(view: PaneView): { status: string; reason?: string } {
+function statusOf(
+  view: PaneView,
+): { status: string; reason?: string; background?: string } {
   const { sessions, otherTabs } = view;
   // opencode reports a session as running while it waits for an answer, and
   // shows a subagent's request in the parent's window.
@@ -77,6 +94,14 @@ function statusOf(view: PaneView): { status: string; reason?: string } {
   if (sessions.some((s) => s.running)) return { status: "running" };
   const reason = failure(sessions[0]?.messages ?? []);
   if (reason) return { status: "error", reason };
+  // opencode ends the turn while such a job runs and starts the next one by
+  // itself when the job ends, so there is nothing for the user to do yet.
+  const background = backgroundSummary(
+    view.jobs
+      .filter((j) => j.status === "running" && !view.servers.has(j.id))
+      .map((j) => backgroundKind(j.kind)),
+  );
+  if (background) return { status: "running", background };
   return { status: otherTabs.some((t) => t.busy) ? "running" : "idle" };
 }
 
@@ -111,12 +136,13 @@ function seconds(ms: number | undefined): string | undefined {
 }
 
 export function paneOptions(view: PaneView): PaneOptions {
-  const { status, reason } = statusOf(view);
+  const { status, reason, background } = statusOf(view);
   const options: PaneOptions = {
     "@pane_agent": "opencode",
     "@pane_status": status,
     "@pane_wait_reason": reason,
     "@pane_cwd": view.cwd,
+    "@pane_background": background,
   };
   if (!view.sessionId || !SESSION_ID_RE.test(view.sessionId)) return options;
 
@@ -153,6 +179,47 @@ export function diffOps(
         : { kind: "set", key, value },
     ];
   });
+}
+
+// --- Background servers ---
+
+// A server opens its port some time after it starts, often after the turn that
+// started it has ended.
+const SERVER_CHECK_MS = 5000;
+
+/**
+ * Tells which background shells are servers, from what earlier checks found.
+ * It starts the next check without waiting for it, so that a slow `lsof`
+ * never holds up the pane state.
+ */
+export function serverWatch(
+  findServers: (pids: readonly number[]) => Promise<readonly number[]>,
+  now: () => number = Date.now,
+): (shells: readonly { id: string; pid?: number }[]) => ReadonlySet<string> {
+  const servers = new Set<string>();
+  let checked = new Set<string>();
+  let checkedAt = -Infinity;
+  let checking = false;
+  return (shells) => {
+    const open = shells.flatMap(({ id, pid }) =>
+      pid === undefined || servers.has(id) ? [] : [{ id, pid }]
+    );
+    const due = now() - checkedAt >= SERVER_CHECK_MS ||
+      open.some(({ id }) => !checked.has(id));
+    if (checking || open.length === 0 || !due) return servers;
+    checking = true;
+    checked = new Set(open.map(({ id }) => id));
+    findServers(open.map(({ pid }) => pid))
+      .then((pids) => {
+        for (const { id, pid } of open) if (pids.includes(pid)) servers.add(id);
+      })
+      .catch(() => {})
+      .finally(() => {
+        checkedAt = now();
+        checking = false;
+      });
+    return servers;
+  };
 }
 
 // --- Memo ---

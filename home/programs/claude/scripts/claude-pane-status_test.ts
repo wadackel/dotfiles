@@ -23,19 +23,21 @@ import {
   matchShells,
   NO_PROBE,
   type PaneState,
-  parseEtime,
-  parseListeners,
-  parseProcRows,
   parseShowOptions,
   probeBackground,
   promptDigest,
   removeSubagent,
   type RunContext,
   selfHealOps,
-  type ShellProbe,
   unlockArgs,
 } from "./claude-pane-status.ts";
 import type { TurnFacts } from "./pane-facts.ts";
+import {
+  parseEtime,
+  parseListeners,
+  parseProcRows,
+  type ShellProbe,
+} from "../../tmux/shared/background-shells.ts";
 import {
   ALL_PANE_OPTIONS_FOR_CLAUDE as ALL_PANE_OPTIONS,
   chainSetArgs,
