@@ -864,6 +864,66 @@ describe("sheet API", () => {
     }
   });
 
+  test("rewrites formula references resolved from a concurrent rename", async () => {
+    const { host } = await setup();
+    const created = await apiJson(
+      host,
+      "/api/sheets?title=RenameConflict&filename=main.csv",
+      {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: "7\n",
+      },
+    );
+    const id = created.id;
+    const json = { "content-type": "application/json" };
+    await apiJson(host, `/api/artifacts/${id}/sheet/ops`, {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ op: "add", name: "Other" }),
+    });
+    await apiJson(
+      host,
+      `/api/artifacts/${id}/sheet/write?range=A1&format=json&sheet=Other`,
+      { method: "POST", headers: json, body: JSON.stringify([[7]]) },
+    );
+    await apiJson(
+      host,
+      `/api/artifacts/${id}/sheet/write?range=B1&format=json&sheet=main`,
+      {
+        method: "POST",
+        headers: json,
+        body: JSON.stringify([["=Other!A1*2"]]),
+      },
+    );
+    const base = await apiJson(host, `/api/artifacts/${id}/sheet`);
+    await apiJson(host, `/api/artifacts/${id}/sheet/ops`, {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ op: "rename", name: "Other", to: "Remote" }),
+    });
+    const incoming = structuredClone(base.sheets);
+    incoming[1].name = "Local";
+    const put = await api(host, `/api/artifacts/${id}/sheet`, {
+      method: "PUT",
+      headers: json,
+      body: JSON.stringify({
+        sheets: incoming,
+        clientId: "c-conflict",
+        baseVersion: base.version,
+        baseSheets: base.sheets,
+      }),
+    });
+    expect(put.status).toBe(200);
+    const saved = await apiJson(host, `/api/artifacts/${id}/sheet`);
+    expect(saved.sheets.map((sheet: any) => sheet.name)).toEqual([
+      "main",
+      "Local",
+    ]);
+    expect(saved.sheets[0].data[0][1].f).toBe("=Local!A1*2");
+    expect(saved.sheets[0].data[0][1].v).toBe(14);
+  });
+
   test("rewrites cross-sheet formulas when the browser renames a sheet", async () => {
     const { host } = await setup();
     const created = await apiJson(

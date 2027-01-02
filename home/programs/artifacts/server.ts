@@ -293,9 +293,13 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
           const base = normalizeSheets(body.baseSheets);
           const incoming = normalizeSheets(body.sheets);
           const mergedSheets = mergeWorkbooks(base, incoming, current.sheets);
-          const remoteRenamed = rewriteRenamedSheets(base, mergedSheets);
-          next = remoteRenamed.sheets;
-          rewrittenChanged = remoteRenamed.changed;
+          const baseRenamed = rewriteRenamedSheets(base, mergedSheets);
+          const currentRenamed = rewriteRenamedSheets(
+            current.sheets,
+            baseRenamed.sheets,
+          );
+          next = currentRenamed.sheets;
+          rewrittenChanged = baseRenamed.changed || currentRenamed.changed;
           merged = true;
         } else {
           const normalized = normalizeSheets(body.sheets);
