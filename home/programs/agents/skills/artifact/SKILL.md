@@ -99,7 +99,7 @@ artifact sheet duplicate <id> "Raw" --as "Raw copy"
 - Browser edits and CLI writes share the same workbook. The browser saves automatically; `sheet write` and `import` appear in open sheets immediately. When editing the same cells concurrently, the last write wins.
 - The sheet UI has Import and Export buttons. Mention the URL to the user; they edit in the browser, then you can read the latest state via `artifact sheet read`.
 - XLSX import does not support macros, external links, or complex charts; the CLI prints warnings for parts it skipped.
-- Named ranges are not supported by the sheet engine; refer to cells or ranges explicitly (for example `A1:B5` or `Other!A1`).
+- Named ranges are not supported by the sheet engine; refer to cells or ranges explicitly (for example `A1:B5` or `Other!A1`). Host recalculation also rejects `REGEX*` functions and overly large formula outputs/ranges.
 
 ## Notes
 

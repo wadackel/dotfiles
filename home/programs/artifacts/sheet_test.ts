@@ -294,12 +294,26 @@ describe("sheet workbook", () => {
       })
     ).toThrow(SheetError);
 
+    for (
+      const formula of [
+        "=DEC2BIN(1,500000000)",
+        '=HEX2OCT("F",500000000)',
+        '=REGEXREPLACE("aaaa","a","bb")',
+        '=REGEXMATCH("a","(a+)+$")',
+      ]
+    ) {
+      sheets = createWorkbookFromRows([[1]], "S");
+      expect(() => writeSheetRange(sheets, { range: "B1", rows: [[formula]] }))
+        .toThrow(SheetError);
+    }
+
     sheets = createWorkbookFromRows([[1]], "S");
     const ok = writeSheetRange(sheets, {
       range: "B1",
-      rows: [['=REPT("A",5)']],
+      rows: [['=REPT("A",5)', '=DEC2BIN(5,8)&"x"']],
     });
     expect(ok[0]!.data[0]![1]!.v).toBe("AAAAA");
+    expect(ok[0]!.data[0]![2]!.v).toBe("00000101x");
   });
 
   test("stops parsing delimited input as soon as row or column limits pass", () => {

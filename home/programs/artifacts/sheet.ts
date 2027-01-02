@@ -539,7 +539,60 @@ function guardFormulaCall(
     fail(
       `Formula result exceeds ${MAX_FORMULA_RESULT_STRING} characters`,
     );
+  if (
+    [
+      "BIN2HEX",
+      "BIN2OCT",
+      "DEC2BIN",
+      "DEC2HEX",
+      "DEC2OCT",
+      "HEX2BIN",
+      "HEX2OCT",
+      "OCT2BIN",
+      "OCT2HEX",
+    ].includes(name)
+  ) {
+    const places = Number(params[1]);
+    if (Number.isFinite(places) && places > MAX_FORMULA_RESULT_STRING) {
+      tooLong();
+    }
+    return;
+  }
   switch (name) {
+    case "REGEXEXTRACT":
+    case "REGEXMATCH":
+    case "REGEXREPLACE":
+      fail("Regular expression functions are not supported");
+      return;
+    case "WORKDAY":
+    case "WORKDAY.INTL":
+    case "WORKDAYINTL": {
+      const days = Number(params[1]);
+      if (Number.isFinite(days) && Math.abs(days) > 1_000_000) {
+        fail("Formula date span is too large");
+      }
+      return;
+    }
+    case "NETWORKDAYS":
+    case "NETWORKDAYS.INTL":
+    case "NETWORKDAYSINTL": {
+      const start = Number(params[0]);
+      const end = Number(params[1]);
+      if (
+        Number.isFinite(start) && Number.isFinite(end) &&
+        Math.abs(start - end) > 1_000_000
+      ) {
+        fail("Formula date span is too large");
+      }
+      return;
+    }
+    case "CRITBINOM": {
+      const trials = Number(params[0]);
+      if (Number.isFinite(trials) && trials > 10_000) {
+        fail("Formula trial count is too large");
+      }
+      return;
+    }
     case "REPT": {
       const textLength = formulaTextLength(params[0]);
       const count = Number(params[1]);
@@ -673,6 +726,7 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
   let limitError: SheetError | null = null;
   let passOutputChars = 0;
   let passArrayCells = 0;
+  let currentRangeCells = 0;
   const fail: FormulaFail = (message) => {
     if (!limitError) limitError = new SheetError(message);
     throw new Error(message);
@@ -682,6 +736,7 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
     const originalParse = parser.parse;
     parser.parse = function (expression: string, options: unknown) {
       limitError = null;
+      currentRangeCells = 0;
       if (Date.now() > deadline) {
         fail("Formula recalculation exceeded the time limit");
       }
@@ -748,8 +803,9 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
         const cols = startCol < 0 || endCol < 0
           ? MAX_SHEET_COLS
           : Math.abs(endCol - startCol) + 1;
-        if (rows * cols > MAX_FORMULA_RANGE_CELLS) {
-          fail("Formula range is too large");
+        currentRangeCells += rows * cols;
+        if (currentRangeCells > MAX_FORMULA_RANGE_CELLS) {
+          fail("Formula ranges are too large");
         }
       }
       return originalEmit.call(this, event, ...args);
