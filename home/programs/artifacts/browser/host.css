@@ -106,6 +106,7 @@ a {
 .artifact-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  align-items: start;
   gap: 14px;
 }
 
@@ -143,6 +144,10 @@ a {
   line-height: 1.35;
   font-weight: 650;
   overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
 }
 
 .card-meta {

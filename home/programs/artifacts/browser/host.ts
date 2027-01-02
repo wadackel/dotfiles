@@ -7,6 +7,7 @@ import {
   type HostEvent,
   type PageArtifact,
   pageConfig,
+  responseError,
   setStatus,
   subscribeEvents,
 } from "./common.ts";
@@ -171,6 +172,8 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
         token,
         `/api/artifacts/${encodeURIComponent(artifact.id)}`,
       );
+      document.title = meta.title;
+      iframe.title = meta.title;
       if (meta.version !== loadedVersion) loadVersion(meta.version);
     } catch {
       // The connection status already reports transport failures.
@@ -241,7 +244,9 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
             `${base}/data/item?key=${encodeURIComponent(key)}`,
           );
           if (res.status === 404) return undefined;
-          if (!res.ok) throw new Error(`data.get failed (${res.status})`);
+          if (!res.ok) {
+            throw await responseError(res, `data.get failed (${res.status})`);
+          }
           return await res.json();
         }
         case "data.set": {
@@ -255,7 +260,7 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
               "data.set expects a JSON value; use delete to remove a key",
             );
           }
-          const res = await api(
+          await apiJson(
             token,
             `${base}/data/item?key=${encodeURIComponent(key)}`,
             {
@@ -264,7 +269,6 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
               body: JSON.stringify({ value, clientId }),
             },
           );
-          if (!res.ok) throw new Error(`data.set failed (${res.status})`);
           return null;
         }
         case "data.delete": {
@@ -280,13 +284,16 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
             { method: "DELETE" },
           );
           if (res.status === 404) return null;
-          if (!res.ok) throw new Error(`data.delete failed (${res.status})`);
+          if (!res.ok) {
+            throw await responseError(
+              res,
+              `data.delete failed (${res.status})`,
+            );
+          }
           return null;
         }
         case "data.list": {
-          const res = await api(token, `${base}/data`);
-          if (!res.ok) throw new Error(`data.list failed (${res.status})`);
-          return await res.json();
+          return await apiJson(token, `${base}/data`);
         }
         default:
           throw new Error(`Unknown data method: ${String(message.method)}`);
@@ -307,6 +314,13 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
   subscribeEvents(
     token,
     (event: HostEvent) => {
+      if (
+        event.type === "artifact.updated" && event.artifact.id === artifact.id
+      ) {
+        document.title = event.artifact.title;
+        iframe.title = event.artifact.title;
+        return;
+      }
       if (event.type === "files" && event.artifactId === artifact.id) {
         if (event.version !== loadedVersion) loadVersion(event.version);
         return;

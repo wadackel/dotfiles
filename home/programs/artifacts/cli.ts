@@ -37,7 +37,7 @@ Sheets
   artifact sheet add <id> --name <name>
   artifact sheet rename <id> <from> <to>
   artifact sheet remove <id> <name>
-  artifact sheet duplicate <id> <name> --as <new-name>
+  artifact sheet duplicate <id> <name> [--as <new-name>]
 `;
 
 function fail(message: string): never {
@@ -564,7 +564,11 @@ async function main(argv: string[]): Promise<void> {
           json: { op: "add", name: values.name },
         },
       );
-      console.log(`Added sheet ${values.name} (version ${result.version})`);
+      console.log(
+        `Added sheet ${
+          result.name ?? values.name.trim()
+        } (version ${result.version})`,
+      );
       return;
     }
     if (verb === "rename") {
@@ -610,7 +614,11 @@ async function main(argv: string[]): Promise<void> {
           json: { op: "duplicate", name: positionals[1]!, as: values.as },
         },
       );
-      console.log(`Duplicated sheet (version ${result.version})`);
+      console.log(
+        `Duplicated sheet ${
+          result.name ?? positionals[1]
+        } (version ${result.version})`,
+      );
       return;
     }
     fail(

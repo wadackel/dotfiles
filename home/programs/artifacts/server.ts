@@ -76,8 +76,9 @@ type HostEvent =
   };
 
 const JSON_LIMIT = 16 * 1024 * 1024;
-const UPLOAD_JSON_LIMIT = 150 * 1024 * 1024;
-const UPLOAD_LIMIT = 160 * 1024 * 1024;
+// Sheet saves carry both the incoming workbook and the stale-client base, so a
+// valid workbook near the cell limit can exceed the old 150MB request ceiling.
+const UPLOAD_JSON_LIMIT = 512 * 1024 * 1024;
 const SHEET_UPLOAD_LIMIT = 64 * 1024 * 1024;
 const SHEET_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'";
@@ -144,11 +145,16 @@ async function readJson(
 ): Promise<any> {
   const buf = await readBody(req, limit);
   if (buf.byteLength === 0) return {};
+  let parsed: unknown;
   try {
-    return JSON.parse(buf.toString("utf8"));
+    parsed = JSON.parse(buf.toString("utf8"));
   } catch {
     throw new ArtifactError("Invalid JSON body");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ArtifactError("JSON body must be an object");
+  }
+  return parsed;
 }
 
 function decodeSegments(rawPath: string): string[] {
@@ -391,9 +397,11 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
       const result = await withLock(id, () => {
         const { sheets } = store.getSheet(id);
         let next = sheets;
+        let appliedName = name.trim();
         if (op === "add") next = addSheet(sheets, name);
         else if (op === "rename") {
           next = renameSheet(sheets, name, String(body.to ?? ""));
+          appliedName = String(body.to ?? "").trim();
         } else if (op === "remove") next = removeSheet(sheets, name);
         else if (op === "duplicate") {
           next = duplicateSheet(
@@ -403,6 +411,12 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
           );
         } else throw new ArtifactError("Unknown sheet operation");
         const saved = store.saveSheet(id, next);
+        if (op === "add" || op === "duplicate") {
+          const previousIds = new Set(sheets.map((sheet) => sheet.id));
+          appliedName = saved.sheets.find((sheet) =>
+            !previousIds.has(sheet.id)
+          )?.name ?? appliedName;
+        }
         if (saved.changed) {
           broadcast({
             type: "sheet",
@@ -414,6 +428,7 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
         return {
           version: saved.meta.version,
           changed: saved.changed,
+          name: appliedName,
           sheets: saved.sheets.map((sheet) => ({
             name: sheet.name,
             id: sheet.id,
@@ -750,6 +765,14 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
           res.end(bytes);
           return;
         }
+        if (method === "GET") {
+          sendHtml(res, 404, notFoundHtml());
+          return;
+        }
+      }
+      if (segments[0] === "a" && method === "GET") {
+        sendHtml(res, 404, notFoundHtml());
+        return;
       }
       throw new ArtifactError("Not found", 404);
     } catch (error) {

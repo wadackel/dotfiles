@@ -41,6 +41,30 @@ interface SheetPageConfig {
   artifact: { id: string; title: string; kind: "sheet"; version: number };
 }
 
+function cellEditorActive(): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) return false;
+  return active.id === "luckysheet-rich-text-editor" ||
+    active.closest(".luckysheet-input-box") !== null;
+}
+
+function friendlyImportError(message: string): string {
+  if (/Unable to (read|parse) XLSX/i.test(message)) {
+    return "XLSX ファイルを読み込めませんでした。ファイルが壊れているか、対応していない形式です。";
+  }
+  if (/Failed to fetch|NetworkError|Load failed/i.test(message)) {
+    return "接続できませんでした。artifact ホストが起動しているか確認してください。";
+  }
+  return message;
+}
+
+function friendlyExportError(message: string): string {
+  if (/Failed to fetch|NetworkError|Load failed/i.test(message)) {
+    return "書き出しに失敗しました。接続を確認してください。";
+  }
+  return message;
+}
+
 function toFortuneInput(sheets: Sheet[]): any[] {
   return sheets.map((sheet) => {
     const { data, celldata: _celldata, ...rest } = sheet;
@@ -95,6 +119,8 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
   const importingRef = useRef(false);
   const loadingRef = useRef(false);
   const reloadNeededRef = useRef(false);
+  const ignoreInitialChangeRef = useRef(false);
+  const editWaitTimerRef = useRef<number | undefined>(undefined);
   const saveTimerRef = useRef<number | undefined>(undefined);
   const retryTimerRef = useRef<number | undefined>(undefined);
   const retryDelayRef = useRef(500);
@@ -128,8 +154,41 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
     networkFailedRef.current = false;
     if (mountedRef.current) setConnected(true);
   };
+  const markDeleted = () => {
+    window.clearTimeout(saveTimerRef.current);
+    if (editWaitTimerRef.current !== undefined) {
+      window.clearTimeout(editWaitTimerRef.current);
+      editWaitTimerRef.current = undefined;
+    }
+    clearRetry();
+    pendingRef.current = null;
+    if (mountedRef.current) {
+      setSheets(null);
+      setSaveError(null);
+      setNotice(null);
+      setLoadError("この artifact は削除されました。");
+    }
+  };
 
   const load = useCallback(async () => {
+    if (cellEditorActive()) {
+      reloadNeededRef.current = true;
+      const waitForEditor = () => {
+        if (editWaitTimerRef.current !== undefined) return;
+        editWaitTimerRef.current = window.setTimeout(() => {
+          editWaitTimerRef.current = undefined;
+          if (!mountedRef.current) return;
+          if (cellEditorActive()) {
+            reloadNeededRef.current = true;
+            waitForEditor();
+            return;
+          }
+          if (reloadNeededRef.current) void loadRef.current();
+        }, 150);
+      };
+      waitForEditor();
+      return;
+    }
     if (loadingRef.current) {
       reloadNeededRef.current = true;
       return;
@@ -171,16 +230,24 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
         version: data.version,
         sheets: structuredClone(data.sheets),
       };
+      ignoreInitialChangeRef.current = true;
       setSheets(data.sheets);
       setReloadKey((key) => key + 1);
       setLoadError(null);
       setSaveError(null);
       reloadNeededRef.current = false;
       succeeded = true;
-      if (data.meta?.title) setTitle(data.meta.title);
+      if (data.meta?.title) {
+        setTitle(data.meta.title);
+        document.title = data.meta.title;
+      }
     } catch (error) {
       if (!mountedRef.current) return;
-      setLoadError((error as Error).message);
+      if (error instanceof ApiError && error.status === 404) {
+        markDeleted();
+      } else {
+        setLoadError((error as Error).message);
+      }
     } finally {
       loadingRef.current = false;
       if (
@@ -250,6 +317,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
                   version: result.version,
                   sheets: structuredClone(result.sheets),
                 };
+                ignoreInitialChangeRef.current = true;
                 if (mountedRef.current) {
                   setSheets(result.sheets);
                   setReloadKey((key) => key + 1);
@@ -269,6 +337,10 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
               setNotice(null);
             }
           } catch (error) {
+            if (error instanceof ApiError && error.status === 404) {
+              markDeleted();
+              break;
+            }
             if (!pendingRef.current) pendingRef.current = snapshot;
             const retryable = !(error instanceof ApiError) ||
               error.status >= 500;
@@ -279,7 +351,11 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
             if (retryable) scheduleRetry();
             if (mountedRef.current) {
               setSaveError((error as Error).message);
-              setNotice("保存できませんでした。接続が戻ると再試行します。");
+              setNotice(
+                retryable
+                  ? "保存できませんでした。接続が戻ると再試行します。"
+                  : "保存できませんでした。",
+              );
             }
             break;
           }
@@ -301,6 +377,13 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
   };
 
   const scheduleSave = useCallback((data: any[]) => {
+    // FortuneSheet fires onChange once while hydrating the initial workbook.
+    // Ignoring that hydration call avoids an unnecessary (and for large
+    // workbooks, oversized) autosave before the user edits anything.
+    if (ignoreInitialChangeRef.current) {
+      ignoreInitialChangeRef.current = false;
+      return;
+    }
     if (importingRef.current) {
       pendingRef.current = data as Sheet[];
       window.clearTimeout(saveTimerRef.current);
@@ -326,7 +409,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
     }
     if (pendingRef.current || savingRef.current) {
       throw new Error(
-        "保存できていない変更があるため書き出せません。再接続後に再試行してください。",
+        "保存できていない変更があるため書き出せません。保存エラーを確認してください。",
       );
     }
   };
@@ -364,13 +447,14 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
         ) {
           if (typeof event.artifact.title === "string") {
             setTitle(event.artifact.title);
+            document.title = event.artifact.title;
           }
           return;
         }
         if (
           event.type === "artifact.deleted" && event.id === artifact.id
         ) {
-          setLoadError("この artifact は削除されました。");
+          markDeleted();
         }
       },
       (ok) => {
@@ -396,6 +480,10 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
       stop();
       window.removeEventListener("online", onOnline);
       window.clearTimeout(saveTimerRef.current);
+      if (editWaitTimerRef.current !== undefined) {
+        window.clearTimeout(editWaitTimerRef.current);
+        editWaitTimerRef.current = undefined;
+      }
       clearRetry();
     };
   }, [token, artifact.id, clientId]);
@@ -461,7 +549,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
       if (!pendingRef.current && pendingBeforeImport) {
         pendingRef.current = pendingBeforeImport;
       }
-      setNotice((error as Error).message);
+      setNotice(friendlyImportError((error as Error).message));
     } finally {
       importingRef.current = false;
       setImporting(false);
@@ -515,7 +603,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 2000);
     } catch (error) {
-      setNotice((error as Error).message);
+      setNotice(friendlyExportError((error as Error).message));
     }
   };
 
@@ -557,6 +645,8 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
             type="file"
             accept=".xlsx,.csv,.tsv"
             className="sheet-file-input"
+            tabIndex={-1}
+            aria-hidden="true"
             onChange={(event) => {
               const file = event.target.files?.[0];
               event.target.value = "";

@@ -72,6 +72,22 @@ export class ApiError extends Error {
   }
 }
 
+export async function responseError(
+  res: Response,
+  fallback: string,
+): Promise<ApiError> {
+  let message = fallback;
+  try {
+    const body = await res.json();
+    if (body && typeof body.error === "string" && body.error) {
+      message = body.error;
+    }
+  } catch {
+    // Keep the fallback status message.
+  }
+  return new ApiError(message, res.status);
+}
+
 export async function apiJson<T = any>(
   token: string,
   path: string,

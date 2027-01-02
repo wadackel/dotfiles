@@ -336,19 +336,24 @@ export class ArtifactStore {
     const files = input.uploads === undefined
       ? undefined
       : decodeUploads(input.uploads);
+    if (!files && title === existing.title) {
+      return { meta: existing, filesChanged: false };
+    }
     if (files) writeFilesAtomic(this.artifactDir(id), files);
     const meta: ArtifactMeta = {
       ...existing,
       title,
       updatedAt: Date.now(),
-      version: existing.version + 1,
+      // A title-only edit changes neither files nor the content revision used
+      // by open viewers to decide whether to reload the iframe.
+      version: files ? existing.version + 1 : existing.version,
     };
     this.writeMeta(meta);
     return { meta, filesChanged: files !== undefined };
   }
 
   readFiles(id: string): FileEntry[] {
-    this.requireMeta(id);
+    this.requireKind(id, "html");
     return readDirectoryFiles(join(this.artifactDir(id), "files"));
   }
 
@@ -505,11 +510,12 @@ export class ArtifactStore {
   updateMetaTitle(id: string, titleInput: unknown): ArtifactMeta {
     const existing = this.requireMeta(id);
     const title = validateTitle(titleInput);
+    if (title === existing.title) return existing;
     const meta: ArtifactMeta = {
       ...existing,
       title,
       updatedAt: Date.now(),
-      version: existing.version + 1,
+      version: existing.version,
     };
     this.writeMeta(meta);
     return meta;

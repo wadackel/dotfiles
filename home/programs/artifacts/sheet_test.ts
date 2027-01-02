@@ -529,7 +529,148 @@ describe("sheet workbook", () => {
     for (const index of [1000, 1001, 1002, 1003]) {
       expect(typeof sheets[0]!.data[index]![0]!.v).toBe("number");
     }
-    expect(typeof sheets[0]!.data[1004]![0]!.v).toBe("string");
+    expect(typeof sheets[0]!.data[1004]![0]!.v).toBe("number");
     expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  test("evaluates dates as serials and common lookup/logical/text functions", () => {
+    const sheets = createWorkbookFromRows([
+      [1, "one", 10],
+      [2, "two", 20],
+      [3, "three", 30],
+      [
+        "=VLOOKUP(2,A1:C3,2,FALSE)",
+        "=HLOOKUP(1,A1:C3,2,FALSE)",
+        "=AND(TRUE,FALSE)",
+        "=OR(TRUE,FALSE)",
+      ],
+      [
+        '=TEXT(1234.5,"#,##0.00")',
+        '=JOIN("-",B1:B3)',
+        '=IFERROR(1/0,"err")',
+        '=IFERROR(1,"err")',
+      ],
+      [
+        "=ISBLANK(Z99)",
+        "=DATE(2024,2,29)",
+        "=DATE(2024,2,29)+1",
+        "=INT(DATE(2024,2,29))",
+      ],
+      [
+        "=TODAY()",
+        "=TODAY()+1",
+        "=YEAR(DATE(2024,2,29))",
+        "=DATE(2024,2,29)>TODAY()",
+      ],
+    ], "Sheet1");
+    const cell = (r: number, c: number) => sheets[0]!.data[r]![c]!;
+    expect(cell(3, 0).v).toBe("two");
+    expect(cell(3, 1).v).toBe(2);
+    expect(cell(3, 2).v).toBe(false);
+    expect(cell(3, 3).v).toBe(true);
+    expect(cell(4, 0).v).toBe("1,234.50");
+    expect(cell(4, 0).m).toBe("1,234.50");
+    expect(cell(4, 1).v).toBe("one-two-three");
+    expect(cell(4, 2).v).toBe("err");
+    expect(cell(4, 3).v).toBe(1);
+    expect(cell(5, 0).v).toBe(true);
+    expect(cell(5, 1).v).toBe(45351);
+    expect(cell(5, 2).v).toBe(45352);
+    expect(cell(5, 3).v).toBe(45351);
+    expect(typeof cell(6, 0).v).toBe("number");
+    expect(cell(6, 1).v).toBe(cell(6, 0).v + 1);
+    expect(cell(6, 2).v).toBe(2024);
+    expect(cell(6, 3).v).toBe(false);
+    expect(cell(5, 1).f).toBe("=DATE(2024,2,29)");
+  });
+
+  test("resolves cross-sheet references case-insensitively without rewriting the formula", () => {
+    const main = createWorkbookFromRows(
+      [["=data!A1*2", "=Data!A1*2"]],
+      "Main",
+    );
+    const data = createWorkbookFromRows([[5]], "Data")[0]!;
+    const sheets = writeSheetRange([...main, { ...data, order: 1 }], {
+      sheet: "Main",
+      range: "C1",
+      rows: [[1]],
+    });
+    expect(sheets[0]!.data[0]![0]!.v).toBe(10);
+    expect(sheets[0]!.data[0]![1]!.v).toBe(10);
+    const parsed = JSON.parse(
+      readSheets(sheets, { sheet: "Main", range: "A1:B1", format: "json" }),
+    );
+    expect(parsed.sheets[0].formulas).toEqual([[
+      "=data!A1*2",
+      "=Data!A1*2",
+    ]]);
+  });
+
+  test("preserves cell formatting when writing ranges", () => {
+    let sheets = createWorkbookFromRows([["a"]], "S");
+    Object.assign(sheets[0]!.data[0]![0]!, {
+      bg: "#ff0000",
+      bl: 1,
+      fc: "#00ff00",
+      ct: { fa: "0.00", t: "s" },
+    });
+    sheets = writeSheetRange(sheets, { range: "A1", rows: [["changed"]] });
+    const cell = sheets[0]!.data[0]![0]!;
+    expect(cell.v).toBe("changed");
+    expect(cell.bg).toBe("#ff0000");
+    expect(cell.bl).toBe(1);
+    expect(cell.fc).toBe("#00ff00");
+    expect(cell.ct?.fa).toBe("0.00");
+  });
+
+  test("validates sheet names and honors sheet selection in XLSX I/O", async () => {
+    let sheets = createWorkbookFromRows([["a"]], "Imp");
+    expect(() => addSheet(sheets, "a/b")).toThrow(SheetError);
+    expect(() => addSheet(sheets, "x[y]")).toThrow(SheetError);
+    expect(() => renameSheet(sheets, "Imp", "a/b")).toThrow(SheetError);
+    expect(() => duplicateSheet(sheets, "Imp", "a/b")).toThrow(SheetError);
+
+    const importedCsv = await importIntoWorkbook(sheets, {
+      filename: "imp.csv",
+      bytes: new TextEncoder().encode("new,2\n"),
+    });
+    expect(importedCsv.sheets.map((s) => s.name)).toEqual(["Imp"]);
+    expect(importedCsv.sheets[0]!.data[0]![0]!.v).toBe("new");
+
+    const sourceWb = new ExcelJS.Workbook();
+    sourceWb.addWorksheet("src").getCell("A1").value = 9;
+    const sourceBytes = new Uint8Array(await sourceWb.xlsx.writeBuffer());
+    const created = await createWorkbookFromSource({
+      filename: "src.xlsx",
+      bytes: sourceBytes,
+      sheetName: "Main",
+    });
+    expect(created.sheets.map((s) => s.name)).toEqual(["Main"]);
+
+    const multiWb = new ExcelJS.Workbook();
+    multiWb.addWorksheet("Alpha").getCell("A1").value = 11;
+    multiWb.addWorksheet("Beta").getCell("A1").value = 22;
+    const multiBytes = new Uint8Array(await multiWb.xlsx.writeBuffer());
+    const multi = await createWorkbookFromSource({
+      filename: "multi.xlsx",
+      bytes: multiBytes,
+    });
+    const onlyBeta = await exportWorkbook(multi.sheets, "xlsx", "Beta");
+    const betaBook = new ExcelJS.Workbook();
+    await betaBook.xlsx.load(onlyBeta as any);
+    expect(betaBook.worksheets.map((ws) => ws.name)).toEqual(["Beta"]);
+
+    const base = createWorkbookFromRows([["a"]], "Imp");
+    const extra = addSheet(base, "Extra");
+    const target = await importIntoWorkbook(extra, {
+      filename: "src.xlsx",
+      bytes: sourceBytes,
+      sheetName: "Extra",
+    });
+    expect(target.sheets.map((s) => s.name)).toEqual(["Imp", "Extra"]);
+    const extraSheet = target.sheets.find((s) => s.name === "Extra")!;
+    expect(extraSheet.data[0]![0]!.v).toBe(9);
+    expect(target.sheets.find((s) => s.name === "Imp")!.data[0]![0]!.v)
+      .toBe("a");
   });
 });

@@ -271,6 +271,18 @@ describe("HTML artifacts and data API", () => {
     expect(await apiJson(host, `/api/artifacts/${created.id}/data`)).toEqual({
       feedback: { pick: "B", memo: "ok" },
     });
+    const titleOnly = await apiJson(host, `/api/artifacts/${created.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Mock one title only" }),
+    });
+    expect(titleOnly.title).toBe("Mock one title only");
+    expect(titleOnly.version).toBe(2);
+    const titleEvent = await stream.waitFor((event) =>
+      event.type === "artifact.updated" &&
+      event.artifact.title === "Mock one title only"
+    );
+    expect(titleEvent.artifact.version).toBe(2);
     const rawUpdated = await fetch(
       `${host.url}/a/${created.id}/raw/index.html`,
     );
@@ -394,6 +406,40 @@ describe("HTML artifacts and data API", () => {
     });
   });
 
+  test("rejects non-object JSON bodies and serves styled 404 pages under /a/", async () => {
+    const { host } = await setup();
+    const created = await apiJson(host, "/api/artifacts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Null body",
+        files: fileUploads({ "index.html": "<!doctype html><p>ok" }),
+      }),
+    });
+    const nullBody = await api(host, "/api/artifacts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "null",
+    });
+    expect(nullBody.status).toBe(400);
+    expect((await nullBody.json() as { error: string }).error).toBe(
+      "JSON body must be an object",
+    );
+    const nullPatch = await api(host, `/api/artifacts/${created.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: "null",
+    });
+    expect(nullPatch.status).toBe(400);
+    for (const path of ["/a/", `/a/${created.id}/nope`]) {
+      const res = await fetch(`${host.url}${path}`);
+      expect(res.status).toBe(404);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      const html = await res.text();
+      expect(html).toContain("この artifact は見つかりません。");
+    }
+  });
+
   test("broadcasts data deletions with the acting client id", async () => {
     const { host } = await setup();
     const stream = await eventsFor(host);
@@ -514,6 +560,8 @@ describe("sheet API", () => {
     const workbook = await apiJson(host, `/api/artifacts/${created.id}/sheet`);
     expect(workbook.sheets[0].name).toBe("tasks");
     expect(workbook.sheets[0].data[1][1].v).toBe(10);
+    expect((await api(host, `/api/artifacts/${created.id}/files`)).status)
+      .toBe(400);
 
     const readJson = await apiJson(
       host,
@@ -1151,14 +1199,33 @@ describe("artifact CLI", () => {
     ]);
     expect(imported.code).toBe(0);
 
+    const badPull = await cli(host, dir, [
+      "pull",
+      sheetInfo.id,
+      join(dir, "pulled-sheet"),
+    ]);
+    expect(badPull.code).toBe(1);
+    expect(badPull.stderr).toContain("not a html artifact");
+
+    const badAdd = await cli(host, dir, [
+      "sheet",
+      "add",
+      sheetInfo.id,
+      "--name",
+      "a/b",
+    ]);
+    expect(badAdd.code).toBe(1);
+    expect(badAdd.stderr).toContain("invalid characters");
+
     const add = await cli(host, dir, [
       "sheet",
       "add",
       sheetInfo.id,
       "--name",
-      "Extra",
+      "  Extra  ",
     ]);
     expect(add.code).toBe(0);
+    expect(add.stdout).toContain("Added sheet Extra");
     const rename = await cli(host, dir, [
       "sheet",
       "rename",
@@ -1167,6 +1234,15 @@ describe("artifact CLI", () => {
       "Renamed",
     ]);
     expect(rename.code).toBe(0);
+
+    const duplicate = await cli(host, dir, [
+      "sheet",
+      "duplicate",
+      sheetInfo.id,
+      "Renamed",
+    ]);
+    expect(duplicate.code).toBe(0);
+    expect(duplicate.stdout).toContain("Duplicated sheet Renamed (copy)");
 
     const del = await cli(host, dir, ["delete", sheetInfo.id]);
     expect(del.code).toBe(0);
