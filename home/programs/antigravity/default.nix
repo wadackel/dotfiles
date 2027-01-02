@@ -166,6 +166,11 @@ in
     ../agents/shared/vault-policy.md
   ];
 
+  # The shared artifact skill is published globally for agy only; Claude keeps
+  # its built-in artifacts.
+  home.file.".gemini/config/skills/artifact".source =
+    config.lib.file.mkOutOfStoreSymlink "${home}/dotfiles/home/programs/agents/skills/artifact";
+
   # Fails the switch on purpose, like codexConfig: a merge that could not run
   # leaves settings.json in an unknown state.
   home.activation.agySettings = lib.hm.dag.entryAfter [ "installDotfilesDeps" ] ''

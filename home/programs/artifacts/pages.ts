@@ -1,0 +1,202 @@
+import type { ArtifactMeta } from "./store.ts";
+
+export function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function inlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
+
+const HEAD =
+  `<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="color-scheme" content="light dark">`;
+
+export function libraryHtml(token: string): string {
+  const config = inlineJson({ page: "library", token });
+  return `<!doctype html>
+<html lang="ja">
+<head>${HEAD}<link rel="stylesheet" href="/__web/host.css"><title>Artifacts</title></head>
+<body data-page="library">
+<script>window.__ARTIFACT_PAGE__ = ${config};</script>
+<div id="library-app" class="library">
+  <header class="library-header">
+    <div>
+      <p class="eyebrow">Local artifact host</p>
+      <h1>Artifacts</h1>
+    </div>
+    <input id="library-filter" class="filter" type="search" placeholder="タイトルで絞り込む" aria-label="タイトルで絞り込む" autocomplete="off">
+  </header>
+  <p id="library-status" class="status" hidden>再接続中…</p>
+  <p id="library-error" class="error" hidden></p>
+  <main id="library-list" class="artifact-grid" aria-live="polite">
+    <p class="empty">読み込み中…</p>
+  </main>
+</div>
+<script type="module" src="/__web/host.js"></script>
+</body>
+</html>
+`;
+}
+
+export function htmlArtifactHtml(token: string, meta: ArtifactMeta): string {
+  const config = inlineJson({
+    page: "html",
+    token,
+    artifact: {
+      id: meta.id,
+      title: meta.title,
+      kind: meta.kind,
+      version: meta.version,
+    },
+  });
+  const src = `/a/${
+    encodeURIComponent(meta.id)
+  }/raw/index.html?v=${meta.version}`;
+  return `<!doctype html>
+<html lang="ja">
+<head>${HEAD}<link rel="stylesheet" href="/__web/host.css"><title>${
+    escapeHtml(meta.title)
+  }</title></head>
+<body data-page="html">
+<script>window.__ARTIFACT_PAGE__ = ${config};</script>
+<div id="html-shell" class="html-shell">
+  <iframe id="artifact-frame" class="artifact-frame" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" src="${src}" title="${
+    escapeHtml(meta.title)
+  }"></iframe>
+</div>
+<div id="connection-status" class="connection-status" hidden>再接続中…</div>
+<script type="module" src="/__web/host.js"></script>
+</body>
+</html>
+`;
+}
+
+export function sheetArtifactHtml(token: string, meta: ArtifactMeta): string {
+  const config = inlineJson({
+    page: "sheet",
+    token,
+    artifact: {
+      id: meta.id,
+      title: meta.title,
+      kind: meta.kind,
+      version: meta.version,
+    },
+  });
+  return `<!doctype html>
+<html lang="ja">
+<head>${HEAD}<link rel="stylesheet" href="/__web/sheet.css"><title>${
+    escapeHtml(meta.title)
+  }</title></head>
+<body data-page="sheet">
+<script>window.__ARTIFACT_PAGE__ = ${config};</script>
+<div id="root"></div>
+<script type="module" src="/__web/sheet.js"></script>
+</body>
+</html>
+`;
+}
+
+export function notFoundHtml(): string {
+  return `<!doctype html>
+<html lang="ja">
+<head>${HEAD}<link rel="stylesheet" href="/__web/host.css"><title>Not found</title></head>
+<body data-page="not-found">
+<div class="library"><div class="empty-state"><h1>404</h1><p>この artifact は見つかりません。</p><a href="/">ライブラリへ戻る</a></div></div>
+</body>
+</html>
+`;
+}
+
+export const RUNTIME_SCRIPT = `(() => {
+  const pending = new Map();
+  const subscribers = new Map();
+  let sequence = 0;
+  const hasParent = Boolean(window.parent && window.parent !== window);
+  const call = (method, args) => {
+    if (!hasParent) {
+      return Promise.reject(new Error("Artifact data is available only inside the artifact host"));
+    }
+    return new Promise((resolve, reject) => {
+      const id = ++sequence;
+      pending.set(id, { resolve, reject });
+      window.parent.postMessage({ __artifact: "call", id, method, args }, "*");
+    });
+  };
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
+    const message = event.data;
+    if (!message || typeof message !== "object") return;
+    if (message.__artifact === "response") {
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      if (message.ok) entry.resolve(message.result);
+      else entry.reject(new Error(message.error || "Artifact data request failed"));
+      return;
+    }
+    if (message.__artifact === "change") {
+      if (message.clear) {
+        for (const set of subscribers.values()) {
+          for (const callback of [...set]) {
+            try { callback(undefined); } catch (error) { console.error(error); }
+          }
+        }
+        return;
+      }
+      const set = subscribers.get(message.key);
+      if (!set) return;
+      const value = message.deleted ? undefined : message.value;
+      for (const callback of [...set]) {
+        try { callback(value); } catch (error) { console.error(error); }
+      }
+    }
+  });
+  const subscribe = (key, callback) => {
+    if (typeof key !== "string" || typeof callback !== "function") {
+      throw new TypeError("Artifact.data.subscribe(key, callback) expects a key and a function");
+    }
+    let set = subscribers.get(key);
+    if (!set) {
+      set = new Set();
+      subscribers.set(key, set);
+    }
+    set.add(callback);
+    return () => {
+      const current = subscribers.get(key);
+      if (!current) return;
+      current.delete(callback);
+      if (current.size === 0) subscribers.delete(key);
+    };
+  };
+  const Artifact = Object.freeze({
+    data: Object.freeze({
+      get: (key) => call("data.get", [key]),
+      set: (key, value) => call("data.set", [key, value]),
+      delete: (key) => call("data.delete", [key]),
+      list: () => call("data.list", []),
+      subscribe,
+    }),
+  });
+  Object.defineProperty(window, "Artifact", {
+    value: Artifact,
+    configurable: false,
+    enumerable: true,
+    writable: false,
+  });
+})();`;
+
+export function injectRuntime(html: string): string {
+  const tag = `<script data-artifact-runtime>${RUNTIME_SCRIPT}</script>`;
+  const lower = html.toLowerCase();
+  const index = lower.lastIndexOf("</body");
+  if (index === -1) return html + tag;
+  return html.slice(0, index) + tag + html.slice(index);
+}

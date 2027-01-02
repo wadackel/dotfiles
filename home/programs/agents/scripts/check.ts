@@ -38,6 +38,13 @@ const checks: Record<string, [string, string[]]> = {
     "node_modules/typescript/bin/tsc",
     "--noEmit",
   ]],
+  "types-browser": [process.execPath, [
+    ...BUN_FLAGS,
+    "node_modules/typescript/bin/tsc",
+    "--noEmit",
+    "-p",
+    "home/programs/artifacts/tsconfig.browser.json",
+  ]],
   tests: [process.execPath, [
     ...BUN_FLAGS,
     "test",

@@ -15,6 +15,7 @@
   },
   "include": [
     "home/programs/agents/**/*.ts",
+    "home/programs/artifacts/*.ts",
     ".claude/skills/nvim-verify/*.ts",
     "home/programs/tmux/**/*.ts",
     "home/programs/tmux/**/*.tsx",

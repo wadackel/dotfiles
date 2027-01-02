@@ -1,0 +1,852 @@
+// Sheet workbook helpers built on the FortuneSheet data model. The browser uses
+// @fortune-sheet/react for editing; the host uses the same core engine
+// headlessly for formula recalculation and xlsx import/export.
+
+import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
+import * as core from "@fortune-sheet/core";
+
+export class SheetError extends Error {}
+
+const require = createRequire(import.meta.url);
+const { HandleZip } = require(
+  "@corbe30/fortune-excel/dist/ToFortuneSheet/HandleZip.js",
+);
+const { FortuneFile } = require(
+  "@corbe30/fortune-excel/dist/ToFortuneSheet/FortuneFile.js",
+);
+const { exportSheetExcel } = require(
+  "@corbe30/fortune-excel/dist/ToExcel/ExcelFile.js",
+);
+
+export type Cell = Record<string, any>;
+export type SheetMatrix = (Cell | null)[][];
+export interface Sheet {
+  id: string;
+  name: string;
+  order: number;
+  data: SheetMatrix;
+  config: Record<string, any>;
+  [key: string]: any;
+}
+
+export const DEFAULT_ROWS = 84;
+export const DEFAULT_COLS = 60;
+const MAX_SHEET_NAME = 31;
+const EPHEMERAL_KEYS = new Set([
+  "status",
+  "loginStatus",
+  "luckysheet_select_save",
+  "luckysheet_selection_range",
+  "zoomRatio",
+  "scrollLeft",
+  "scrollTop",
+]);
+
+function randomSuffix(): string {
+  return randomBytes(4).toString("hex");
+}
+
+export function sheetId(): string {
+  return `s_${randomSuffix()}`;
+}
+
+export function parseDelimited(input: string, delimiter: string): string[][] {
+  const text = input.replace(/^\uFEFF/, "");
+  if (text === "") return [];
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  let i = 0;
+  const pushField = () => {
+    row.push(field);
+    field = "";
+  };
+  const pushRow = () => {
+    pushField();
+    rows.push(row);
+    row = [];
+  };
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 2;
+          continue;
+        }
+        inQuotes = false;
+        i += 1;
+        continue;
+      }
+      field += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' && field.length === 0) {
+      inQuotes = true;
+      i += 1;
+      continue;
+    }
+    if (ch === delimiter) {
+      pushField();
+      i += 1;
+      continue;
+    }
+    if (ch === "\r") {
+      if (text[i + 1] === "\n") i += 1;
+      pushRow();
+      i += 1;
+      continue;
+    }
+    if (ch === "\n") {
+      pushRow();
+      i += 1;
+      continue;
+    }
+    field += ch;
+    i += 1;
+  }
+  if (field.length > 0 || row.length > 0) pushRow();
+  return rows;
+}
+
+export function encodeDelimited(rows: unknown[][], delimiter: string): string {
+  return rows
+    .map((row) =>
+      row
+        .map((value) => {
+          const text = cellText(value);
+          if (text.includes(delimiter) || /["\r\n]/.test(text)) {
+            return `"${text.replaceAll('"', '""')}"`;
+          }
+          return text;
+        })
+        .join(delimiter)
+    )
+    .join("\n") + "\n";
+}
+
+function inlineString(cell: Cell): string | undefined {
+  const ct = cell.ct;
+  if (!ct || typeof ct !== "object" || ct.s === undefined) return undefined;
+  if (ct.t !== undefined && ct.t !== "inlineStr" && ct.t !== "s") {
+    return undefined;
+  }
+  if (typeof ct.s === "string") return ct.s;
+  if (Array.isArray(ct.s)) {
+    return ct.s
+      .map((
+        part: any,
+      ) => (typeof part === "string"
+        ? part
+        : typeof part?.v === "string"
+        ? part.v
+        : "")
+      )
+      .join("");
+  }
+  return undefined;
+}
+
+function cellValue(cell: Cell | null): unknown {
+  if (!cell) return null;
+  const inline = inlineString(cell);
+  if (
+    (cell.v === undefined || cell.v === null || cell.v === "") &&
+    inline !== undefined
+  ) return inline;
+  if (cell.ct?.t === "n" && typeof cell.v === "string") {
+    const n = Number(cell.v);
+    if (Number.isFinite(n)) return n;
+  }
+  if (cell.v === undefined) return inline ?? null;
+  return cell.v;
+}
+
+function cellDisplay(cell: Cell | null): string {
+  if (!cell) return "";
+  if (cell.m !== undefined && cell.m !== null) return cellText(cell.m);
+  const value = cellValue(cell);
+  if (value !== null) return cellText(value);
+  const inline = inlineString(cell);
+  return inline ?? "";
+}
+
+function cellText(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return JSON.stringify(value);
+}
+
+/** CSV/TSV files carry strings; numbers in canonical form become numbers. */
+export function coerceDelimitedValue(raw: string): string | number | null {
+  if (raw === "") return null;
+  if (raw.startsWith("=")) return raw;
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)) {
+    return Number(raw);
+  }
+  return raw;
+}
+
+function numericFormat(value: number): string {
+  return String(value);
+}
+
+export function makeCell(value: unknown): Cell | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new SheetError(`Invalid number: ${value}`);
+    }
+    return { v: value, m: numericFormat(value), ct: { fa: "General", t: "n" } };
+  }
+  if (typeof value === "boolean") {
+    return {
+      v: value,
+      m: value ? "TRUE" : "FALSE",
+      ct: { fa: "General", t: "b" },
+    };
+  }
+  if (typeof value === "string") {
+    if (value.startsWith("=")) return { f: value };
+    return { v: value, m: value, ct: { fa: "General", t: "s" } };
+  }
+  throw new SheetError(`Unsupported cell value: ${JSON.stringify(value)}`);
+}
+
+function validateRows(input: unknown): unknown[][] {
+  if (!Array.isArray(input)) {
+    throw new SheetError("Sheet input must be a two-dimensional array");
+  }
+  const rows: unknown[][] = [];
+  for (const row of input) {
+    if (!Array.isArray(row)) {
+      throw new SheetError("Sheet input must be a two-dimensional array");
+    }
+    rows.push(row.map((cell) => validateCellInput(cell)));
+  }
+  return rows;
+}
+
+function validateCellInput(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (
+    typeof value === "string" || typeof value === "number" ||
+    typeof value === "boolean"
+  ) {
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new SheetError(`Invalid number: ${value}`);
+    }
+    return value;
+  }
+  throw new SheetError(`Unsupported cell value: ${JSON.stringify(value)}`);
+}
+
+export function parseInputRows(
+  input: string,
+  format: "json" | "csv" | "tsv",
+): unknown[][] {
+  if (format === "json") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(input);
+    } catch (error) {
+      throw new SheetError(
+        `Invalid JSON sheet input: ${(error as Error).message}`,
+      );
+    }
+    return validateRows(parsed);
+  }
+  const delimiter = format === "csv" ? "," : "\t";
+  return parseDelimited(input, delimiter).map((row) =>
+    row.map(coerceDelimitedValue)
+  );
+}
+
+function matrixFromRows(
+  rows: unknown[][],
+  baseRows = 0,
+  baseCols = 0,
+): SheetMatrix {
+  const rowCount = Math.max(DEFAULT_ROWS, baseRows, rows.length + 15);
+  const colCount = Math.max(
+    DEFAULT_COLS,
+    baseCols,
+    ...rows.map((row) => row.length + 5),
+  );
+  const data: SheetMatrix = Array.from(
+    { length: rowCount },
+    () => Array.from({ length: colCount }, () => null),
+  );
+  rows.forEach((row, r) => {
+    row.forEach((value, c) => {
+      data[r]![c] = makeCell(value);
+    });
+  });
+  return data;
+}
+
+function normalizeMatrix(input: unknown): SheetMatrix {
+  if (!Array.isArray(input)) return matrixFromRows([]);
+  const rows: (Cell | null)[][] = [];
+  let maxCols = DEFAULT_COLS;
+  for (const row of input) {
+    if (!Array.isArray(row)) {
+      throw new SheetError("Sheet data must be a two-dimensional array");
+    }
+    const cleaned = row.map((cell) => {
+      if (cell === null || cell === undefined) return null;
+      if (typeof cell !== "object" || Array.isArray(cell)) {
+        throw new SheetError("Sheet cells must be objects or null");
+      }
+      return structuredClone(cell) as Cell;
+    });
+    maxCols = Math.max(maxCols, cleaned.length);
+    rows.push(cleaned);
+  }
+  const rowCount = Math.max(DEFAULT_ROWS, rows.length);
+  const data: SheetMatrix = [];
+  for (let r = 0; r < rowCount; r++) {
+    const row = rows[r] ?? [];
+    const padded: (Cell | null)[] = new Array(maxCols).fill(null);
+    for (let c = 0; c < maxCols; c++) padded[c] = row[c] ?? null;
+    data.push(padded);
+  }
+  return data;
+}
+
+function matrixFromCelldata(celldata: unknown): SheetMatrix {
+  if (!Array.isArray(celldata)) return matrixFromRows([]);
+  let maxR = 0;
+  let maxC = 0;
+  for (const entry of celldata) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as { r?: unknown; c?: unknown };
+    if (typeof item.r === "number") maxR = Math.max(maxR, item.r);
+    if (typeof item.c === "number") maxC = Math.max(maxC, item.c);
+  }
+  const rows = Math.max(DEFAULT_ROWS, maxR + 20);
+  const cols = Math.max(DEFAULT_COLS, maxC + 10);
+  const data: SheetMatrix = Array.from(
+    { length: rows },
+    () => Array.from({ length: cols }, () => null),
+  );
+  for (const entry of celldata) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as { r?: unknown; c?: unknown; v?: unknown };
+    if (
+      typeof item.r !== "number" ||
+      typeof item.c !== "number" ||
+      item.r < 0 ||
+      item.c < 0 ||
+      !Number.isInteger(item.r) ||
+      !Number.isInteger(item.c)
+    ) {
+      continue;
+    }
+    if (item.v && typeof item.v === "object" && !Array.isArray(item.v)) {
+      data[item.r]![item.c] = structuredClone(item.v) as Cell;
+    }
+  }
+  return data;
+}
+
+function uniqueName(name: string, used: Set<string>): string {
+  let base = name.trim() || "Sheet";
+  base = base.replace(/[\\/?*[\]:]/g, "_").slice(0, MAX_SHEET_NAME) || "Sheet";
+  let candidate = base;
+  let n = 2;
+  while (used.has(candidate.toLowerCase())) {
+    const suffix = ` (${n})`;
+    candidate = base.slice(0, MAX_SHEET_NAME - suffix.length) + suffix;
+    n += 1;
+  }
+  used.add(candidate.toLowerCase());
+  return candidate;
+}
+
+/** Sanitizes untrusted workbooks into the canonical stored shape. */
+export function normalizeSheets(input: unknown): Sheet[] {
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new SheetError("A workbook needs at least one sheet");
+  }
+  const usedNames = new Set<string>();
+  const usedIds = new Set<string>();
+  const sheets: Sheet[] = [];
+  input.forEach((raw, index) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new SheetError("Sheet must be an object");
+    }
+    const source = raw as Record<string, any>;
+    const data = source.data !== undefined
+      ? normalizeMatrix(source.data)
+      : matrixFromCelldata(source.celldata);
+    let id = typeof source.id === "string" && source.id.trim()
+      ? source.id.trim()
+      : sheetId();
+    while (usedIds.has(id)) id = sheetId();
+    usedIds.add(id);
+    const rawName = typeof source.name === "string" && source.name.trim()
+      ? source.name
+      : `Sheet${index + 1}`;
+    const name = uniqueName(rawName, usedNames);
+    let order =
+      typeof source.order === "number" && Number.isFinite(source.order)
+        ? source.order
+        : typeof source.order === "string" && source.order.trim() !== "" &&
+            Number.isFinite(Number(source.order))
+        ? Number(source.order)
+        : index;
+    if (!Number.isFinite(order)) order = index;
+    const config = source.config && typeof source.config === "object" &&
+        !Array.isArray(source.config)
+      ? structuredClone(source.config)
+      : {};
+    const sheet: Sheet = { ...source, id, name, order, data, config };
+    delete sheet.celldata;
+    for (const key of EPHEMERAL_KEYS) delete sheet[key];
+    sheets.push(sheet);
+  });
+  return sheets;
+}
+
+export function createWorkbookFromRows(
+  rows: unknown[][],
+  name = "Sheet1",
+): Sheet[] {
+  const clean = validateRows(rows);
+  const sheets = normalizeSheets([{
+    name,
+    data: matrixFromRows(clean),
+    config: {},
+  }]);
+  return recalculateSheets(sheets);
+}
+
+export function reconcileSheetOrder(sheets: Sheet[]): Sheet[] {
+  const sorted = [...sheets].sort((a, b) => a.order - b.order);
+  sorted.forEach((sheet, index) => {
+    sheet.order = index;
+  });
+  return sorted;
+}
+
+export function recalculateSheets(sheets: Sheet[]): Sheet[] {
+  const ctx = (core.defaultContext as any)() as any;
+  ctx.luckysheetfile = sheets.map((sheet) => ({ ...sheet }));
+  ctx.currentSheetId = ctx.luckysheetfile[0]?.id ?? "";
+  for (const sheet of ctx.luckysheetfile) {
+    if (!Array.isArray(sheet.data) || sheet.data.length === 0) continue;
+    sheet.data.forEach((row: any[]) => {
+      row.forEach((cell: any) => {
+        if (cell && typeof cell === "object" && cell.f) {
+          // Recalculation writes fresh cached values; stale ones can hide errors.
+          delete cell.v;
+          delete cell.m;
+        }
+      });
+    });
+  }
+  const snapshot = () =>
+    JSON.stringify(ctx.luckysheetfile.map((sheet: Sheet) => sheet.data));
+  let last = "";
+  for (let pass = 0; pass < 10; pass++) {
+    try {
+      (core.api as any).calculateFormula(ctx);
+    } catch (error) {
+      // A malformed formula should not take down the whole host; keep what we have.
+      console.warn("artifact host: formula recalculation failed", error);
+      break;
+    }
+    const next = snapshot();
+    if (next === last) break;
+    last = next;
+  }
+  // Copy calculated matrices back (preserve other sheet fields).
+  for (let i = 0; i < sheets.length; i++) {
+    sheets[i]!.data = ctx.luckysheetfile[i]!.data as SheetMatrix;
+  }
+  return sheets;
+}
+
+export function parseA1(cell: string): { r: number; c: number } {
+  const match = /^\$?([A-Za-z]+)\$?([1-9]\d*)$/.exec(cell.trim());
+  if (!match) throw new SheetError(`Invalid cell reference: ${cell}`);
+  let c = 0;
+  for (const ch of match[1]!.toUpperCase()) {
+    c = c * 26 + (ch.charCodeAt(0) - 64);
+  }
+  return { r: Number(match[2]) - 1, c: c - 1 };
+}
+
+export function columnName(index: number): string {
+  let n = index + 1;
+  let out = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+export function formatA1(r: number, c: number): string {
+  return `${columnName(c)}${r + 1}`;
+}
+
+export function parseRange(
+  spec: string | undefined,
+): { r0: number; c0: number; r1: number; c1: number } | undefined {
+  if (!spec) return undefined;
+  const parts = spec.split(":");
+  if (parts.length > 2) throw new SheetError(`Invalid range: ${spec}`);
+  const start = parseA1(parts[0]!);
+  const end = parts[1] ? parseA1(parts[1]) : start;
+  return {
+    r0: Math.min(start.r, end.r),
+    c0: Math.min(start.c, end.c),
+    r1: Math.max(start.r, end.r),
+    c1: Math.max(start.c, end.c),
+  };
+}
+
+function findSheet(sheets: Sheet[], name?: string): Sheet {
+  if (!name) return sheets[0]!;
+  const found = sheets.find((sheet) => sheet.name === name);
+  if (!found) throw new SheetError(`Sheet not found: ${name}`);
+  return found;
+}
+
+function usedBounds(
+  sheet: Sheet,
+): { r0: number; c0: number; r1: number; c1: number } {
+  let maxR = 0;
+  let maxC = 0;
+  let found = false;
+  sheet.data.forEach((row, r) => {
+    row.forEach((cell, c) => {
+      if (cell) {
+        found = true;
+        maxR = Math.max(maxR, r);
+        maxC = Math.max(maxC, c);
+      }
+    });
+  });
+  return found
+    ? { r0: 0, c0: 0, r1: maxR, c1: maxC }
+    : { r0: 0, c0: 0, r1: 0, c1: 0 };
+}
+
+export interface ReadSheetOptions {
+  sheet?: string;
+  range?: string;
+  valuesOnly?: boolean;
+  format: "json" | "csv" | "tsv";
+}
+
+export function readSheets(sheets: Sheet[], options: ReadSheetOptions): string {
+  const rangeSpec = parseRange(options.range);
+  if (options.format === "csv" || options.format === "tsv") {
+    const sheet = findSheet(sheets, options.sheet);
+    const bounds = rangeSpec ?? usedBounds(sheet);
+    const rows: string[][] = [];
+    for (let r = bounds.r0; r <= bounds.r1; r++) {
+      const row: string[] = [];
+      for (let c = bounds.c0; c <= bounds.c1; c++) {
+        const cell = sheet.data[r]?.[c] ?? null;
+        row.push(cellDisplay(cell));
+      }
+      rows.push(row);
+    }
+    return encodeDelimited(rows, options.format === "csv" ? "," : "\t");
+  }
+  const targets = options.sheet ? [findSheet(sheets, options.sheet)] : sheets;
+  const out = targets.map((sheet) => {
+    const bounds = rangeSpec ?? usedBounds(sheet);
+    const values: unknown[][] = [];
+    const formulas: (string | null)[][] = [];
+    for (let r = bounds.r0; r <= bounds.r1; r++) {
+      const valueRow: unknown[] = [];
+      const formulaRow: (string | null)[] = [];
+      for (let c = bounds.c0; c <= bounds.c1; c++) {
+        const cell = sheet.data[r]?.[c] ?? null;
+        valueRow.push(cellValue(cell));
+        formulaRow.push(cell?.f ? String(cell.f) : null);
+      }
+      values.push(valueRow);
+      formulas.push(formulaRow);
+    }
+    const range = `${formatA1(bounds.r0, bounds.c0)}:${
+      formatA1(bounds.r1, bounds.c1)
+    }`;
+    return options.valuesOnly
+      ? { name: sheet.name, range, values }
+      : { name: sheet.name, range, values, formulas };
+  });
+  return JSON.stringify({ sheets: out }, null, 2);
+}
+
+export function writeSheetRange(
+  sheets: Sheet[],
+  options: { sheet?: string; range: string; rows: unknown[][] },
+): Sheet[] {
+  const sheet = findSheet(sheets, options.sheet);
+  const topLeft = parseRange(options.range);
+  if (!topLeft) throw new SheetError("A range is required");
+  const rows = validateRows(options.rows);
+  const needRows = topLeft.r0 + rows.length;
+  const needCols = topLeft.c0 + Math.max(0, ...rows.map((row) => row.length));
+  if (needRows > sheet.data.length) {
+    for (let r = sheet.data.length; r < needRows + 15; r++) {
+      sheet.data.push(
+        new Array(sheet.data[0]?.length ?? DEFAULT_COLS).fill(null),
+      );
+    }
+  }
+  const width = Math.max(sheet.data[0]?.length ?? DEFAULT_COLS, needCols + 5);
+  for (const row of sheet.data) {
+    while (row.length < width) row.push(null);
+  }
+  const startR = topLeft.r0;
+  const startC = topLeft.c0;
+  rows.forEach((row, r) => {
+    row.forEach((value, c) => {
+      const rr = startR + r;
+      const cc = startC + c;
+      sheet.data[rr]![cc] = makeCell(value);
+    });
+  });
+  return recalculateSheets(sheets);
+}
+
+export function sheetSourceFormat(
+  filename: string,
+): "xlsx" | "csv" | "tsv" | "json" {
+  const ext = filename.toLowerCase().split(".").pop() ?? "";
+  if (ext === "xlsx") return "xlsx";
+  if (ext === "csv") return "csv";
+  if (ext === "tsv" || ext === "tab") return "tsv";
+  if (ext === "json") return "json";
+  throw new SheetError(`Unsupported sheet file type: ${filename}`);
+}
+
+export function defaultSheetNameFromFilename(filename: string): string {
+  const base = filename.replace(/\.[^.]+$/, "").trim();
+  return (base || "Sheet1").slice(0, MAX_SHEET_NAME);
+}
+
+function xlsxWarnings(files: Record<string, unknown>): string[] {
+  const keys = Object.keys(files);
+  const warnings: string[] = [];
+  if (keys.some((key) => key.startsWith("xl/charts/"))) {
+    warnings.push("Charts were not imported");
+  }
+  if (keys.some((key) => key.startsWith("xl/pivotTables/"))) {
+    warnings.push("Pivot tables were not imported");
+  }
+  if (keys.some((key) => key.startsWith("xl/externalLinks/"))) {
+    warnings.push("External links were not imported");
+  }
+  if (keys.some((key) => key.toLowerCase() === "xl/vbaproject.bin")) {
+    warnings.push("VBA macros were not imported");
+  }
+  if (keys.some((key) => key.startsWith("xl/slicers/"))) {
+    warnings.push("Slicers were not imported");
+  }
+  return warnings;
+}
+
+async function importXlsx(
+  bytes: Uint8Array,
+  filename: string,
+): Promise<{ sheets: Sheet[]; warnings: string[] }> {
+  const file = new File([bytes as any], filename, {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  let zip: any;
+  try {
+    zip = new HandleZip(file);
+  } catch (error) {
+    throw new SheetError(`Unable to read XLSX: ${(error as Error).message}`);
+  }
+  const files = await zip.unzipFile();
+  const warnings = xlsxWarnings(files);
+  let parsed: any;
+  try {
+    const fortuneFile = new FortuneFile(files, filename);
+    fortuneFile.Parse();
+    parsed = fortuneFile.serialize();
+  } catch (error) {
+    throw new SheetError(`Unable to parse XLSX: ${(error as Error).message}`);
+  }
+  if (!parsed || !Array.isArray(parsed.sheets) || parsed.sheets.length === 0) {
+    throw new SheetError("XLSX contained no worksheets");
+  }
+  const sheets = normalizeSheets(parsed.sheets);
+  return { sheets: recalculateSheets(sheets), warnings };
+}
+
+export interface CreateWorkbookSource {
+  filename: string;
+  bytes: Uint8Array;
+  sheetName?: string;
+}
+
+export async function createWorkbookFromSource(
+  source: CreateWorkbookSource,
+): Promise<{ sheets: Sheet[]; warnings: string[] }> {
+  const format = sheetSourceFormat(source.filename);
+  if (format === "xlsx") return importXlsx(source.bytes, source.filename);
+  const text = new TextDecoder().decode(source.bytes);
+  const name = source.sheetName?.trim() ||
+    defaultSheetNameFromFilename(source.filename);
+  if (format === "json") {
+    const rows = parseInputRows(text, "json");
+    return { sheets: createWorkbookFromRows(rows, name), warnings: [] };
+  }
+  const rows = parseInputRows(text, format);
+  return { sheets: createWorkbookFromRows(rows, name), warnings: [] };
+}
+
+export async function importIntoWorkbook(
+  sheets: Sheet[],
+  source: CreateWorkbookSource,
+): Promise<{ sheets: Sheet[]; warnings: string[] }> {
+  const format = sheetSourceFormat(source.filename);
+  if (format === "xlsx") {
+    return importXlsx(source.bytes, source.filename);
+  }
+  const text = new TextDecoder().decode(source.bytes);
+  const rows = parseInputRows(text, format === "json" ? "json" : format);
+  const name = source.sheetName?.trim() ||
+    defaultSheetNameFromFilename(source.filename);
+  const existing = sheets.find((sheet) => sheet.name === name);
+  if (existing) {
+    existing.data = matrixFromRows(
+      rows,
+      existing.data.length,
+      existing.data[0]?.length ?? 0,
+    );
+    existing.config = {};
+    delete existing.calcChain;
+    return { sheets: recalculateSheets(sheets), warnings: [] };
+  }
+  const added = createWorkbookFromRows(rows, name);
+  const next = [...sheets, ...added];
+  reconcileSheetOrder(next);
+  return { sheets: recalculateSheets(next), warnings: [] };
+}
+
+export async function exportWorkbook(
+  sheets: Sheet[],
+  format: "xlsx" | "csv" | "tsv",
+  sheetName?: string,
+): Promise<Uint8Array> {
+  if (format === "csv" || format === "tsv") {
+    const sheet = findSheet(sheets, sheetName);
+    const bounds = usedBounds(sheet);
+    const rows: string[][] = [];
+    for (let r = bounds.r0; r <= bounds.r1; r++) {
+      const row: string[] = [];
+      for (let c = bounds.c0; c <= bounds.c1; c++) {
+        const cell = sheet.data[r]?.[c] ?? null;
+        row.push(cellDisplay(cell));
+      }
+      rows.push(row);
+    }
+    return new TextEncoder().encode(
+      encodeDelimited(rows, format === "csv" ? "," : "\t"),
+    );
+  }
+  const fakeRef = {
+    current: {
+      getAllSheets: () => sheets,
+      getSheet: () => findSheet(sheets, sheetName),
+    },
+  };
+  const blob = (await exportSheetExcel(fakeRef, "xlsx", false)) as Blob;
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+export function addSheet(sheets: Sheet[], name: string): Sheet[] {
+  const cleanName = name.trim();
+  if (!cleanName) throw new SheetError("Sheet name is required");
+  if (
+    sheets.some((sheet) => sheet.name.toLowerCase() === cleanName.toLowerCase())
+  ) {
+    throw new SheetError(`Sheet already exists: ${cleanName}`);
+  }
+  if (cleanName.length > MAX_SHEET_NAME) {
+    throw new SheetError(`Sheet name is too long: ${cleanName}`);
+  }
+  const sheet: Sheet = {
+    id: sheetId(),
+    name: cleanName,
+    order: sheets.length,
+    data: matrixFromRows([]),
+    config: {},
+  };
+  return reconcileSheetOrder([...sheets, sheet]);
+}
+
+export function renameSheet(
+  sheets: Sheet[],
+  from: string,
+  to: string,
+): Sheet[] {
+  const sheet = sheets.find((item) => item.name === from);
+  if (!sheet) throw new SheetError(`Sheet not found: ${from}`);
+  const clean = to.trim();
+  if (!clean) throw new SheetError("Sheet name is required");
+  if (clean.length > MAX_SHEET_NAME) {
+    throw new SheetError(`Sheet name is too long: ${clean}`);
+  }
+  if (
+    sheets.some((item) =>
+      item !== sheet && item.name.toLowerCase() === clean.toLowerCase()
+    )
+  ) {
+    throw new SheetError(`Sheet already exists: ${clean}`);
+  }
+  sheet.name = clean;
+  return sheets;
+}
+
+export function removeSheet(sheets: Sheet[], name: string): Sheet[] {
+  if (sheets.length <= 1) {
+    throw new SheetError("A workbook needs at least one sheet");
+  }
+  const next = sheets.filter((sheet) => sheet.name !== name);
+  if (next.length === sheets.length) {
+    throw new SheetError(`Sheet not found: ${name}`);
+  }
+  return reconcileSheetOrder(next);
+}
+
+export function duplicateSheet(
+  sheets: Sheet[],
+  name: string,
+  asName?: string,
+): Sheet[] {
+  const source = sheets.find((sheet) => sheet.name === name);
+  if (!source) throw new SheetError(`Sheet not found: ${name}`);
+  const used = new Set(sheets.map((sheet) => sheet.name.toLowerCase()));
+  let target = (asName?.trim() || `${source.name} (copy)`).slice(
+    0,
+    MAX_SHEET_NAME,
+  );
+  if (used.has(target.toLowerCase())) {
+    throw new SheetError(`Sheet already exists: ${target}`);
+  }
+  const copy: Sheet = structuredClone(source);
+  copy.id = sheetId();
+  copy.name = target;
+  copy.order = sheets.length;
+  return reconcileSheetOrder([...sheets, copy]);
+}

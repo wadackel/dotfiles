@@ -50,6 +50,11 @@
           "$DOTFILES/home/programs/claude/skills" \
           "$DOTFILES/home/programs/codex/skills"
         do
+          # The artifact host skill is for OpenCode / Codex / agy; Claude Code
+          # keeps its built-in artifacts.
+          if [ "$public" = "$DOTFILES/home/programs/claude/skills" ] && [ "$name" = "artifact" ]; then
+            continue
+          fi
           if [ ! -d "$public" ]; then
             echo "public skills root is missing: $public; skipping $name" >&2
             continue
