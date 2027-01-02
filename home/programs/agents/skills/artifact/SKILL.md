@@ -11,7 +11,7 @@ Use this skill when an HTML page or spreadsheet helps the user more than prose: 
 
 ## Rules
 
-- Publish with `artifact` (on PATH). Do not use OpenCode's experimental artifact tools.
+- Publish with `artifact` (on PATH). Do not use an agent's built-in artifact tools, Google Sheets, or spreadsheet-plugin tools for these local artifacts.
 - Always include the **full URL** returned by the CLI in your reply, so the user can open it on the phone too.
 - Build mobile-friendly pages: include a viewport meta tag, avoid fixed large headers, and make controls usable at 375px width.
 - Never put secrets, tokens, or private keys in an artifact. Everything under `/a/<id>/` is readable by any device on the tailnet.
