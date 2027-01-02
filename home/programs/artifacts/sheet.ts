@@ -536,9 +536,16 @@ function formulaValueCount(value: unknown): number {
   while (stack.length > 0) {
     const current = stack.pop();
     if (Array.isArray(current)) {
-      total += current.length;
-      if (total > 1_000_000) return total;
-      for (let i = 0; i < current.length; i++) stack.push(current[i]);
+      if (current.length > 1_000_000) return 1_000_001;
+      for (let i = 0; i < current.length; i++) {
+        const item = current[i];
+        if (Array.isArray(item)) {
+          stack.push(item);
+        } else {
+          total += 1;
+          if (total > 1_000_000) return total;
+        }
+      }
     } else if (current !== undefined && current !== null) {
       total += 1;
       if (total > 1_000_000) return total;
@@ -841,18 +848,7 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
       });
     });
   }
-  const literalCellStrings = new Set<string>();
-  for (const sheet of ctx.luckysheetfile) {
-    if (!Array.isArray(sheet.data)) continue;
-    for (const row of sheet.data) {
-      if (!Array.isArray(row)) continue;
-      for (const cell of row) {
-        if (cell && typeof cell === "object" && typeof cell.v === "string") {
-          literalCellStrings.add(cell.v);
-        }
-      }
-    }
-  }
+  const directCellStrings = new Set<string>();
   const deadline = Date.now() + MAX_FORMULA_CALC_MS;
   let limitError: SheetError | null = null;
   let passOutputChars = 0;
@@ -889,6 +885,7 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
     parser.parse = function (expression: string, options: unknown) {
       limitError = null;
       currentRangeCells = 0;
+      directCellStrings.clear();
       if (Date.now() > deadline) {
         fail("Formula recalculation exceeded the time limit");
       }
@@ -926,7 +923,7 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
       const normalizedName = String(name ?? "").toUpperCase();
       for (const param of params) {
         if (
-          typeof param === "string" && !literalCellStrings.has(param)
+          typeof param === "string" && !directCellStrings.has(param)
         ) {
           if (param.length > MAX_FORMULA_RESULT_STRING) {
             fail(
@@ -957,6 +954,13 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
     };
     const originalEmit = parser.emit;
     parser.emit = function (event: string, ...args: any[]) {
+      if (event === "callCellValue" && typeof args[2] === "function") {
+        const done = args[2];
+        args[2] = (value: unknown) => {
+          if (typeof value === "string") directCellStrings.add(value);
+          return done(value);
+        };
+      }
       if (event === "callRangeValue") {
         if (Date.now() > deadline) {
           fail("Formula recalculation exceeded the time limit");

@@ -503,6 +503,23 @@ describe("sheet workbook", () => {
       expect(refSheets[0]!.data[r]![1]!.v).toBe(32767);
     }
 
+    const generated = createWorkbookFromRows([['=REPT("A",32767)']], "Gen");
+    const generatedSheets = writeSheetRange(generated, {
+      range: "B1",
+      rows: Array.from({ length: 600 }, () => ["=LEN(A1)"]),
+    });
+    for (let r = 0; r < 600; r++) {
+      expect(generatedSheets[0]!.data[r]![1]!.v).toBe(32767);
+    }
+
+    const bypass = createWorkbookFromRows(
+      [[long], ["B".repeat(65534)]],
+      "Bypass",
+    );
+    expect(() =>
+      writeSheetRange(bypass, { range: "C1", rows: [["=LEN(A1&A1)"]] })
+    ).toThrow(SheetError);
+
     const rows = Array.from({ length: 1000 }, () => ["=1+1"]);
     rows.push(["=RAND()"], ["=rand()"], ["=Rand()"], ["=randbetween(1,3)"]);
     rows.push(["=now()"]);
