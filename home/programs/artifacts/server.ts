@@ -284,17 +284,31 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
         const current = store.getSheet(id);
         let next = body.sheets;
         let merged = false;
+        let rewrittenChanged = false;
         if (
           typeof body.baseVersion === "number" &&
           body.baseVersion !== current.meta.version &&
           body.baseSheets !== undefined
         ) {
-          next = mergeWorkbooks(body.baseSheets, body.sheets, current.sheets);
+          const base = normalizeSheets(body.baseSheets);
+          const incoming = normalizeSheets(body.sheets);
+          const incomingRenamed = rewriteRenamedSheets(base, incoming);
+          const mergedSheets = mergeWorkbooks(
+            base,
+            incomingRenamed.sheets,
+            current.sheets,
+          );
+          const remoteRenamed = rewriteRenamedSheets(base, mergedSheets);
+          next = remoteRenamed.sheets;
+          rewrittenChanged = incomingRenamed.changed || remoteRenamed.changed;
           merged = true;
+        } else {
+          const normalized = normalizeSheets(body.sheets);
+          const localRenamed = rewriteRenamedSheets(current.sheets, normalized);
+          next = localRenamed.sheets;
+          rewrittenChanged = localRenamed.changed;
         }
-        const normalized = normalizeSheets(next);
-        const rewritten = rewriteRenamedSheets(current.sheets, normalized);
-        const saved = store.saveSheet(id, rewritten.sheets);
+        const saved = store.saveSheet(id, next);
         if (saved.changed) {
           broadcast({
             type: "sheet",
@@ -307,8 +321,8 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
           version: saved.meta.version,
           changed: saved.changed,
           merged,
-          ...(rewritten.changed ? { rewritten: true } : {}),
-          ...(merged || rewritten.changed ? { sheets: saved.sheets } : {}),
+          ...(rewrittenChanged ? { rewritten: true } : {}),
+          ...(merged || rewrittenChanged ? { sheets: saved.sheets } : {}),
         };
       });
       sendJson(res, 200, result);

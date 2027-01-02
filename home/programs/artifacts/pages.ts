@@ -215,6 +215,57 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function skipTemplateContent(html: string, start: number): number {
+  let depth = 1;
+  let i = start;
+  while (i < html.length && depth > 0) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) return html.length;
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    if (html.startsWith("<![CDATA[", lt)) {
+      const end = html.indexOf("]]>", lt + 9);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    if (html[lt + 1] === "!" || html[lt + 1] === "?") {
+      const end = html.indexOf(">", lt + 2);
+      i = end === -1 ? html.length : end + 1;
+      continue;
+    }
+    const close = /^<\/template\b/i.test(html.slice(lt));
+    const open = /^<template\b/i.test(html.slice(lt));
+    const end = findTagEnd(html, lt);
+    if (end === -1) return html.length;
+    if (close) {
+      depth -= 1;
+      i = end + 1;
+      continue;
+    }
+    if (open) {
+      depth += 1;
+      i = end + 1;
+      continue;
+    }
+    const nameMatch = /^<([A-Za-z][A-Za-z0-9:-]*)/.exec(html.slice(lt));
+    const name = nameMatch?.[1]?.toLowerCase();
+    if (
+      name === "script" || name === "style" || name === "textarea" ||
+      name === "title"
+    ) {
+      const closer = new RegExp(`</${escapeRegExp(name)}\\s*>`, "i");
+      const match = closer.exec(html.slice(end + 1));
+      i = match ? end + 1 + match.index + match[0].length : html.length;
+      continue;
+    }
+    i = end + 1;
+  }
+  return i;
+}
+
 export function injectRuntime(html: string): string {
   const tag = `<script data-artifact-runtime>${RUNTIME_SCRIPT}</script>`;
   let i = 0;
@@ -248,11 +299,14 @@ export function injectRuntime(html: string): string {
       const at = end + 1;
       return html.slice(0, at) + tag + html.slice(at);
     }
+    if (name === "template") {
+      i = skipTemplateContent(html, end + 1);
+      continue;
+    }
     if (
       name === "script" || name === "style" || name === "textarea" ||
-      name === "title" || name === "template" || name === "noscript" ||
-      name === "iframe" || name === "xmp" || name === "noembed" ||
-      name === "noframes"
+      name === "title" || name === "noscript" || name === "iframe" ||
+      name === "xmp" || name === "noembed" || name === "noframes"
     ) {
       const close = new RegExp(`</${escapeRegExp(name)}\\s*>`, "i");
       const match = close.exec(html.slice(end + 1));

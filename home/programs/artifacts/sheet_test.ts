@@ -304,6 +304,8 @@ describe("sheet workbook", () => {
         '=CRITBINOM("Infinity",0.5,0.5)',
         '=WORKDAY(1,1000000,SPLIT(REPT("1,",16000),","))',
         '=NETWORKDAYS(1,1000000,SPLIT(REPT("1,",16000),","))',
+        '=NETWORKDAYS("0x2C3D40",2899265,SPLIT(REPT("1,",16000),","))',
+        '=NETWORKDAYS(DATE(1970,1,1),0,SPLIT(REPT("1,",16000),","))',
       ]
     ) {
       sheets = createWorkbookFromRows([[1]], "S");
@@ -442,5 +444,24 @@ describe("sheet workbook", () => {
       '=LEN(REPT("A",32767))',
     ]);
     expect(() => createWorkbookFromRows(hidden, "Hidden")).toThrow(SheetError);
+  });
+
+  test("rejects operator-concatenated intermediate strings and dense volatile sheets", () => {
+    const long = "A".repeat(32767);
+    const base = createWorkbookFromRows([[long]], "Concat");
+    expect(() =>
+      writeSheetRange(base, {
+        range: "B1",
+        rows: [["=LEN(A1&A1&A1&A1)"]],
+      })
+    ).toThrow(SheetError);
+
+    const rows = Array.from({ length: 1000 }, () => ["=1+1"]);
+    rows.push(["=RAND()"]);
+    const started = Date.now();
+    const sheets = createWorkbookFromRows(rows, "Dense");
+    expect(sheets[0]!.data[0]![0]!.v).toBe(2);
+    expect(typeof sheets[0]!.data[1000]![0]!.v).toBe("number");
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 });

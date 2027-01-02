@@ -542,17 +542,64 @@ function formulaValueCount(value: unknown, depth = 0): number {
   return total;
 }
 
-function formulaDateSpan(start: unknown, end: unknown): number {
-  const a = Number(start);
-  const b = Number(end);
-  if (!Number.isNaN(a) && !Number.isNaN(b)) {
-    if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
-    return Math.abs(a - b);
+function formulaNumber(value: unknown): number {
+  if (value === undefined || value === null || value === "") return 0;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (!Number.isNaN(Number(value))) return parseFloat(String(value));
+  return NaN;
+}
+
+function excelSerialDate(serial: number): Date {
+  let adjusted = serial;
+  if (adjusted < 60) adjusted += 1;
+  const utcDays = Math.floor(adjusted - 25569);
+  const utcValue = utcDays * 86400;
+  const dateInfo = new Date(utcValue * 1000);
+  const fractionalDay = adjusted - Math.floor(adjusted) + 0.0000001;
+  let totalSeconds = Math.floor(86400 * fractionalDay);
+  const seconds = totalSeconds % 60;
+  totalSeconds -= seconds;
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  let days = dateInfo.getDate();
+  let month = dateInfo.getMonth();
+  if (adjusted >= 60 && adjusted < 61) {
+    days = 29;
+    month = 1;
   }
-  const da = Date.parse(String(start ?? ""));
-  const db = Date.parse(String(end ?? ""));
-  if (!Number.isFinite(da) || !Number.isFinite(db)) return 0;
-  return Math.abs(da - db) / 86_400_000;
+  return new Date(
+    dateInfo.getFullYear(),
+    month,
+    days,
+    hours,
+    minutes,
+    seconds,
+  );
+}
+
+function formulaDate(value: unknown): Date | null {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : new Date(value.getTime());
+  }
+  if (!Number.isNaN(Number(value))) {
+    const serial = parseFloat(String(value));
+    if (!Number.isFinite(serial) || serial < 0 || serial >= 2958466) {
+      return null;
+    }
+    return excelSerialDate(serial);
+  }
+  if (typeof value === "string") {
+    const date = new Date(value);
+    if (!Number.isNaN(date.getTime())) return date;
+  }
+  return null;
+}
+
+function formulaDateSpan(start: unknown, end: unknown): number {
+  const a = formulaDate(start);
+  const b = formulaDate(end);
+  if (!a || !b) return 0;
+  return Math.abs(a.getTime() - b.getTime()) / 86_400_000;
 }
 
 function guardFormulaCall(
@@ -594,7 +641,7 @@ function guardFormulaCall(
     case "WORKDAY":
     case "WORKDAY.INTL":
     case "WORKDAYINTL": {
-      const days = Number(params[1]);
+      const days = formulaNumber(params[1]);
       if (!Number.isNaN(days)) {
         if (!Number.isFinite(days) || Math.abs(days) > 100_000) {
           fail("Formula date span is too large");
@@ -622,7 +669,7 @@ function guardFormulaCall(
       return;
     }
     case "CRITBINOM": {
-      const trials = Number(params[0]);
+      const trials = formulaNumber(params[0]);
       if (!Number.isNaN(trials)) {
         if (!Number.isFinite(trials) || trials > 10_000) {
           fail("Formula trial count is too large");
@@ -638,7 +685,7 @@ function guardFormulaCall(
     }
     case "REPT": {
       const textLength = formulaTextLength(params[0]);
-      const count = Number(params[1]);
+      const count = formulaNumber(params[1]);
       if (!Number.isNaN(count)) {
         if (!Number.isFinite(count)) tooLong();
         if (
@@ -650,7 +697,7 @@ function guardFormulaCall(
       return;
     }
     case "BASE": {
-      const minLength = Number(params[2]);
+      const minLength = formulaNumber(params[2]);
       if (!Number.isNaN(minLength)) {
         if (
           !Number.isFinite(minLength) ||
@@ -660,7 +707,7 @@ function guardFormulaCall(
       return;
     }
     case "ROMAN": {
-      const number = Number(params[0]);
+      const number = formulaNumber(params[0]);
       if (!Number.isNaN(number)) {
         if (!Number.isFinite(number) || Math.abs(number) > 10_000) tooLong();
       }
@@ -755,7 +802,6 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
   ctx.luckysheetfile = sheets.map((sheet) => ({ ...sheet }));
   ctx.currentSheetId = ctx.luckysheetfile[0]?.id ?? "";
   let formulaCellCount = 0;
-  let hasVolatileFormula = false;
   for (const sheet of ctx.luckysheetfile) {
     if (!Array.isArray(sheet.data) || sheet.data.length === 0) continue;
     sheet.data.forEach((row: any[]) => {
@@ -765,14 +811,6 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
           // Recalculation writes fresh cached values; stale ones can hide errors.
           delete cell.v;
           delete cell.m;
-          if (typeof cell.f === "string") {
-            const withoutStrings = cell.f.replace(/"(?:[^"]|"")*"/g, "");
-            if (
-              /\b(?:RAND|RANDBETWEEN|NOW|TODAY)\s*\(/i.test(withoutStrings)
-            ) {
-              hasVolatileFormula = true;
-            }
-          }
         }
       });
     });
@@ -787,7 +825,28 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
     throw new Error(message);
   };
   const parser = ctx.formulaCache?.parser;
+  const baseSeed = (Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0;
+  let randomState = baseSeed;
+  const nextRandom = () => {
+    randomState = (Math.imul(randomState, 1664525) + 1013904223) >>> 0;
+    return randomState / 4294967296;
+  };
   if (parser) {
+    const fixedNow = new Date();
+    const fixedToday = new Date(
+      fixedNow.getFullYear(),
+      fixedNow.getMonth(),
+      fixedNow.getDate(),
+    );
+    parser.setFunction("RAND", () => nextRandom());
+    parser.setFunction("RANDBETWEEN", (args: unknown[]) => {
+      const bottom = Number(args?.[0]);
+      const top = Number(args?.[1]);
+      if (!Number.isFinite(bottom) || !Number.isFinite(top)) return "#VALUE!";
+      return bottom + Math.ceil((top - bottom + 1) * nextRandom()) - 1;
+    });
+    parser.setFunction("NOW", () => new Date(fixedNow.getTime()));
+    parser.setFunction("TODAY", () => new Date(fixedToday.getTime()));
     const originalParse = parser.parse;
     parser.parse = function (expression: string, options: unknown) {
       limitError = null;
@@ -825,6 +884,19 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
     parser._callFunction = function (name: string, params: unknown[] = []) {
       if (Date.now() > deadline) {
         fail("Formula recalculation exceeded the time limit");
+      }
+      for (const param of params) {
+        if (typeof param === "string") {
+          if (param.length > MAX_FORMULA_RESULT_STRING) {
+            fail(
+              `Formula result exceeds ${MAX_FORMULA_RESULT_STRING} characters`,
+            );
+          }
+          passOutputChars += param.length;
+          if (passOutputChars > MAX_TOTAL_FORMULA_OUTPUT_CHARS) {
+            fail("Formula outputs are too large");
+          }
+        }
       }
       guardFormulaCall(String(name ?? "").toUpperCase(), params, fail);
       const result = originalCallFunction.call(this, name, params);
@@ -877,18 +949,17 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
   const snapshot = () =>
     JSON.stringify(ctx.luckysheetfile.map((sheet: Sheet) => sheet.data));
   let last = "";
+  let converged = false;
   const adaptivePasses = Math.max(
     25,
     Math.min(1000, Math.floor(500_000 / Math.max(1, formulaCellCount))),
   );
-  const maxPasses = hasVolatileFormula
-    ? Math.min(300, adaptivePasses)
-    : adaptivePasses;
-  for (let pass = 0; pass < maxPasses; pass++) {
+  for (let pass = 0; pass < adaptivePasses; pass++) {
     if (Date.now() > deadline) {
       throw limitError ??
         new SheetError("Formula recalculation exceeded the time limit");
     }
+    randomState = baseSeed;
     passOutputChars = 0;
     passArrayCells = 0;
     try {
@@ -905,8 +976,14 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
       break;
     }
     const next = snapshot();
-    if (next === last) break;
+    if (next === last) {
+      converged = true;
+      break;
+    }
     last = next;
+  }
+  if (!converged) {
+    throw new SheetError("Formula recalculation did not converge");
   }
   // Copy calculated matrices back (preserve other sheet fields).
   for (let i = 0; i < sheets.length; i++) {
