@@ -472,6 +472,14 @@ describe("page runtime injection", () => {
     expect(nestedInjected.indexOf("data-artifact-runtime")).toBeLessThan(
       nestedInjected.indexOf("<template>"),
     );
+
+    const rawTemplate =
+      "<!doctype html><template><iframe></template></iframe><head></head></template><p>body</p>";
+    const rawInjected = injectRuntime(rawTemplate);
+    expect(rawInjected.startsWith("<!doctype html>")).toBe(true);
+    expect(rawInjected.indexOf("data-artifact-runtime")).toBeLessThan(
+      rawInjected.indexOf("<template>"),
+    );
   });
 });
 

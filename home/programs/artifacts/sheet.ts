@@ -536,7 +536,8 @@ function formulaValueCount(value: unknown): number {
   while (stack.length > 0) {
     const current = stack.pop();
     if (Array.isArray(current)) {
-      if (current.length > 1_000_000) return 1_000_001;
+      total += current.length;
+      if (total > 1_000_000) return total;
       for (let i = 0; i < current.length; i++) stack.push(current[i]);
     } else if (current !== undefined && current !== null) {
       total += 1;
@@ -840,6 +841,18 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
       });
     });
   }
+  const literalCellStrings = new Set<string>();
+  for (const sheet of ctx.luckysheetfile) {
+    if (!Array.isArray(sheet.data)) continue;
+    for (const row of sheet.data) {
+      if (!Array.isArray(row)) continue;
+      for (const cell of row) {
+        if (cell && typeof cell === "object" && typeof cell.v === "string") {
+          literalCellStrings.add(cell.v);
+        }
+      }
+    }
+  }
   const deadline = Date.now() + MAX_FORMULA_CALC_MS;
   let limitError: SheetError | null = null;
   let passOutputChars = 0;
@@ -912,7 +925,9 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
       }
       const normalizedName = String(name ?? "").toUpperCase();
       for (const param of params) {
-        if (typeof param === "string") {
+        if (
+          typeof param === "string" && !literalCellStrings.has(param)
+        ) {
           if (param.length > MAX_FORMULA_RESULT_STRING) {
             fail(
               `Formula result exceeds ${MAX_FORMULA_RESULT_STRING} characters`,

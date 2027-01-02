@@ -254,7 +254,8 @@ function skipTemplateContent(html: string, start: number): number {
     const name = nameMatch?.[1]?.toLowerCase();
     if (
       name === "script" || name === "style" || name === "textarea" ||
-      name === "title"
+      name === "title" || name === "xmp" || name === "iframe" ||
+      name === "noembed" || name === "noframes" || name === "noscript"
     ) {
       const closer = new RegExp(`</${escapeRegExp(name)}\\s*>`, "i");
       const match = closer.exec(html.slice(end + 1));

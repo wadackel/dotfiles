@@ -309,12 +309,26 @@ describe("sheet workbook", () => {
         '=LCM("Infinity")',
         "=LCM(1000000001)",
         '=GCD("Infinity")',
+        "=WORKDAY(0,100000,A2:A500)",
       ]
     ) {
       sheets = createWorkbookFromRows([[1]], "S");
       expect(() => writeSheetRange(sheets, { range: "B1", rows: [[formula]] }))
         .toThrow(SheetError);
     }
+
+    const blankHolidays = normalizeSheets([{
+      name: "BlankHolidays",
+      data: [
+        [{
+          v: new Array(1000).fill(null),
+          m: "",
+          ct: { fa: "General", t: "s" },
+        }],
+        [{ f: "=WORKDAY(1,100000,A1)" }],
+      ],
+    }]);
+    expect(() => recalculateSheets(blankHolidays)).toThrow(SheetError);
 
     let nested: unknown = "Infinity";
     for (let i = 0; i < 12; i++) nested = [nested];
@@ -479,6 +493,15 @@ describe("sheet workbook", () => {
         rows: [["=LEN(A1&A1&A1&A1)"]],
       })
     ).toThrow(SheetError);
+
+    const refWorkbook = createWorkbookFromRows([[long]], "Refs");
+    const refSheets = writeSheetRange(refWorkbook, {
+      range: "B1",
+      rows: Array.from({ length: 600 }, () => ["=LEN(A1)"]),
+    });
+    for (let r = 0; r < 600; r++) {
+      expect(refSheets[0]!.data[r]![1]!.v).toBe(32767);
+    }
 
     const rows = Array.from({ length: 1000 }, () => ["=1+1"]);
     rows.push(["=RAND()"], ["=rand()"], ["=Rand()"], ["=randbetween(1,3)"]);
