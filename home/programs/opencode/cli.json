@@ -28,7 +28,7 @@
     "permissions": "prompt"
   },
   "tabs": {
-    "mode": "auto",
+    "mode": "off",
     "scope": "cwd",
     "layout": "horizontal",
     "indicators": "status"
