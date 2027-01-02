@@ -530,6 +530,31 @@ function formulaTextLength(value: unknown, depth = 0): number {
   return 0;
 }
 
+function formulaValueCount(value: unknown, depth = 0): number {
+  if (!Array.isArray(value) || depth >= 8) {
+    return value === undefined || value === null ? 0 : 1;
+  }
+  let total = 0;
+  for (const item of value) {
+    total += formulaValueCount(item, depth + 1);
+    if (total > 1_000_000) return total;
+  }
+  return total;
+}
+
+function formulaDateSpan(start: unknown, end: unknown): number {
+  const a = Number(start);
+  const b = Number(end);
+  if (!Number.isNaN(a) && !Number.isNaN(b)) {
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
+    return Math.abs(a - b);
+  }
+  const da = Date.parse(String(start ?? ""));
+  const db = Date.parse(String(end ?? ""));
+  if (!Number.isFinite(da) || !Number.isFinite(db)) return 0;
+  return Math.abs(da - db) / 86_400_000;
+}
+
 function guardFormulaCall(
   name: string,
   params: unknown[],
@@ -553,8 +578,10 @@ function guardFormulaCall(
     ].includes(name)
   ) {
     const places = Number(params[1]);
-    if (Number.isFinite(places) && places > MAX_FORMULA_RESULT_STRING) {
-      tooLong();
+    if (!Number.isNaN(places)) {
+      if (!Number.isFinite(places) || places > MAX_FORMULA_RESULT_STRING) {
+        tooLong();
+      }
     }
     return;
   }
@@ -568,28 +595,38 @@ function guardFormulaCall(
     case "WORKDAY.INTL":
     case "WORKDAYINTL": {
       const days = Number(params[1]);
-      if (Number.isFinite(days) && Math.abs(days) > 1_000_000) {
-        fail("Formula date span is too large");
+      if (!Number.isNaN(days)) {
+        if (!Number.isFinite(days) || Math.abs(days) > 100_000) {
+          fail("Formula date span is too large");
+        }
+        const holidays = name === "WORKDAY" ? params[2] : params[3];
+        const holidayCount = formulaValueCount(holidays);
+        if ((Math.abs(days) + 1) * (holidayCount + 1) > 1_000_000) {
+          fail("Formula date calculation is too large");
+        }
       }
       return;
     }
     case "NETWORKDAYS":
     case "NETWORKDAYS.INTL":
     case "NETWORKDAYSINTL": {
-      const start = Number(params[0]);
-      const end = Number(params[1]);
-      if (
-        Number.isFinite(start) && Number.isFinite(end) &&
-        Math.abs(start - end) > 1_000_000
-      ) {
+      const span = formulaDateSpan(params[0], params[1]);
+      if (!Number.isFinite(span) || span > 100_000) {
         fail("Formula date span is too large");
+      }
+      const holidays = name === "NETWORKDAYS" ? params[2] : params[3];
+      const holidayCount = formulaValueCount(holidays);
+      if ((span + 1) * (holidayCount + 1) > 1_000_000) {
+        fail("Formula date calculation is too large");
       }
       return;
     }
     case "CRITBINOM": {
       const trials = Number(params[0]);
-      if (Number.isFinite(trials) && trials > 10_000) {
-        fail("Formula trial count is too large");
+      if (!Number.isNaN(trials)) {
+        if (!Number.isFinite(trials) || trials > 10_000) {
+          fail("Formula trial count is too large");
+        }
       }
       return;
     }
@@ -602,23 +639,31 @@ function guardFormulaCall(
     case "REPT": {
       const textLength = formulaTextLength(params[0]);
       const count = Number(params[1]);
-      if (
-        Number.isFinite(count) && count > 0 &&
-        (count > MAX_FORMULA_RESULT_STRING ||
-          textLength * count > MAX_FORMULA_RESULT_STRING)
-      ) tooLong();
+      if (!Number.isNaN(count)) {
+        if (!Number.isFinite(count)) tooLong();
+        if (
+          count > 0 &&
+          (count > MAX_FORMULA_RESULT_STRING ||
+            textLength * count > MAX_FORMULA_RESULT_STRING)
+        ) tooLong();
+      }
       return;
     }
     case "BASE": {
       const minLength = Number(params[2]);
-      if (Number.isFinite(minLength) && minLength > MAX_FORMULA_RESULT_STRING) {
-        tooLong();
+      if (!Number.isNaN(minLength)) {
+        if (
+          !Number.isFinite(minLength) ||
+          minLength > MAX_FORMULA_RESULT_STRING
+        ) tooLong();
       }
       return;
     }
     case "ROMAN": {
       const number = Number(params[0]);
-      if (Number.isFinite(number) && Math.abs(number) > 10_000) tooLong();
+      if (!Number.isNaN(number)) {
+        if (!Number.isFinite(number) || Math.abs(number) > 10_000) tooLong();
+      }
       return;
     }
     case "CONCAT":

@@ -300,6 +300,10 @@ describe("sheet workbook", () => {
         '=HEX2OCT("F",500000000)',
         '=REGEXREPLACE("aaaa","a","bb")',
         '=REGEXMATCH("a","(a+)+$")',
+        '=WORKDAY(1,"Infinity")',
+        '=CRITBINOM("Infinity",0.5,0.5)',
+        '=WORKDAY(1,1000000,SPLIT(REPT("1,",16000),","))',
+        '=NETWORKDAYS(1,1000000,SPLIT(REPT("1,",16000),","))',
       ]
     ) {
       sheets = createWorkbookFromRows([[1]], "S");
