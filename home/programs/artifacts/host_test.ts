@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../agents/lib/proc.ts";
+import { injectRuntime } from "./pages.ts";
 import { type HostServer, startHost } from "./server.ts";
 
 const BUN_FLAGS = ["--no-env-file", "--no-install", "--config=/dev/null"];
@@ -392,6 +393,70 @@ describe("HTML artifacts and data API", () => {
       keep: 1,
     });
   });
+
+  test("broadcasts data deletions with the acting client id", async () => {
+    const { host } = await setup();
+    const stream = await eventsFor(host);
+    const created = await apiJson(host, "/api/artifacts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Delete owner",
+        files: fileUploads({ "index.html": "<!doctype html><p>delete" }),
+      }),
+    });
+    const id = created.id;
+    await apiJson(host, `/api/artifacts/${id}/data/item?key=k`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: 1, clientId: "page-1" }),
+    });
+    await stream.waitFor((event) =>
+      event.type === "data" && event.key === "k" && event.value === 1
+    );
+    const deleted = await api(
+      host,
+      `/api/artifacts/${id}/data/item?key=k&clientId=page-1`,
+      { method: "DELETE" },
+    );
+    expect(deleted.status).toBe(204);
+    const event = await stream.waitFor((item) =>
+      item.type === "data" && item.key === "k" && item.deleted === true
+    );
+    expect(event.clientId).toBe("page-1");
+  });
+});
+
+describe("page runtime injection", () => {
+  test("inserts into a real head and keeps the doctype first without one", () => {
+    const withFakeHead =
+      "<html><!-- <head> --><script>const tag = '<head>';</script><head><title>x</title></head></html>";
+    const injected = injectRuntime(withFakeHead);
+    expect(injected.match(/data-artifact-runtime/g)).toHaveLength(1);
+    expect(injected.indexOf("data-artifact-runtime")).toBeLessThan(
+      injected.indexOf("<title>"),
+    );
+
+    const fragment =
+      '<!doctype html>\n<meta charset="utf-8"><script>console.log("<head>")</script>';
+    const fragmentInjected = injectRuntime(fragment);
+    expect(fragmentInjected.startsWith("<!doctype html>")).toBe(true);
+    expect(fragmentInjected.match(/data-artifact-runtime/g)).toHaveLength(1);
+    expect(fragmentInjected.indexOf("data-artifact-runtime")).toBeLessThan(
+      fragmentInjected.indexOf("<meta"),
+    );
+
+    const htmlNoHead =
+      '<!doctype html>\n<html lang="ja"><body><script>x</script></body></html>';
+    const htmlInjected = injectRuntime(htmlNoHead);
+    expect(htmlInjected.startsWith("<!doctype html>")).toBe(true);
+    expect(htmlInjected.indexOf("data-artifact-runtime")).toBeGreaterThan(
+      htmlInjected.indexOf("<html"),
+    );
+    expect(htmlInjected.indexOf("data-artifact-runtime")).toBeLessThan(
+      htmlInjected.indexOf("<body>"),
+    );
+  });
 });
 
 describe("sheet API", () => {
@@ -633,6 +698,56 @@ describe("sheet API", () => {
       ["browser", "CLI", null],
       ["one", null, "three"],
     ]);
+  });
+
+  test("rewrites cross-sheet formulas when the browser renames a sheet", async () => {
+    const { host } = await setup();
+    const created = await apiJson(
+      host,
+      "/api/sheets?title=Ren&filename=s.csv",
+      {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: "x\n1\n",
+      },
+    );
+    const id = created.id;
+    const loaded = await apiJson(host, `/api/artifacts/${id}/sheet`);
+    const sheets = structuredClone(loaded.sheets);
+    sheets[0].name = "Main";
+    sheets[0].data[0][1] = { f: "=Other!A1*2" };
+    sheets.push({
+      id: "s_other",
+      name: "Other",
+      order: 1,
+      data: [[{ v: 7, m: "7", ct: { fa: "General", t: "n" } }]],
+      config: {},
+    });
+    const first = await api(host, `/api/artifacts/${id}/sheet`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sheets, clientId: "c1" }),
+    });
+    expect(first.status).toBe(200);
+    let current = await apiJson(host, `/api/artifacts/${id}/sheet`);
+    expect(current.sheets[0].data[0][1].v).toBe(14);
+
+    const renamed = structuredClone(current.sheets);
+    renamed[1].name = "Raw Data";
+    const second = await api(host, `/api/artifacts/${id}/sheet`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sheets: renamed,
+        clientId: "c1",
+        baseVersion: current.version,
+        baseSheets: current.sheets,
+      }),
+    });
+    expect(second.status).toBe(200);
+    current = await apiJson(host, `/api/artifacts/${id}/sheet`);
+    expect(current.sheets[0].data[0][1].f).toBe("='Raw Data'!A1*2");
+    expect(current.sheets[0].data[0][1].v).toBe(14);
   });
 });
 

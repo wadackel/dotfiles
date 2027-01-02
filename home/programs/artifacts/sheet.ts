@@ -35,6 +35,13 @@ export const MAX_SHEET_ROWS = 5000;
 export const MAX_SHEET_COLS = 256;
 export const MAX_SHEET_COUNT = 50;
 export const MAX_TOTAL_CELLS = 4_000_000;
+export const MAX_FORMULA_LENGTH = 8192;
+const MAX_FORMULA_RESULT_STRING = 32_767;
+const MAX_FORMULA_RESULT_CELLS = 50_000;
+const MAX_FORMULA_RANGE_CELLS = 500_000;
+const MAX_TOTAL_FORMULA_OUTPUT_CHARS = 16 * 1024 * 1024;
+const MAX_TOTAL_FORMULA_ARRAY_CELLS = 200_000;
+const MAX_FORMULA_CALC_MS = 5000;
 const MAX_XLSX_ENTRIES = 4096;
 const MAX_XLSX_ENTRY_BYTES = 32 * 1024 * 1024;
 const MAX_XLSX_TOTAL_BYTES = 128 * 1024 * 1024;
@@ -66,10 +73,16 @@ export function parseDelimited(input: string, delimiter: string): string[][] {
   let inQuotes = false;
   let i = 0;
   const pushField = () => {
+    if (row.length >= MAX_SHEET_COLS) {
+      throw new SheetError(`Sheet exceeds ${MAX_SHEET_COLS} columns`);
+    }
     row.push(field);
     field = "";
   };
   const pushRow = () => {
+    if (rows.length >= MAX_SHEET_ROWS) {
+      throw new SheetError(`Sheet exceeds ${MAX_SHEET_ROWS} rows`);
+    }
     pushField();
     rows.push(row);
     row = [];
@@ -220,7 +233,14 @@ export function makeCell(value: unknown): Cell | null {
     };
   }
   if (typeof value === "string") {
-    if (value.startsWith("=")) return { f: value };
+    if (value.startsWith("=")) {
+      if (value.length > MAX_FORMULA_LENGTH) {
+        throw new SheetError(
+          `Formula is too long (max ${MAX_FORMULA_LENGTH} characters)`,
+        );
+      }
+      return { f: value };
+    }
     return { v: value, m: value, ct: { fa: "General", t: "s" } };
   }
   throw new SheetError(`Unsupported cell value: ${JSON.stringify(value)}`);
@@ -492,10 +512,145 @@ export function reconcileSheetOrder(sheets: Sheet[]): Sheet[] {
   return sorted;
 }
 
+type FormulaFail = (message: string) => never;
+
+function formulaTextLength(value: unknown, depth = 0): number {
+  if (typeof value === "string") return value.length;
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value).length;
+  }
+  if (Array.isArray(value) && depth < 8) {
+    let total = 0;
+    for (const item of value) {
+      total += formulaTextLength(item, depth + 1);
+      if (total > MAX_FORMULA_RESULT_STRING) return total;
+    }
+    return total;
+  }
+  return 0;
+}
+
+function guardFormulaCall(
+  name: string,
+  params: unknown[],
+  fail: FormulaFail,
+): void {
+  const tooLong = () =>
+    fail(
+      `Formula result exceeds ${MAX_FORMULA_RESULT_STRING} characters`,
+    );
+  switch (name) {
+    case "REPT": {
+      const textLength = formulaTextLength(params[0]);
+      const count = Number(params[1]);
+      if (
+        Number.isFinite(count) && count > 0 &&
+        (count > MAX_FORMULA_RESULT_STRING ||
+          textLength * count > MAX_FORMULA_RESULT_STRING)
+      ) tooLong();
+      return;
+    }
+    case "BASE": {
+      const minLength = Number(params[2]);
+      if (Number.isFinite(minLength) && minLength > MAX_FORMULA_RESULT_STRING) {
+        tooLong();
+      }
+      return;
+    }
+    case "ROMAN": {
+      const number = Number(params[0]);
+      if (Number.isFinite(number) && Math.abs(number) > 10_000) tooLong();
+      return;
+    }
+    case "CONCAT":
+    case "CONCATENATE": {
+      let total = 0;
+      for (const param of params) {
+        total += formulaTextLength(param);
+        if (total > MAX_FORMULA_RESULT_STRING) tooLong();
+      }
+      return;
+    }
+    case "JOIN": {
+      const values = Array.isArray(params[0]) ? params[0] : [params[0]];
+      const separatorLength = formulaTextLength(params[1]);
+      let total = separatorLength * Math.max(0, values.length - 1);
+      for (const value of values) {
+        total += formulaTextLength(value);
+        if (total > MAX_FORMULA_RESULT_STRING) tooLong();
+      }
+      return;
+    }
+    case "SUBSTITUTE": {
+      const text = String(params[0] ?? "");
+      const oldText = String(params[1] ?? "");
+      const newText = String(params[2] ?? "");
+      if (!oldText) return;
+      const occurrence = params[3];
+      let count = 0;
+      if (occurrence === undefined) {
+        let index = 0;
+        while ((index = text.indexOf(oldText, index)) !== -1) {
+          count += 1;
+          index += oldText.length;
+        }
+      } else {
+        count = 1;
+      }
+      const output = text.length + count * (newText.length - oldText.length);
+      if (output > MAX_FORMULA_RESULT_STRING) tooLong();
+      return;
+    }
+    case "REPLACE": {
+      const text = String(params[0] ?? "");
+      const removed = Number(params[2]) || 0;
+      const added = String(params[3] ?? "");
+      if (
+        Math.max(0, text.length - removed) + added.length >
+          MAX_FORMULA_RESULT_STRING
+      ) tooLong();
+      return;
+    }
+    case "SPLIT": {
+      if (String(params[0] ?? "").length > MAX_FORMULA_RESULT_CELLS) {
+        fail("Formula result is too large");
+      }
+      return;
+    }
+  }
+}
+
+function checkFormulaResult(
+  result: unknown,
+  fail: FormulaFail,
+): { chars: number; cells: number } {
+  let cells = 0;
+  let chars = 0;
+  const visit = (value: unknown, depth: number): void => {
+    if (typeof value === "string") {
+      if (value.length > MAX_FORMULA_RESULT_STRING) {
+        fail(`Formula result exceeds ${MAX_FORMULA_RESULT_STRING} characters`);
+      }
+      chars += value.length;
+      return;
+    }
+    if (!Array.isArray(value)) return;
+    if (depth >= 8) fail("Formula result nesting is too deep");
+    cells += value.length;
+    if (cells > MAX_FORMULA_RESULT_CELLS) {
+      fail("Formula result has too many cells");
+    }
+    for (const item of value) visit(item, depth + 1);
+  };
+  visit(result, 0);
+  return { chars, cells };
+}
+
 export function recalculateSheets(sheets: Sheet[]): Sheet[] {
   const ctx = (core.defaultContext as any)() as any;
   ctx.luckysheetfile = sheets.map((sheet) => ({ ...sheet }));
   ctx.currentSheetId = ctx.luckysheetfile[0]?.id ?? "";
+  let hasVolatileFormula = false;
   for (const sheet of ctx.luckysheetfile) {
     if (!Array.isArray(sheet.data) || sheet.data.length === 0) continue;
     sheet.data.forEach((row: any[]) => {
@@ -504,14 +659,113 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
           // Recalculation writes fresh cached values; stale ones can hide errors.
           delete cell.v;
           delete cell.m;
+          if (
+            typeof cell.f === "string" &&
+            /\b(?:RAND|RANDBETWEEN|NOW|TODAY)\s*\(/i.test(cell.f)
+          ) {
+            hasVolatileFormula = true;
+          }
         }
       });
     });
   }
+  const deadline = Date.now() + MAX_FORMULA_CALC_MS;
+  let limitError: SheetError | null = null;
+  let passOutputChars = 0;
+  let passArrayCells = 0;
+  const fail: FormulaFail = (message) => {
+    if (!limitError) limitError = new SheetError(message);
+    throw new Error(message);
+  };
+  const parser = ctx.formulaCache?.parser;
+  if (parser) {
+    const originalParse = parser.parse;
+    parser.parse = function (expression: string, options: unknown) {
+      limitError = null;
+      if (Date.now() > deadline) {
+        fail("Formula recalculation exceeded the time limit");
+      }
+      if (
+        typeof expression === "string" &&
+        expression.length + 1 > MAX_FORMULA_LENGTH
+      ) {
+        fail(`Formula is too long (max ${MAX_FORMULA_LENGTH} characters)`);
+      }
+      const response = originalParse.call(this, expression, options);
+      if (limitError) throw limitError;
+      if (Date.now() > deadline) {
+        fail("Formula recalculation exceeded the time limit");
+      }
+      if (
+        response && response.result !== undefined && response.result !== null
+      ) {
+        const size = checkFormulaResult(response.result, fail);
+        passOutputChars += size.chars;
+        passArrayCells += size.cells;
+        if (
+          passOutputChars > MAX_TOTAL_FORMULA_OUTPUT_CHARS ||
+          passArrayCells > MAX_TOTAL_FORMULA_ARRAY_CELLS
+        ) {
+          fail("Formula outputs are too large");
+        }
+      }
+      return response;
+    };
+    const originalCallFunction = parser._callFunction;
+    parser._callFunction = function (name: string, params: unknown[] = []) {
+      if (Date.now() > deadline) {
+        fail("Formula recalculation exceeded the time limit");
+      }
+      guardFormulaCall(String(name ?? "").toUpperCase(), params, fail);
+      const result = originalCallFunction.call(this, name, params);
+      if (limitError) throw limitError;
+      if (result !== undefined && result !== null) {
+        checkFormulaResult(result, fail);
+      }
+      return result;
+    };
+    const originalEmit = parser.emit;
+    parser.emit = function (event: string, ...args: any[]) {
+      if (event === "callRangeValue") {
+        if (Date.now() > deadline) {
+          fail("Formula recalculation exceeded the time limit");
+        }
+        const start = args[0];
+        const end = args[1];
+        const startRow = start?.row?.index ?? -1;
+        const endRow = end?.row?.index ?? -1;
+        const startCol = start?.column?.index ?? -1;
+        const endCol = end?.column?.index ?? -1;
+        if (
+          (startRow >= MAX_SHEET_ROWS || endRow >= MAX_SHEET_ROWS ||
+            startCol >= MAX_SHEET_COLS || endCol >= MAX_SHEET_COLS)
+        ) {
+          fail("Formula range is outside the supported sheet bounds");
+        }
+        const rows = startRow < 0 || endRow < 0
+          ? MAX_SHEET_ROWS
+          : Math.abs(endRow - startRow) + 1;
+        const cols = startCol < 0 || endCol < 0
+          ? MAX_SHEET_COLS
+          : Math.abs(endCol - startCol) + 1;
+        if (rows * cols > MAX_FORMULA_RANGE_CELLS) {
+          fail("Formula range is too large");
+        }
+      }
+      return originalEmit.call(this, event, ...args);
+    };
+  }
   const snapshot = () =>
     JSON.stringify(ctx.luckysheetfile.map((sheet: Sheet) => sheet.data));
   let last = "";
-  for (let pass = 0; pass < 10; pass++) {
+  const maxPasses = hasVolatileFormula ? 10 : 100;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    if (Date.now() > deadline) {
+      throw limitError ??
+        new SheetError("Formula recalculation exceeded the time limit");
+    }
+    passOutputChars = 0;
+    passArrayCells = 0;
     try {
       for (const sheet of ctx.luckysheetfile) {
         if (!Array.isArray(sheet.data) || sheet.data.length === 0) continue;
@@ -519,6 +773,8 @@ export function recalculateSheets(sheets: Sheet[]): Sheet[] {
         (core.api as any).calculateFormula(ctx, sheet.id);
       }
     } catch (error) {
+      if (error instanceof SheetError) throw error;
+      if (limitError) throw limitError;
       // A malformed formula should not take down the whole host; keep what we have.
       console.warn("artifact host: formula recalculation failed", error);
       break;
@@ -760,6 +1016,55 @@ function xmlAttrs(text: string): Record<string, string> {
   return attrs;
 }
 
+function readZipEntry(
+  entry: any,
+  maxBytes: number,
+  filename: string,
+): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let settled = false;
+    const helper = entry.internalStream("uint8array");
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      try {
+        helper._worker?.pause();
+      } catch {
+        // The stream is already closed.
+      }
+      reject(error);
+    };
+    const wrap = (error: unknown) =>
+      error instanceof SheetError ? error : new SheetError(
+        `Unable to read XLSX (${filename}): ${(error as Error).message}`,
+      );
+    helper.on("data", (chunk: Uint8Array) => {
+      if (settled) return;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        fail(new SheetError("XLSX expands to too much data"));
+        return;
+      }
+      chunks.push(chunk.slice());
+    });
+    helper.on("error", (error: Error) => fail(wrap(error)));
+    helper.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      resolve(out);
+    });
+    helper.resume();
+  });
+}
+
 async function safeUnzipXlsx(
   bytes: Uint8Array,
   filename: string,
@@ -776,34 +1081,36 @@ async function safeUnzipXlsx(
   if (entries.length > MAX_XLSX_ENTRIES) {
     throw new SheetError("XLSX has too many entries");
   }
-  let total = 0;
-  for (const entry of entries) {
-    const size = Number((entry as any)._data?.uncompressedSize ?? 0);
-    if (size > MAX_XLSX_ENTRY_BYTES) {
-      throw new SheetError("XLSX entry is too large");
-    }
-    total += size;
-    if (total > MAX_XLSX_TOTAL_BYTES) {
-      throw new SheetError("XLSX expands to too much data");
-    }
-  }
   const files: Record<string, string | ArrayBuffer> = {};
+  let total = 0;
   try {
     for (const entry of entries) {
+      const limit = Math.min(
+        MAX_XLSX_ENTRY_BYTES,
+        MAX_XLSX_TOTAL_BYTES - total,
+      );
+      const data = await readZipEntry(entry, limit, filename);
+      total += data.byteLength;
+      if (total > MAX_XLSX_TOTAL_BYTES) {
+        throw new SheetError("XLSX expands to too much data");
+      }
       const suffix = entry.name.split(".").pop()?.toLowerCase() ?? "";
       if (
         ["png", "jpeg", "jpg", "gif", "bmp", "tif", "webp"].includes(suffix)
       ) {
-        const data = await entry.async("base64");
-        files[entry.name] = `data:image/${suffix};base64,${data}`;
+        const encoded = Buffer.from(data).toString("base64");
+        files[entry.name] = `data:image/${suffix};base64,${encoded}`;
       } else if (suffix === "emf") {
-        files[entry.name] = await entry.async("arraybuffer");
+        files[entry.name] = data.buffer.slice(
+          data.byteOffset,
+          data.byteOffset + data.byteLength,
+        ) as ArrayBuffer;
       } else {
-        files[entry.name] = await entry.async("string");
+        files[entry.name] = new TextDecoder().decode(data);
       }
     }
   } catch (error) {
-    throw new SheetError(
+    throw error instanceof SheetError ? error : new SheetError(
       `Unable to read XLSX (${filename}): ${(error as Error).message}`,
     );
   }
@@ -942,7 +1249,11 @@ async function importXlsx(
   if (!parsed || !Array.isArray(parsed.sheets) || parsed.sheets.length === 0) {
     throw new SheetError("XLSX contained no worksheets");
   }
-  const sheets = normalizeSheets(parsed.sheets);
+  const parsedSheets = parsed.sheets.map((sheet: any) => ({
+    ...sheet,
+    name: typeof sheet.name === "string" ? xmlUnescape(sheet.name) : sheet.name,
+  }));
+  const sheets = normalizeSheets(parsedSheets);
   applyXlsxCellTypes(files, sheets);
   return { sheets: recalculateSheets(sheets), warnings };
 }
@@ -1050,35 +1361,45 @@ export function addSheet(sheets: Sheet[], name: string): Sheet[] {
   return reconcileSheetOrder([...sheets, sheet]);
 }
 
-function renameFormulaRefs(formula: string, from: string, to: string): string {
-  const quotedFrom = `'${from.replaceAll("'", "''")}'`;
-  const quotedTo = `'${to.replaceAll("'", "''")}'`;
-  const fromLower = from.toLowerCase();
+const SIMPLE_SHEET_NAME = /^[A-Za-z0-9_\u00C0-\u02AF]+$/;
+const SIMPLE_SHEET_CHAR = /[A-Za-z0-9_\u00C0-\u02AF]/;
+
+function formatSheetRef(name: string): string {
+  return SIMPLE_SHEET_NAME.test(name)
+    ? name
+    : `'${name.replaceAll("'", "''")}'`;
+}
+
+function rewriteFormulaSheetRefs(
+  formula: string,
+  renames: Map<string, string>,
+): string {
+  if (renames.size === 0) return formula;
   let out = "";
   let i = 0;
   while (i < formula.length) {
     const ch = formula[i]!;
     if (ch === '"') {
-      out += ch;
+      const start = i;
       i += 1;
       while (i < formula.length) {
-        const cur = formula[i]!;
-        out += cur;
-        i += 1;
-        if (cur === '"') {
-          if (formula[i] === '"') {
-            out += '"';
-            i += 1;
-          } else {
-            break;
+        if (formula[i] === '"') {
+          if (formula[i + 1] === '"') {
+            i += 2;
+            continue;
           }
+          i += 1;
+          break;
         }
+        i += 1;
       }
+      out += formula.slice(start, i);
       continue;
     }
     if (ch === "'") {
       let j = i + 1;
       let raw = "";
+      let closed = false;
       while (j < formula.length) {
         if (formula[j] === "'") {
           if (formula[j + 1] === "'") {
@@ -1086,40 +1407,84 @@ function renameFormulaRefs(formula: string, from: string, to: string): string {
             j += 2;
             continue;
           }
+          closed = true;
           break;
         }
         raw += formula[j];
         j += 1;
       }
-      const closing = j < formula.length && formula[j] === "'";
-      if (
-        closing && formula[j + 1] === "!" && raw.toLowerCase() === fromLower
-      ) {
-        out += `${quotedTo}!`;
-        i = j + 2;
+      if (closed && formula[j + 1] === "!") {
+        const replacement = renames.get(raw.toLowerCase());
+        if (replacement !== undefined) {
+          out += `${formatSheetRef(replacement)}!`;
+          i = j + 2;
+          continue;
+        }
+        out += formula.slice(i, j + 1);
+        i = j + 1;
         continue;
       }
       out += ch;
       i += 1;
       continue;
     }
-    if (
-      formula.substring(i, i + from.length).toLowerCase() ===
-        fromLower && formula[i + from.length] === "!"
-    ) {
+    if (SIMPLE_SHEET_CHAR.test(ch)) {
+      let j = i + 1;
+      while (j < formula.length && SIMPLE_SHEET_CHAR.test(formula[j]!)) j += 1;
+      const token = formula.slice(i, j);
       const prev = i > 0 ? formula[i - 1]! : "";
-      const validPrev = !/[A-Za-z0-9_'.]/.test(prev);
-      const isSimple = /^[A-Za-z_][A-Za-z0-9_]*$/.test(from);
-      if (validPrev && isSimple) {
-        out += `${to}!`;
-        i += from.length + 1;
-        continue;
+      if (
+        formula[j] === "!" && prev !== "#" && !/[A-Za-z0-9_'.]/.test(prev)
+      ) {
+        const replacement = renames.get(token.toLowerCase());
+        if (replacement !== undefined) {
+          out += `${formatSheetRef(replacement)}!`;
+          i = j + 1;
+          continue;
+        }
       }
+      out += token;
+      i = j;
+      continue;
     }
     out += ch;
     i += 1;
   }
   return out;
+}
+
+function renameFormulaRefs(formula: string, from: string, to: string): string {
+  return rewriteFormulaSheetRefs(
+    formula,
+    new Map([[from.toLowerCase(), to]]),
+  );
+}
+
+export function rewriteRenamedSheets(
+  previous: Sheet[],
+  next: Sheet[],
+): Sheet[] {
+  const previousNames = new Map(
+    previous.map((sheet) => [sheet.id, sheet.name]),
+  );
+  const renames = new Map<string, string>();
+  for (const sheet of next) {
+    const oldName = previousNames.get(sheet.id);
+    if (oldName && oldName !== sheet.name) {
+      renames.set(oldName.toLowerCase(), sheet.name);
+    }
+  }
+  if (renames.size === 0) return next;
+  for (const sheet of next) {
+    for (const row of sheet.data) {
+      for (const cell of row) {
+        if (cell && typeof cell.f === "string") {
+          cell.f = rewriteFormulaSheetRefs(cell.f, renames);
+        }
+      }
+    }
+  }
+  return next;
 }
 
 export function renameSheet(

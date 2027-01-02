@@ -42,32 +42,38 @@ const ALLOWED_ATTR = [
   "cellspacing",
 ];
 
+const SANITIZE_OPTIONS = {
+  ALLOWED_TAGS,
+  ALLOWED_ATTR,
+  ALLOW_DATA_ATTR: false,
+  KEEP_CONTENT: true,
+};
+
+function sanitizeMarkup(value: string): string {
+  return DOMPurify.sanitize(value, SANITIZE_OPTIONS);
+}
+
 let installed = false;
 
 export function installHtmlSanitizer(): void {
   if (installed) return;
   installed = true;
-  const descriptor = Object.getOwnPropertyDescriptor(
-    Element.prototype,
-    "innerHTML",
-  );
-  if (!descriptor?.set) return;
-  Object.defineProperty(Element.prototype, "innerHTML", {
-    configurable: descriptor.configurable,
-    enumerable: descriptor.enumerable,
-    get: descriptor.get,
-    set(this: Element, value: unknown) {
-      if (typeof value === "string") {
-        const clean = DOMPurify.sanitize(value, {
-          ALLOWED_TAGS,
-          ALLOWED_ATTR,
-          ALLOW_DATA_ATTR: false,
-          KEEP_CONTENT: true,
-        });
-        descriptor.set!.call(this, clean);
-      } else {
-        descriptor.set!.call(this, value);
-      }
-    },
-  });
+  for (const property of ["innerHTML", "outerHTML"] as const) {
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      property,
+    );
+    if (!descriptor?.set) continue;
+    Object.defineProperty(Element.prototype, property, {
+      configurable: descriptor.configurable,
+      enumerable: descriptor.enumerable,
+      get: descriptor.get,
+      set(this: Element, value: unknown) {
+        descriptor.set!.call(
+          this,
+          typeof value === "string" ? sanitizeMarkup(value) : value,
+        );
+      },
+    });
+  }
 }

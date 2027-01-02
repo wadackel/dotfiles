@@ -274,7 +274,9 @@ function initHtmlPage(token: string, artifact: PageArtifact): void {
           }
           const res = await api(
             token,
-            `${base}/data/item?key=${encodeURIComponent(key)}`,
+            `${base}/data/item?key=${encodeURIComponent(key)}&clientId=${
+              encodeURIComponent(clientId)
+            }`,
             { method: "DELETE" },
           );
           if (res.status === 404) return null;

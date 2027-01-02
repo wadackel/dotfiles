@@ -63,6 +63,15 @@ export async function api(
   return fetch(path, { ...init, headers, cache: "no-store" });
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 export async function apiJson<T = any>(
   token: string,
   path: string,
@@ -77,7 +86,7 @@ export async function apiJson<T = any>(
     } catch {
       // Keep the status message.
     }
-    throw new Error(message);
+    throw new ApiError(message, res.status);
   }
   return (await res.json()) as T;
 }

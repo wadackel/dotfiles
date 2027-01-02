@@ -196,12 +196,92 @@ export const RUNTIME_SCRIPT = `(() => {
   });
 })();`;
 
+function findTagEnd(html: string, start: number): number {
+  let quote: string | null = null;
+  for (let i = start + 1; i < html.length; i++) {
+    const ch = html[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function injectRuntime(html: string): string {
   const tag = `<script data-artifact-runtime>${RUNTIME_SCRIPT}</script>`;
-  const head = /<head\b[^>]*>/i.exec(html);
-  if (head && head.index !== undefined) {
-    const at = head.index + head[0].length;
-    return html.slice(0, at) + tag + html.slice(at);
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) break;
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    if (html.startsWith("<![CDATA[", lt)) {
+      const end = html.indexOf("]]>", lt + 9);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    if (html[lt + 1] === "!" || html[lt + 1] === "?") {
+      const end = html.indexOf(">", lt + 2);
+      i = end === -1 ? html.length : end + 1;
+      continue;
+    }
+    const nameMatch = /^<([A-Za-z][A-Za-z0-9:-]*)/.exec(html.slice(lt));
+    if (!nameMatch) {
+      i = lt + 1;
+      continue;
+    }
+    const name = nameMatch[1]!.toLowerCase();
+    const end = findTagEnd(html, lt);
+    if (end === -1) break;
+    if (name === "head") {
+      const at = end + 1;
+      return html.slice(0, at) + tag + html.slice(at);
+    }
+    if (
+      name === "script" || name === "style" || name === "textarea" ||
+      name === "title"
+    ) {
+      const close = new RegExp(`</${escapeRegExp(name)}\\s*>`, "i");
+      const match = close.exec(html.slice(end + 1));
+      i = match ? end + 1 + match.index + match[0].length : html.length;
+      continue;
+    }
+    i = end + 1;
   }
-  return tag + html;
+  let insertion = 0;
+  let pos = 0;
+  while (pos < html.length) {
+    while (pos < html.length && /\s/.test(html[pos]!)) pos++;
+    if (html.startsWith("<!--", pos)) {
+      const end = html.indexOf("-->", pos + 4);
+      if (end === -1) break;
+      pos = end + 3;
+      continue;
+    }
+    if (/^<!doctype\b/i.test(html.slice(pos))) {
+      const end = findTagEnd(html, pos);
+      if (end === -1) break;
+      insertion = end + 1;
+      pos = end + 1;
+      continue;
+    }
+    if (/^<html\b/i.test(html.slice(pos))) {
+      const end = findTagEnd(html, pos);
+      if (end === -1) break;
+      insertion = end + 1;
+    }
+    break;
+  }
+  return html.slice(0, insertion) + tag + html.slice(insertion);
 }

@@ -19,10 +19,12 @@ import {
   exportWorkbook,
   importIntoWorkbook,
   mergeWorkbooks,
+  normalizeSheets,
   parseInputRows,
   readSheets,
   removeSheet,
   renameSheet,
+  rewriteRenamedSheets,
   SheetError,
   sheetSourceFormat,
   writeSheetRange,
@@ -277,7 +279,7 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
       return true;
     }
     if (sub === "" && method === "PUT") {
-      const body = await readJson(req);
+      const body = await readJson(req, UPLOAD_JSON_LIMIT);
       const result = await withLock(id, () => {
         const current = store.getSheet(id);
         let next = body.sheets;
@@ -290,7 +292,9 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
           next = mergeWorkbooks(body.baseSheets, body.sheets, current.sheets);
           merged = true;
         }
-        const saved = store.saveSheet(id, next);
+        const normalized = normalizeSheets(next);
+        rewriteRenamedSheets(current.sheets, normalized);
+        const saved = store.saveSheet(id, normalized);
         if (saved.changed) {
           broadcast({
             type: "sheet",
@@ -636,7 +640,14 @@ export async function startHost(options: HostOptions): Promise<HostServer> {
             if (!deleted) {
               throw new ArtifactError(`Data key not found: ${key}`, 404);
             }
-            broadcast({ type: "data", artifactId: id, key, deleted: true });
+            const clientId = url.searchParams.get("clientId") ?? undefined;
+            broadcast({
+              type: "data",
+              artifactId: id,
+              key,
+              deleted: true,
+              clientId,
+            });
             res.writeHead(204, { "cache-control": "no-store" });
             res.end();
             return;

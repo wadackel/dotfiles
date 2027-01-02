@@ -14,6 +14,7 @@ import "@fortune-sheet/react/dist/index.css";
 import "./sheet.css";
 import {
   api,
+  ApiError,
   apiJson,
   type HostEvent,
   pageConfig,
@@ -87,11 +88,17 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
   const [title, setTitle] = useState(artifact.title);
 
   const versionRef = useRef(artifact.version);
+  const remoteVersionRef = useRef(artifact.version);
   const mountedRef = useRef(true);
   const baseRef = useRef<{ version: number; sheets: Sheet[] } | null>(null);
   const pendingRef = useRef<Sheet[] | null>(null);
   const importingRef = useRef(false);
+  const loadingRef = useRef(false);
+  const reloadNeededRef = useRef(false);
   const saveTimerRef = useRef<number | undefined>(undefined);
+  const retryTimerRef = useRef<number | undefined>(undefined);
+  const retryDelayRef = useRef(500);
+  const networkFailedRef = useRef(false);
   const savingRef = useRef(false);
   const savePromiseRef = useRef<Promise<void> | null>(null);
   const flushRef = useRef<() => Promise<void>>(async () => {});
@@ -99,12 +106,41 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
   const workbookRef = useRef<WorkbookInstance | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const clearPending = () => {
-    window.clearTimeout(saveTimerRef.current);
-    pendingRef.current = null;
+  const clearRetry = () => {
+    if (retryTimerRef.current !== undefined) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = undefined;
+    }
+  };
+  const scheduleRetry = () => {
+    if (retryTimerRef.current !== undefined) return;
+    const delay = retryDelayRef.current;
+    retryDelayRef.current = Math.min(delay * 2, 3000);
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = undefined;
+      if (!importingRef.current && pendingRef.current) {
+        void flushRef.current();
+      }
+    }, delay);
+  };
+  const markReachable = () => {
+    if (!networkFailedRef.current) return;
+    networkFailedRef.current = false;
+    if (mountedRef.current) setConnected(true);
   };
 
   const load = useCallback(async () => {
+    if (loadingRef.current) {
+      reloadNeededRef.current = true;
+      return;
+    }
+    if (savingRef.current || pendingRef.current || importingRef.current) {
+      reloadNeededRef.current = true;
+      return;
+    }
+    loadingRef.current = true;
+    reloadNeededRef.current = false;
+    let succeeded = false;
     try {
       const data = await apiJson<
         { version: number; sheets: Sheet[]; meta: { title: string } }
@@ -113,8 +149,24 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
         `/api/artifacts/${encodeURIComponent(artifact.id)}/sheet`,
       );
       if (!mountedRef.current) return;
-      clearPending();
+      if (
+        savingRef.current || pendingRef.current || importingRef.current ||
+        data.version < remoteVersionRef.current
+      ) {
+        reloadNeededRef.current = true;
+        succeeded = true;
+        return;
+      }
+      window.clearTimeout(saveTimerRef.current);
+      clearRetry();
+      retryDelayRef.current = 500;
+      pendingRef.current = null;
       versionRef.current = data.version;
+      remoteVersionRef.current = Math.max(
+        remoteVersionRef.current,
+        data.version,
+      );
+      markReachable();
       baseRef.current = {
         version: data.version,
         sheets: structuredClone(data.sheets),
@@ -123,10 +175,20 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
       setReloadKey((key) => key + 1);
       setLoadError(null);
       setSaveError(null);
+      reloadNeededRef.current = false;
+      succeeded = true;
       if (data.meta?.title) setTitle(data.meta.title);
     } catch (error) {
       if (!mountedRef.current) return;
       setLoadError((error as Error).message);
+    } finally {
+      loadingRef.current = false;
+      if (
+        succeeded && reloadNeededRef.current && mountedRef.current &&
+        !savingRef.current && !pendingRef.current && !importingRef.current
+      ) {
+        queueMicrotask(() => void loadRef.current());
+      }
     }
   }, [token, artifact.id]);
   loadRef.current = load;
@@ -145,6 +207,7 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
           const snapshot = pendingRef.current;
           if (!snapshot) break;
           pendingRef.current = null;
+          window.clearTimeout(saveTimerRef.current);
           const base = baseRef.current;
           try {
             const result = await apiJson<
@@ -169,14 +232,27 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
               },
             );
             versionRef.current = result.version;
+            remoteVersionRef.current = Math.max(
+              remoteVersionRef.current,
+              result.version,
+            );
+            retryDelayRef.current = 500;
+            clearRetry();
+            markReachable();
+            const hasPending = pendingRef.current !== null;
             if (result.merged && Array.isArray(result.sheets)) {
-              baseRef.current = {
-                version: result.version,
-                sheets: structuredClone(result.sheets),
-              };
-              if (mountedRef.current) {
-                setSheets(result.sheets);
-                setReloadKey((key) => key + 1);
+              if (!hasPending) {
+                baseRef.current = {
+                  version: result.version,
+                  sheets: structuredClone(result.sheets),
+                };
+                if (mountedRef.current) {
+                  setSheets(result.sheets);
+                  setReloadKey((key) => key + 1);
+                }
+                if (remoteVersionRef.current <= result.version) {
+                  reloadNeededRef.current = false;
+                }
               }
             } else {
               baseRef.current = {
@@ -190,6 +266,13 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
             }
           } catch (error) {
             if (!pendingRef.current) pendingRef.current = snapshot;
+            const retryable = !(error instanceof ApiError) ||
+              error.status >= 500;
+            if (!(error instanceof ApiError)) {
+              networkFailedRef.current = true;
+              if (mountedRef.current) setConnected(false);
+            }
+            if (retryable) scheduleRetry();
             if (mountedRef.current) {
               setSaveError((error as Error).message);
               setNotice("保存できませんでした。接続が戻ると再試行します。");
@@ -201,6 +284,12 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
         savingRef.current = false;
         savePromiseRef.current = null;
         if (mountedRef.current) setSaving(false);
+        if (
+          mountedRef.current && !pendingRef.current &&
+          !importingRef.current && reloadNeededRef.current
+        ) {
+          queueMicrotask(() => void loadRef.current());
+        }
       }
     })();
     savePromiseRef.current = run;
@@ -238,16 +327,27 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
     mountedRef.current = true;
     void load();
     let hadDisconnect = false;
+    const onOnline = () => {
+      retryDelayRef.current = 500;
+      clearRetry();
+      if (pendingRef.current && !importingRef.current) {
+        void flushRef.current();
+      }
+    };
+    window.addEventListener("online", onOnline);
     const stop = subscribeEvents(
       token,
       (event: HostEvent) => {
         if (event.type === "sheet" && event.artifactId === artifact.id) {
-          if (
-            event.clientId !== clientId &&
-            event.version !== versionRef.current &&
-            !pendingRef.current && !savingRef.current
-          ) {
-            void loadRef.current();
+          if (event.clientId !== clientId) {
+            remoteVersionRef.current = Math.max(
+              remoteVersionRef.current,
+              event.version,
+            );
+            if (event.version > versionRef.current) {
+              reloadNeededRef.current = true;
+              void loadRef.current();
+            }
           }
           return;
         }
@@ -275,7 +375,10 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
           void (async () => {
             if (savingRef.current) await savePromiseRef.current;
             if (pendingRef.current) await flushRef.current();
-            if (!pendingRef.current) await loadRef.current();
+            if (!pendingRef.current) {
+              reloadNeededRef.current = true;
+              void loadRef.current();
+            }
           })();
         }
       },
@@ -283,7 +386,9 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
     return () => {
       mountedRef.current = false;
       stop();
+      window.removeEventListener("online", onOnline);
       window.clearTimeout(saveTimerRef.current);
+      clearRetry();
     };
   }, [token, artifact.id, clientId]);
 
@@ -298,6 +403,8 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
     setNotice(null);
     try {
       window.clearTimeout(saveTimerRef.current);
+      clearRetry();
+      retryDelayRef.current = 500;
       if (savingRef.current) {
         await (savePromiseRef.current ?? Promise.resolve());
       }
@@ -330,6 +437,12 @@ function SheetApp({ config }: { config: SheetPageConfig }) {
         warnings?: string[];
       };
       pendingRef.current = null;
+      importingRef.current = false;
+      remoteVersionRef.current = Math.max(
+        remoteVersionRef.current,
+        result.version,
+      );
+      reloadNeededRef.current = true;
       await loadRef.current();
       if (Array.isArray(result.warnings) && result.warnings.length > 0) {
         setNotice(result.warnings.join(" / "));

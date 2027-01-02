@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import ExcelJS from "exceljs";
+import JSZip from "jszip";
 import {
   addSheet,
   createWorkbookFromRows,
@@ -8,15 +9,20 @@ import {
   encodeDelimited,
   exportWorkbook,
   importIntoWorkbook,
+  makeCell,
   MAX_SHEET_COLS,
+  MAX_SHEET_ROWS,
   normalizeSheets,
   parseA1,
   parseDelimited,
   parseInputRows,
   parseRange,
   readSheets,
+  recalculateSheets,
   removeSheet,
   renameSheet,
+  rewriteRenamedSheets,
+  SheetError,
   writeSheetRange,
 } from "./sheet.ts";
 
@@ -253,5 +259,157 @@ describe("sheet workbook", () => {
     expect(() =>
       writeSheetRange(sheets, { range: "A1", rows: [new Array(300).fill(1)] })
     ).toThrow();
+  });
+
+  test("rejects formula amplification, huge ranges, and overlong formulas", () => {
+    let sheets = createWorkbookFromRows([[1]], "S");
+    expect(() =>
+      writeSheetRange(sheets, {
+        range: "B1",
+        rows: [['=REPT("A",100000000)']],
+      })
+    ).toThrow(SheetError);
+
+    sheets = createWorkbookFromRows([[1]], "S");
+    expect(() =>
+      writeSheetRange(sheets, {
+        range: "B1",
+        rows: [['=REPT(REPT("A",10000),10000)']],
+      })
+    ).toThrow(SheetError);
+
+    sheets = createWorkbookFromRows([[1]], "S");
+    expect(() =>
+      writeSheetRange(sheets, {
+        range: "B1",
+        rows: [["=SUM(A1:XFD1048576)"]],
+      })
+    ).toThrow(SheetError);
+
+    sheets = createWorkbookFromRows([[1]], "S");
+    expect(() =>
+      writeSheetRange(sheets, {
+        range: "B1",
+        rows: [["=" + "1".repeat(9000)]],
+      })
+    ).toThrow(SheetError);
+
+    sheets = createWorkbookFromRows([[1]], "S");
+    const ok = writeSheetRange(sheets, {
+      range: "B1",
+      rows: [['=REPT("A",5)']],
+    });
+    expect(ok[0]!.data[0]![1]!.v).toBe("AAAAA");
+  });
+
+  test("stops parsing delimited input as soon as row or column limits pass", () => {
+    expect(() => parseDelimited("\n".repeat(MAX_SHEET_ROWS + 2), ","))
+      .toThrow(SheetError);
+    expect(() => parseDelimited(",".repeat(MAX_SHEET_COLS + 2), ","))
+      .toThrow(SheetError);
+  });
+
+  test("quotes renamed sheet references and rewrites browser renames", () => {
+    const main = createWorkbookFromRows(
+      [[7, "=Other!A1*2"]],
+      "Main",
+    )[0]!;
+    const other = createWorkbookFromRows([[7]], "Other")[0]!;
+    const sheets = [main, { ...other, order: 1 }];
+    const renamed = renameSheet(sheets, "Other", "Raw Data");
+    expect(renamed[0]!.data[0]![1]!.f).toBe("='Raw Data'!A1*2");
+    expect(renamed[0]!.data[0]![1]!.v).toBe(14);
+
+    const before = [structuredClone(main), structuredClone(other)];
+    before[0]!.data[0]![1]!.f = "=Other!A1*2";
+    const after = [structuredClone(main), structuredClone(other)];
+    after[0]!.data[0]![1]!.f = "=Other!A1*2";
+    after[1]!.name = "Raw Data";
+    rewriteRenamedSheets(before, after);
+    expect(after[0]!.data[0]![1]!.f).toBe("='Raw Data'!A1*2");
+  });
+
+  test("rejects a forged xlsx entry that expands past the streaming limit", async () => {
+    const zip = new JSZip();
+    zip.file("xl/workbook.xml", "<workbook/>");
+    zip.file(
+      "xl/worksheets/sheet1.xml",
+      Buffer.alloc(33 * 1024 * 1024, 65),
+    );
+    const raw = Buffer.from(
+      await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }),
+    );
+    const centralSig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
+    let offset = 0;
+    let patched = false;
+    while ((offset = raw.indexOf(centralSig, offset)) !== -1) {
+      const nameLength = raw.readUInt16LE(offset + 28);
+      const name = raw
+        .subarray(offset + 46, offset + 46 + nameLength)
+        .toString("utf8");
+      if (name === "xl/worksheets/sheet1.xml") {
+        raw.writeUInt32LE(100, offset + 24);
+        const localOffset = raw.readUInt32LE(offset + 42);
+        raw.writeUInt32LE(100, localOffset + 22);
+        patched = true;
+      }
+      offset += 4;
+    }
+    expect(patched).toBe(true);
+    await expect(
+      createWorkbookFromSource({ filename: "bomb.xlsx", bytes: raw }),
+    ).rejects.toThrow(SheetError);
+  });
+
+  test("recalculates cross-sheet dependency chains beyond ten passes", () => {
+    const n = 15;
+    const mainData: unknown[][] = [[1]];
+    const otherData: unknown[][] = [];
+    for (let i = 0; i < n; i++) {
+      otherData.push([`=Main!A${i + 1}+1`]);
+      if (i + 1 < n) mainData.push([`=Other!A${i + 1}+1`]);
+    }
+    const sheets = recalculateSheets(
+      normalizeSheets([
+        {
+          name: "Main",
+          data: mainData.map((row) => row.map((v) => makeCell(v))),
+        },
+        {
+          name: "Other",
+          data: otherData.map((row) => row.map((v) => makeCell(v))),
+        },
+      ]),
+    );
+    expect(sheets[0]!.data[n - 1]![0]!.v).toBe(2 * n - 1);
+    expect(sheets[1]!.data[n - 1]![0]!.v).toBe(2 * n);
+  });
+
+  test("decodes XML entities in xlsx sheet names and keeps cell types", async () => {
+    const wb = new ExcelJS.Workbook();
+    for (const name of ["R&D", "Plain"]) {
+      const ws = wb.addWorksheet(name);
+      ws.getCell("A1").value = 10;
+      ws.getCell("B1").value = true;
+    }
+    wb.getWorksheet("Plain")!.getCell("C1").value = {
+      formula: "'R&D'!A1*2",
+    } as any;
+    const bytes = new Uint8Array(await wb.xlsx.writeBuffer());
+    const imported = await createWorkbookFromSource({
+      filename: "names.xlsx",
+      bytes,
+    });
+    const special = imported.sheets.find((sheet) => sheet.name === "R&D")!;
+    expect(special).toBeDefined();
+    expect(special.data[0]![0]!.v).toBe(10);
+    expect(special.data[0]![1]!.v).toBe(true);
+    const plain = imported.sheets.find((sheet) => sheet.name === "Plain")!;
+    expect(plain.data[0]![2]!.v).toBe(20);
+  });
+
+  test("bounds total formula output across a workbook", () => {
+    const rows = Array.from({ length: 600 }, () => ['=REPT("A",32767)']);
+    expect(() => createWorkbookFromRows(rows, "Many")).toThrow(SheetError);
   });
 });
